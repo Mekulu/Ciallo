@@ -1,0 +1,105 @@
+[package]
+name = "ciallo"
+version = "0.4.4"
+edition = "2021"
+
+[workspace]
+members = ["crates/checklist", "crates/scrollbar"]
+exclude = ["builtin-plugins", "docs/handoff-build"]
+resolver = "2"
+
+[[bin]]
+name = "Ciallo"
+path = "src/main.rs"
+
+[[bin]]
+name = "glass-studio"
+path = "src/bin/glass_studio.rs"
+
+[dependencies]
+ciallo-checklist = { path = "crates/checklist" }
+ciallo-scrollbar = { path = "crates/scrollbar" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+native-tls = "0.2"
+io-imap = { version = "=0.7.1", default-features = false, features = ["client"] }
+nom = { version = "7", default-features = false, features = ["alloc"] }
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+mail-builder = { version = "1", default-features = false }
+base64 = "0.22"
+ureq = { version = "3.4.2", features = ["json"] }
+sha2 = "0.10"
+url = "2"
+skia-safe = { version = "0.158", features = ["textlayout"] }
+taffy = "0.16"
+wuff = "0.2"
+windows-core = "0.61"
+windows-numerics = "0.2"
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Foundation_Numerics",
+    "Graphics_Effects",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Media_Control",
+    "Storage_Streams",
+    "System",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Globalization",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Time",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

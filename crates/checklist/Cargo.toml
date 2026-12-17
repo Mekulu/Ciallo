@@ -1,0 +1,7 @@
+[package]
+name = "ciallo-checklist"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+skia-safe = "=0.158.0"

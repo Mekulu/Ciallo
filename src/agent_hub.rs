@@ -1,0 +1,1148 @@
+use crate::agent_tasks::TaskProgress;
+use crate::jump_native::{self, ProcessChain};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPhase {
+    Idle,
+    Running,
+    Waiting,
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultContext {
+    pub files: Vec<String>,
+    pub steps: Vec<(String, bool)>,
+}
+
+pub(crate) const RESULT_FILE_LIMIT: usize = 15;
+
+impl ResultContext {
+    pub(crate) fn record_step(&mut self, label: &str, ok: bool) {
+        if label.is_empty() { return; }
+        if self.steps.len() == 3 { self.steps.remove(0); }
+        self.steps.push((label.to_owned(), ok));
+    }
+
+    pub(crate) fn record_file(&mut self, file: &str, cwd: &str) {
+        let file = file.trim().replace('\\', "/");
+        if file.is_empty() { return; }
+        let cwd = cwd.replace('\\', "/");
+        let root = cwd.trim_end_matches('/');
+        let file = if root.is_empty() {
+            &file
+        } else {
+            file.get(..root.len()).filter(|head| head.eq_ignore_ascii_case(root))
+                .and_then(|_| file[root.len()..].strip_prefix('/')).filter(|path| !path.is_empty())
+                .unwrap_or(&file)
+        };
+        if !self.files.iter().any(|existing| existing.eq_ignore_ascii_case(file)) {
+            self.files.push(file.to_owned());
+        }
+    }
+
+    fn merge_files_and_steps(&mut self, other: &Self) {
+        for file in &other.files { self.record_file(file, ""); }
+        if self.steps.is_empty() { self.steps.clone_from(&other.steps); }
+    }
+
+    fn record_tool(&mut self, event: &Value, label: &str, cwd: &str, ok: bool) {
+        let call = &event["call"];
+        let tool = event["tool_name"].as_str().or_else(|| event["toolName"].as_str())
+            .or_else(|| call["tool"].as_str()).or_else(|| event["toolCall"]["name"].as_str()).unwrap_or("");
+        let input = event.get("tool_input").or_else(|| call.get("input"))
+            .or_else(|| event["toolCall"].get("args")).unwrap_or(&Value::Null);
+        self.record_step(label, ok);
+        if !ok { return; }
+        let tool = tool.to_ascii_lowercase();
+        if matches!(tool.as_str(), "write" | "edit" | "multiedit" | "notebookedit" | "write_file"
+            | "replace" | "edit_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content")
+        {
+            if let Some(path) = call["file"].as_str().or_else(|| event["file"].as_str())
+                .or_else(|| input["file_path"].as_str()).or_else(|| input["path"].as_str())
+                .or_else(|| input["target_file"].as_str()).or_else(|| input["TargetFile"].as_str())
+                .or_else(|| input["Path"].as_str()).or_else(|| input["filePath"].as_str())
+                .or_else(|| input["notebook_path"].as_str())
+            {
+                self.record_file(path, cwd);
+            }
+        }
+        if tool == "apply_patch" {
+            let patch = input.as_str().or_else(|| input["patch"].as_str()).or_else(|| input["input"].as_str())
+                .or_else(|| input["command"].as_str()).unwrap_or("");
+            for file in patch.lines().filter_map(|line| ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
+                .into_iter().find_map(|prefix| line.strip_prefix(prefix))) {
+                self.record_file(file.trim(), cwd);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSession {
+    pub id: String,
+    pub agent: String, // "claude" | "codex" | "agy" | "opencode" | "omp" | "zcode" | "dsh" | "reasonix"
+    pub phase: SessionPhase,
+    pub step_label: String,
+    pub(crate) command_active: bool,
+    pub(crate) agy_command_floor: u64,
+    pub detail: String,
+    pub cwd: String,
+    pub project: String,
+    pub started_at: Instant,
+    pub started_ms: u64,
+    pub updated_at: Instant,
+    tasks: TaskProgress,
+    pub result_at: Option<u64>,
+    pub result_seen: bool,
+    pub result_context: ResultContext,
+    pub chain: ProcessChain,
+    pub(crate) turn: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAskView {
+    pub ask_id: u64,
+    pub session_id: String,
+    pub agent: String,
+    pub project: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub detail: String,
+    pub created_at: Instant,
+    pub timeout_s: u64,
+}
+
+struct PendingAskEntry {
+    view: PendingAskView,
+    tx: Option<Sender<Option<Value>>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentHudSummary {
+    pub running_count: usize,
+    pub waiting_count: usize,
+    pub unseen_done_count: usize,
+    pub primary_agent: Option<String>,
+    pub primary_session_id: Option<String>,
+    pub primary_step: String,
+    pub elapsed_s: u64,
+    pub completed_tasks: u32,
+    pub total_tasks: u32,
+    pub top_ask: Option<PendingAskView>,
+    pub unseen_results: Vec<AgentSession>,
+    pub active_sessions: Vec<AgentSession>,
+}
+
+struct Inner {
+    sessions: BTreeMap<String, AgentSession>,
+    asks: Vec<PendingAskEntry>,
+    next_ask_id: u64,
+    seen_agents: BTreeMap<String, u64>,
+    last_fg_key: Option<(isize, String)>,
+    last_fg_poll: Option<Instant>,
+    desktop_results: BTreeMap<String, u64>,
+    listener_ready: bool,
+    approval_visible: bool,
+}
+
+/// 统一 Agent 会话、实时运行步骤、审批挂起队列与已查看回执中心
+#[derive(Clone)]
+pub struct AgentHub {
+    inner: Arc<Mutex<Inner>>,
+    pub port: u16,
+    started_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+enum SessionLookup<'a> {
+    Current,
+    Result(u64),
+    Source { agent: &'a str, project: &'a str },
+}
+
+impl AgentHub {
+    pub fn new(port: u16) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                sessions: BTreeMap::new(),
+                asks: Vec::new(),
+                next_ask_id: 1,
+                seen_agents: BTreeMap::new(),
+                last_fg_key: None,
+                last_fg_poll: None,
+                desktop_results: BTreeMap::new(),
+                listener_ready: false,
+                approval_visible: false,
+            })),
+            port,
+            started_ms: now_ms(),
+        }
+    }
+
+    pub fn set_listener_ready(&self, ready: bool) {
+        self.inner.lock().unwrap().listener_ready = ready;
+    }
+
+    pub fn listener_ready(&self) -> bool {
+        self.inner.lock().unwrap().listener_ready
+    }
+
+    pub fn seen_agent_ids(&self) -> Vec<String> {
+        self.inner.lock().unwrap().seen_agents.keys().cloned().collect()
+    }
+
+    pub fn set_approval_visible(&self, visible: bool) {
+        let mut state = self.inner.lock().unwrap();
+        if !visible {
+            state.asks.clear();
+        }
+        state.approval_visible = visible;
+    }
+
+    pub fn agent_display_name(agent: &str) -> &'static str {
+        match agent {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            "agy" => "Antigravity",
+            "opencode" => "OpenCode",
+            "omp" => "oh-my-pi",
+            "zcode" => "ZCode",
+            "dsh" => "DeepSeek Harness",
+            "reasonix" => "Reasonix",
+            _ => "Agent",
+        }
+    }
+
+    fn project_from_cwd(cwd: &str) -> String {
+        if cwd.trim().is_empty() {
+            return String::new();
+        }
+        Path::new(cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(cwd)
+            .to_string()
+    }
+
+    fn describe_tool(tool: &str, input: &Value) -> (String, String) {
+        let low = tool.to_lowercase();
+        let file = input["file_path"]
+            .as_str()
+            .or_else(|| input["path"].as_str())
+            .or_else(|| input["target_file"].as_str())
+            .map(|p| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(p)
+                    .to_string()
+            });
+        let cmd = input["command"]
+            .as_str()
+            .or_else(|| input["cmd"].as_str())
+            .map(|c| c.trim().replace('\n', " "));
+
+        if low.contains("bash") || low.contains("shell") || low.contains("command") || low.contains("exec") {
+            let preview = cmd.unwrap_or_else(|| "执行终端命令".into());
+            return ("运行命令".into(), preview);
+        }
+        if low.contains("edit") || low.contains("patch") || low.contains("replace") {
+            let f = file.unwrap_or_else(|| "文件".into());
+            return (format!("编辑 {f}"), f);
+        }
+        if low.contains("write") || low.contains("create") {
+            let f = file.unwrap_or_else(|| "文件".into());
+            return (format!("写入 {f}"), f);
+        }
+        if low.contains("read") || low.contains("view") {
+            let f = file.unwrap_or_else(|| "文件".into());
+            return (format!("读取 {f}"), f);
+        }
+        if low.contains("grep") || low.contains("search") || low.contains("glob") || low.contains("find") {
+            let q = input["pattern"]
+                .as_str()
+                .or_else(|| input["query"].as_str())
+                .unwrap_or("代码库");
+            return (format!("搜索 {q}"), q.to_string());
+        }
+        if low.contains("web") || low.contains("fetch") {
+            return ("检索网页".into(), input["url"].as_str().unwrap_or("").to_string());
+        }
+        if tool.is_empty() {
+            ("思考中".into(), String::new())
+        } else {
+            (format!("调用 {tool}"), file.or(cmd).unwrap_or_default())
+        }
+    }
+
+    /// 处理普通 Hook 事件（非阻塞或已放行）
+    pub fn ingest_hook(&self, agent: &str, event: &Value, chain: Option<ProcessChain>) {
+        let now = Instant::now();
+        let ts = now_ms();
+        let mut st = self.inner.lock().unwrap();
+        st.seen_agents.insert(agent.to_string(), ts);
+
+        let session_id = event["session_id"]
+            .as_str()
+            .or_else(|| event["session"].as_str())
+            .or_else(|| event["conversation_id"].as_str())
+            .or_else(|| event["conversationId"].as_str())
+            .or_else(|| event["id"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(agent)
+            .to_string();
+
+        let hook_name = event["hook_event_name"]
+            .as_str()
+            .or_else(|| event["event"].as_str())
+            .or_else(|| event["type"].as_str())
+            .unwrap_or("");
+        let hook_name = match hook_name {
+            "PreInvocation" if agent == "agy" && event["invocationNum"].as_u64() == Some(0) => "UserPromptSubmit",
+            "PreInvocation" if agent == "agy" => "Working",
+            "Stop" if agent == "agy" && event["fullyIdle"] == false => return,
+            "Stop" if agent == "agy" && event["terminationReason"] == "USER_CANCELLED" => "Rest",
+            "Stop" if agent == "agy" && event["error"].as_str().is_some_and(|s| !s.is_empty()) => "Error",
+            "PostToolUse" if agent == "agy" && event["error"].as_str().is_some_and(|s| !s.is_empty()) => "PostToolUseFailure",
+            "turnStart" => "UserPromptSubmit",
+            "toolStart" => "PreToolUse",
+            "toolDone" => "PostToolUse",
+            "toolFailed" => "PostToolUseFailure",
+            "waiting" => "PermissionRequest",
+            "working" => "Working",
+            "done" => "Stop",
+            "failed" | "StopFailure" => "Error",
+            "sessionStart" => "SessionStart",
+            "sessionEnd" => "SessionEnd",
+            "rest" | "stopped" | "Interrupt" => "Rest",
+            "Elicitation" => "NeedsInput",
+            other => other,
+        };
+        let state = event["state"].as_str().or_else(|| event["kind"].as_str()).or_else(|| event["mood"].as_str())
+            .map(str::to_ascii_lowercase);
+        let hook_name = match (hook_name, state.as_deref()) {
+            ("", Some("idle")) => "Rest",
+            ("", Some("working" | "running" | "thinking" | "waiting" | "approval" | "done" | "completed" | "review" | "error")) => "",
+            ("UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
+                | "Working" | "TaskCompleted" | "Stop" | "Completed" | "Error" | "SessionStart" | "SessionEnd" | "Rest" | "NeedsInput", _) => hook_name,
+            _ => return,
+        };
+        if event["within"] == true {
+            return;
+        }
+        let turn = event["turn_id"].as_str().or_else(|| event["turn"].as_str()).filter(|id| !id.is_empty());
+        if matches!(hook_name, "PostToolUse" | "PostToolUseFailure") {
+            if let Some(session) = st.sessions.get_mut(&session_id).filter(|session| {
+                matches!(session.phase, SessionPhase::Done | SessionPhase::Error)
+                    && (turn.is_some() && turn == session.turn.as_deref()
+                        || agent == "agy" && turn.is_none())
+            }) {
+                session.result_context.record_tool(event, event["step"].as_str().unwrap_or("完成工具"), &session.cwd,
+                    hook_name == "PostToolUse");
+                return;
+            }
+        }
+        if let (Some(turn), Some(session)) = (turn, st.sessions.get(&session_id)) {
+            if let Some(active) = session.turn.as_deref() {
+                let current = active == turn;
+                let ended = matches!(session.phase, SessionPhase::Done | SessionPhase::Error | SessionPhase::Idle);
+                // Delayed tool callbacks cannot reopen a finished turn or overwrite another active turn.
+                if current && ended && !matches!(hook_name, "SessionStart" | "SessionEnd")
+                    || !current && !ended && hook_name != "UserPromptSubmit" && hook_name != "SessionEnd"
+                {
+                    return;
+                }
+            }
+        }
+        if hook_name == "TaskCompleted" && !st.sessions.contains_key(&session_id) {
+            return;
+        }
+        let cwd = ["cwd", "workspace", "workspacePath"].into_iter()
+            .filter_map(|key| event[key].as_str())
+            .find(|path| !path.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| (agent == "agy").then(|| crate::antigravity::workspace_path(&event["workspacePaths"]))
+                .flatten().map(|path| path.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+
+        // 若收到终端已继续运行的事件，自动结束该会话挂起的审批卡片
+        if matches!(
+            hook_name,
+            "PostToolUse" | "PostToolUseFailure" | "Stop" | "SessionEnd" | "UserPromptSubmit" | "Rest" | "Error"
+        ) {
+            st.asks.retain(|a| a.view.session_id != session_id);
+        }
+
+        if hook_name == "SessionEnd" {
+            if st.sessions.get(&session_id).is_none_or(|s| s.result_seen || !matches!(s.phase, SessionPhase::Done | SessionPhase::Error)) {
+                st.sessions.remove(&session_id);
+            }
+            return;
+        }
+        if hook_name == "Rest" {
+            if let Some(session) = st.sessions.get_mut(&session_id) {
+                if matches!(session.phase, SessionPhase::Running | SessionPhase::Waiting) {
+                    session.phase = SessionPhase::Idle;
+                    session.updated_at = now;
+                }
+            }
+            return;
+        }
+
+        let entry = st
+            .sessions
+            .entry(session_id.clone())
+            .or_insert_with(|| AgentSession {
+                id: session_id.clone(),
+                agent: agent.to_string(),
+                phase: if hook_name == "SessionStart" { SessionPhase::Idle } else { SessionPhase::Running },
+                step_label: "准备中".into(),
+                command_active: false,
+                agy_command_floor: 0,
+                detail: String::new(),
+                cwd: cwd.clone(),
+                project: Self::project_from_cwd(&cwd),
+                started_at: now,
+                started_ms: now_ms(),
+                updated_at: now,
+                tasks: TaskProgress::default(),
+                result_at: None,
+                result_seen: false,
+                result_context: ResultContext::default(),
+                chain: Vec::new(),
+                turn: None,
+            });
+
+        let same_agy_turn = agent == "agy" && turn.is_some() && entry.turn.as_deref() == turn
+            && entry.phase == SessionPhase::Running;
+        if agent == "agy" && (hook_name == "UserPromptSubmit" || hook_name == "Working") {
+            if let Some(first_step) = event["initialNumSteps"].as_u64() {
+                entry.agy_command_floor = first_step;
+            } else if hook_name == "UserPromptSubmit" && !same_agy_turn {
+                entry.agy_command_floor = 0;
+            }
+        }
+        if agent == "agy" && matches!(hook_name, "PostToolUse" | "PostToolUseFailure")
+            && event["toolCall"]["name"] == "run_command"
+        {
+            if let Some(step) = event["stepIdx"].as_u64() {
+                entry.agy_command_floor = entry.agy_command_floor.max(step.saturating_add(1));
+            }
+        }
+        entry.updated_at = now;
+        if let Some(turn) = turn { entry.turn = Some(turn.to_owned()); }
+        if !cwd.is_empty() {
+            entry.cwd = cwd.clone();
+            entry.project = Self::project_from_cwd(&cwd);
+        }
+        if let Some(c) = chain {
+            if !c.is_empty() {
+                entry.chain = c;
+            }
+        }
+
+        if matches!(hook_name, "PreToolUse" | "Working" | "PostToolUse" | "PostToolUseFailure")
+            && matches!(entry.phase, SessionPhase::Idle | SessionPhase::Done | SessionPhase::Error)
+        {
+            entry.started_at = now;
+            entry.started_ms = now_ms();
+            entry.result_context = ResultContext::default();
+            entry.result_at = None;
+            entry.result_seen = false;
+        }
+
+        if !matches!(hook_name, "SessionStart" | "TaskCompleted") {
+            entry.command_active = false;
+        }
+        match hook_name {
+            "SessionStart" => {}
+            "UserPromptSubmit" if same_agy_turn => {
+                entry.step_label = "思考中".into();
+            }
+            "UserPromptSubmit" => {
+                entry.tasks.begin_turn();
+                entry.result_context = ResultContext::default();
+                entry.phase = SessionPhase::Running;
+                entry.started_at = now;
+                entry.started_ms = now_ms();
+                entry.result_at = None;
+                entry.result_seen = false;
+                entry.step_label = "思考中".into();
+                entry.detail = event["prompt"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(64)
+                    .collect();
+            }
+            "PreToolUse" => {
+                entry.phase = SessionPhase::Running;
+                let call = &event["call"];
+                let tool = event["tool_name"].as_str().or_else(|| event["toolName"].as_str())
+                    .or_else(|| call["tool"].as_str()).or_else(|| event["toolCall"]["name"].as_str()).unwrap_or("");
+                let input = event.get("tool_input").or_else(|| call.get("input"))
+                    .or_else(|| event["toolCall"].get("args")).unwrap_or(&Value::Null);
+                let call_id = event["tool_use_id"].as_str().or_else(|| call["id"].as_str());
+                entry.tasks.apply_tool(tool, input, call_id, &call["todo"]);
+                let (step, detail) = Self::describe_tool(tool, input);
+                let command = crate::agent_progress::command_step(tool, input);
+                entry.command_active = command.is_some();
+                entry.step_label = command.or_else(|| call["intent"].as_str().filter(|intent| !intent.is_empty()).map(str::to_owned))
+                    .unwrap_or_else(|| if step == "运行命令" { "干活中…".into() } else { step });
+                entry.detail = detail;
+                if matches!(tool, "AskUserQuestion" | "request_user_input") {
+                    entry.phase = SessionPhase::Waiting;
+                    entry.step_label = "等待回答".into();
+                }
+            }
+            "NeedsInput" => {
+                entry.phase = SessionPhase::Waiting;
+                entry.step_label = "等待输入".into();
+            }
+            "Working" => {
+                entry.phase = SessionPhase::Running;
+                entry.step_label = "思考中".into();
+            }
+            "PostToolUse" => {
+                entry.phase = SessionPhase::Running;
+                let call = &event["call"];
+                if call["todo"].is_object() {
+                    entry.tasks.apply_tool("", &Value::Null, call["id"].as_str(), &call["todo"]);
+                }
+                let step = event["step"].as_str().unwrap_or(&entry.step_label);
+                entry.result_context.record_tool(event, step, &entry.cwd, true);
+                entry.step_label = "整理结果".into();
+            }
+            "PostToolUseFailure" => {
+                entry.phase = SessionPhase::Running;
+                let step = event["step"].as_str().unwrap_or(&entry.step_label);
+                entry.result_context.record_tool(event, step, &entry.cwd, false);
+                entry.step_label = "处理异常".into();
+                entry.detail = event["error"].as_str().unwrap_or("").to_string();
+            }
+            "PermissionRequest" => {
+                entry.phase = SessionPhase::Waiting;
+                let tool = event["tool_name"].as_str().or_else(|| event["toolName"].as_str()).unwrap_or("操作");
+                let (step, detail) = Self::describe_tool(tool, &event["tool_input"]);
+                entry.step_label = format!("等待批准 · {step}");
+                entry.detail = detail;
+            }
+            "TaskCompleted" => entry.tasks.complete(event["task_id"].as_str().unwrap_or("")),
+            "Stop" | "Completed" => {
+                if entry.phase == SessionPhase::Done {
+                    return;
+                }
+                entry.phase = SessionPhase::Done;
+                entry.step_label = if event["review"] == true || state.as_deref() == Some("review") {
+                    "待审查"
+                } else { "已完成" }.into();
+                entry.result_at = Some(ts);
+                entry.result_seen = false;
+                entry.detail = ["last_assistant_message", "last_agent_message", "reply", "summary"].into_iter()
+                    .filter_map(|key| event[key].as_str())
+                    .map(crate::agent_result::notification_reply)
+                    .find(|reply| !reply.is_empty()).unwrap_or_default();
+            }
+            "Error" => {
+                entry.phase = SessionPhase::Error;
+                entry.step_label = "执行出错".into();
+                entry.result_at = Some(ts);
+                entry.result_seen = false;
+                let headline = event["error"]
+                    .as_str()
+                    .or_else(|| event["error"]["said"].as_str())
+                    .or_else(|| event["error"]["message"].as_str())
+                    .or_else(|| event["message"].as_str())
+                    .or_else(|| event["error_details"].as_str())
+                    .unwrap_or("");
+                let description = [event["error_details"].as_str(), event["error"]["detail"].as_str(),
+                    event["reply"].as_str(), event["last_assistant_message"].as_str()]
+                    .into_iter().flatten().find(|text| !text.trim().is_empty() && *text != headline).unwrap_or("");
+                entry.detail = crate::agent_result::failure_reply(headline, description);
+            }
+            _ => {
+                // 兼容 /state 的简洁格式：{ agent, session, state, step, completed, total }
+                if let Some(s) = event["state"].as_str().or_else(|| event["kind"].as_str()).or_else(|| event["mood"].as_str()) {
+                    match s.to_lowercase().as_str() {
+                        "working" | "running" | "thinking" => {
+                            if entry.phase != SessionPhase::Running {
+                                entry.started_at = now;
+                                entry.started_ms = now_ms();
+                                entry.result_context = ResultContext::default();
+                            }
+                            entry.phase = SessionPhase::Running;
+                            entry.result_at = None;
+                            entry.result_seen = false;
+                        }
+                        "waiting" | "approval" => entry.phase = SessionPhase::Waiting,
+                        "done" | "completed" | "review" if entry.phase != SessionPhase::Done => {
+                            entry.phase = SessionPhase::Done;
+                            entry.step_label = if s.eq_ignore_ascii_case("review") { "待审查" } else { "已完成" }.into();
+                            if let Some(summary) = event["reply"].as_str().or_else(|| event["detail"].as_str()) {
+                                entry.detail = crate::agent_result::notification_reply(summary);
+                            }
+                            entry.result_at = Some(ts);
+                            entry.result_seen = false;
+                        }
+                        "error" => {
+                            entry.phase = SessionPhase::Error;
+                            entry.result_at = Some(ts);
+                            entry.result_seen = false;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(step) = event["step"].as_str().or_else(|| event["label"].as_str()) {
+                    if !step.is_empty() {
+                        entry.step_label = step.to_string();
+                    }
+                }
+                if let Some(d) = event["detail"].as_str() {
+                    entry.detail = d.to_string();
+                }
+                if let (Some(done), Some(total)) = (event["completed"].as_u64(), event["total"].as_u64()) {
+                    entry.tasks.set_counts(done, total);
+                }
+            }
+        }
+    }
+
+    /// 登记阻塞式审批请求，返回 ask_id；用户点击按钮或超时后通过 tx 回复 HTTP 钩子
+    pub fn add_pending_ask(
+        &self,
+        agent: &str,
+        event: &Value,
+        tx: Sender<Option<Value>>,
+        timeout_s: u64,
+    ) -> Option<u64> {
+        let mut st = self.inner.lock().unwrap();
+        if !st.approval_visible { return None; }
+        let ask_id = st.next_ask_id;
+        st.next_ask_id += 1;
+
+        let session_id = event["session_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(agent)
+            .to_string();
+        let cwd = event["cwd"].as_str().unwrap_or("");
+        let project = Self::project_from_cwd(cwd);
+        let tool_name = event["tool_name"].as_str().or_else(|| event["toolName"].as_str()).unwrap_or("Tool").to_string();
+        let (summary, detail) = Self::describe_tool(&tool_name, &event["tool_input"]);
+
+        st.asks.push(PendingAskEntry {
+            view: PendingAskView {
+                ask_id,
+                session_id,
+                agent: agent.to_string(),
+                project,
+                tool_name,
+                summary,
+                detail,
+                created_at: Instant::now(),
+                timeout_s,
+            },
+            tx: Some(tx),
+        });
+        Some(ask_id)
+    }
+
+    /// 用户在灵动岛审批卡上选择：allow / deny / dismiss（交回终端）
+    pub fn resolve_ask(&self, ask_id: u64, decision: &str) -> bool {
+        if !matches!(decision, "allow" | "deny" | "dismiss") { return false; }
+        let mut st = self.inner.lock().unwrap();
+        let Some(pos) = st.asks.iter().position(|a| a.view.ask_id == ask_id) else {
+            return false;
+        };
+        let mut entry = st.asks.remove(pos);
+        let payload = match decision {
+            "allow" => Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "allow" }
+                }
+            })),
+            "deny" => Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "deny", "message": "已在灵动岛拒绝此操作" }
+                }
+            })),
+            _ => Some(json!({})), // 交回终端自行确认
+        };
+        if let Some(tx) = entry.tx.take() {
+            let _ = tx.send(payload);
+        }
+        if let Some(sess) = st.sessions.get_mut(&entry.view.session_id) {
+            if decision == "allow" {
+                sess.phase = SessionPhase::Running;
+                sess.step_label = format!("已批准 · {}", entry.view.summary);
+            } else if decision == "deny" {
+                sess.phase = SessionPhase::Running;
+                sess.step_label = "已拒绝操作".into();
+            } else {
+                sess.step_label = format!("请在 {} 中处理", Self::agent_display_name(&entry.view.agent));
+            }
+            sess.updated_at = Instant::now();
+        }
+        true
+    }
+
+    pub(crate) fn observe_desktop_results(&self, results: &[crate::token_usage::DesktopResult]) {
+        if results.is_empty() { return; }
+        let mut state = self.inner.lock().unwrap();
+        for result in results.iter().filter(|result| result.ended_at > self.started_ms) {
+            let cursor = state.desktop_results.entry(result.session.clone()).or_default();
+            if result.ended_at < *cursor { continue; }
+            let updated_result = result.ended_at > *cursor;
+            *cursor = result.ended_at;
+            if let Some(session) = state.sessions.get_mut(&result.session) {
+                let same_turn = session.turn.as_deref().map_or_else(
+                    || session.result_at.is_some_and(|at| at >= result.since && at.abs_diff(result.ended_at) <= 5000),
+                    |turn| turn == result.turn,
+                );
+                if same_turn && session.result_at.is_some() {
+                    if session.detail.is_empty() { session.detail.clone_from(&result.reply); }
+                    session.result_context.merge_files_and_steps(&result.context);
+                    continue;
+                }
+                if !same_turn && session.started_ms > result.since
+                    || session.result_at.is_some_and(|at| at >= result.ended_at)
+                {
+                    continue;
+                }
+            }
+            if !updated_result { continue; }
+            let now = Instant::now();
+            let elapsed = std::time::Duration::from_millis(result.ended_at.saturating_sub(result.since));
+            let phase = if result.failed { SessionPhase::Error } else { SessionPhase::Done };
+            let session = state.sessions.entry(result.session.clone()).or_insert_with(|| AgentSession {
+                id: result.session.clone(), agent: "codex".into(), phase, step_label: String::new(), command_active: false,
+                agy_command_floor: 0,
+                cwd: String::new(), project: result.project.clone(), detail: String::new(),
+                started_at: now.checked_sub(elapsed).unwrap_or(now), started_ms: result.since,
+                updated_at: now, tasks: TaskProgress::default(), result_at: None, result_seen: false,
+                result_context: ResultContext::default(), chain: Vec::new(), turn: None,
+            });
+            session.phase = phase;
+            session.step_label = if result.failed { "执行出错" } else { "已完成" }.into();
+            session.turn = Some(result.turn.clone());
+            session.updated_at = now;
+            session.result_at = Some(result.ended_at);
+            session.result_seen = false;
+            session.detail.clone_from(&result.reply);
+            session.result_context.merge_files_and_steps(&result.context);
+        }
+    }
+
+    /// 清理超时的审批挂起和长期静默会话，并自动检测前台窗口标记结果已查看
+    pub(crate) fn antigravity_running(&self) -> bool {
+        self.inner.lock().unwrap().sessions.values().any(|session|
+            session.agent == "agy" && session.phase == SessionPhase::Running)
+    }
+
+    pub fn tick(&self) {
+        let now = Instant::now();
+        let mut st = self.inner.lock().unwrap();
+
+        // 1. 审批超时交回终端
+        let mut expired_indices = Vec::new();
+        for (i, a) in st.asks.iter().enumerate() {
+            if now.duration_since(a.view.created_at).as_secs() >= a.view.timeout_s {
+                expired_indices.push(i);
+            }
+        }
+        for i in expired_indices.into_iter().rev() {
+            let mut entry = st.asks.remove(i);
+            if let Some(tx) = entry.tx.take() {
+                let _ = tx.send(Some(json!({})));
+            }
+        }
+
+        // 2. 自动清理已完成且已查看超过 30 秒的旧记录，或运行超 25 分钟无心跳的孤儿记录
+        st.sessions.retain(|_, s| {
+            let idle = now.duration_since(s.updated_at).as_secs();
+            match s.phase {
+                SessionPhase::Done | SessionPhase::Error => !(s.result_seen && idle > 30) && idle < 1800,
+                SessionPhase::Running => idle < 1500,
+                SessionPhase::Waiting => idle < 600,
+                SessionPhase::Idle => idle < 1800,
+            }
+        });
+
+        // Compare the foreground window even when there are no results so a new result
+        // in an already open window can first be announced.
+        if st.last_fg_poll.is_some_and(|at| now.duration_since(at).as_millis() < 200) { return; }
+        st.last_fg_poll = Some(now);
+        let Some((fg_hwnd, fg_pid, fg_exe, fg_title)) = jump_native::foreground_info() else { return; };
+        let key = (fg_hwnd, fg_title.clone());
+        let changed = st.last_fg_key.replace(key.clone()).is_some_and(|previous| previous != key);
+        if !changed { return; }
+        let unseen_ids: Vec<_> = st
+            .sessions
+            .values()
+            .filter(|s| matches!(s.phase, SessionPhase::Done | SessionPhase::Error) && !s.result_seen)
+            .map(|s| {
+                let mut hints = Vec::new();
+                if !s.project.is_empty() {
+                    hints.push(s.project.clone());
+                }
+                (s.id.clone(), s.result_at.unwrap_or_default(), s.agent.clone(), s.chain.clone(), hints)
+            })
+            .collect();
+
+        let title = fg_title.to_lowercase();
+        let matched: Vec<_> = unseen_ids.into_iter().filter_map(|(id, _, agent, chain, hints)| {
+            if !jump_native::foreground_matches_session(fg_pid, &fg_exe, &chain, &agent) {
+                return None;
+            }
+            let named = hints.iter().any(|hint| hint.chars().count() >= 2 && title.contains(&hint.to_lowercase()));
+            Some((id, named))
+        }).collect();
+        let has_named = matched.iter().any(|(_, named)| *named);
+        for (id, named) in matched {
+            if named || !has_named {
+                if let Some(session) = st.sessions.get_mut(&id) {
+                    session.result_seen = true;
+                }
+            }
+        }
+    }
+
+    pub fn unseen_results_json(&self) -> Vec<Value> {
+        let st = self.inner.lock().unwrap();
+        st.sessions
+            .values()
+            .filter(|s| matches!(s.phase, SessionPhase::Done | SessionPhase::Error) && !s.result_seen)
+            .filter_map(|s| {
+                Some(json!({
+                    "id": s.id,
+                    "agent": s.agent,
+                    "resultAt": s.result_at?,
+                }))
+            })
+            .collect()
+    }
+
+    pub fn mark_result_seen(&self, id: &str, result_at: Option<u64>) -> bool {
+        let mut st = self.inner.lock().unwrap();
+        let Some(s) = st.sessions.get_mut(id) else {
+            return false;
+        };
+        if s.result_seen || !matches!(s.phase, SessionPhase::Done | SessionPhase::Error) {
+            return false;
+        }
+        if result_at.is_some() && s.result_at != result_at { return false; }
+        s.result_seen = true;
+        true
+    }
+
+    pub fn jump_to_session(&self, session_id: &str) -> bool {
+        self.jump_to_session_at(session_id, SessionLookup::Current)
+    }
+
+    pub(crate) fn reopen_todo_session(&self, session_id: &str, agent: &str, project: &str) -> bool {
+        self.jump_to_session_at(session_id, SessionLookup::Source { agent, project })
+    }
+
+    pub fn jump_to_result(&self, session_id: &str, epoch: u64) -> bool {
+        self.jump_to_session_at(session_id, SessionLookup::Result(epoch))
+    }
+
+    fn jump_to_session_at(&self, session_id: &str, lookup: SessionLookup) -> bool {
+        let target = {
+            let st = self.inner.lock().unwrap();
+            st.sessions.get(session_id).filter(|s| match lookup {
+                SessionLookup::Current => true,
+                SessionLookup::Result(epoch) => s.result_at == Some(epoch),
+                SessionLookup::Source { agent, project } => s.agent == agent && (project.is_empty() || s.project == project),
+            }).map(|session| {
+                let hints = (!session.project.is_empty()).then(|| session.project.clone()).into_iter().collect::<Vec<_>>();
+                (session.chain.clone(), hints, session.agent.clone(), session.result_at)
+            })
+        };
+        let Some((chain, hints, agent, result_at)) = target else { return false };
+        let policy = match lookup {
+            SessionLookup::Source { .. } => jump_native::SessionWindow::Identified,
+            _ => jump_native::SessionWindow::BestEffort,
+        };
+        let opened = jump_native::jump_to_session(&chain, &hints, &agent, policy);
+        if let Some(at) = result_at.filter(|_| opened) {
+            self.mark_result_seen(session_id, Some(at));
+        }
+        opened
+    }
+
+    pub fn seen_agents(&self) -> BTreeMap<String, u64> {
+        self.inner.lock().unwrap().seen_agents.clone()
+    }
+
+    pub fn summary(&self) -> AgentHudSummary {
+        let now = Instant::now();
+        let st = self.inner.lock().unwrap();
+        let mut running: Vec<AgentSession> = st
+            .sessions
+            .values()
+            .filter(|s| matches!(s.phase, SessionPhase::Running | SessionPhase::Waiting))
+            .cloned()
+            .collect();
+        running.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        let unseen: Vec<AgentSession> = st
+            .sessions
+            .values()
+            .filter(|s| matches!(s.phase, SessionPhase::Done | SessionPhase::Error) && !s.result_seen)
+            .cloned()
+            .collect();
+
+        let running_count = running
+            .iter()
+            .filter(|s| s.phase == SessionPhase::Running)
+            .count();
+        let waiting_count = running
+            .iter()
+            .filter(|s| s.phase == SessionPhase::Waiting)
+            .count()
+            .max(st.asks.len());
+
+        let primary = running.first();
+        let (completed_tasks, total_tasks) = primary.map(|s| s.tasks.counts()).unwrap_or_default();
+
+        AgentHudSummary {
+            running_count,
+            waiting_count,
+            unseen_done_count: unseen.len(),
+            primary_agent: primary.map(|s| s.agent.clone()),
+            primary_session_id: primary.map(|s| s.id.clone()),
+            primary_step: primary
+                .map(|s| if s.phase == SessionPhase::Waiting || s.command_active { s.step_label.clone() }
+                    else { s.tasks.active_label().unwrap_or(&s.step_label).to_owned() })
+                .unwrap_or_default(),
+            elapsed_s: primary
+                .map(|s| now.duration_since(s.started_at).as_secs())
+                .unwrap_or(0),
+            completed_tasks,
+            total_tasks,
+            top_ask: st.asks.first().map(|a| a.view.clone()),
+            unseen_results: unseen,
+            active_sessions: running,
+        }
+    }
+
+    /// 供 `--preview` 展示 M4 审批卡与任务栏运行步骤用（正常启动绝不调用）
+    pub fn seed_preview_sample(&self) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        self.ingest_hook(
+            "claude",
+            &json!({
+                "session_id": "preview-claude-1",
+                "hook_event_name": "PreToolUse",
+                "cwd": "C:\\Preview\\Wakuwaku-Native",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": "src/local_server.rs" }
+            }),
+            None,
+        );
+        {
+            let mut st = self.inner.lock().unwrap();
+            if let Some(s) = st.sessions.get_mut("preview-claude-1") {
+                s.tasks.set_counts(3, 5);
+                s.started_at = Instant::now() - std::time::Duration::from_secs(102);
+            }
+        }
+        self.set_approval_visible(true);
+        let _ = self.add_pending_ask(
+            "claude",
+            &json!({
+                "session_id": "preview-claude-1",
+                "cwd": "C:\\Preview\\Wakuwaku-Native",
+                "tool_name": "Bash",
+                "tool_input": { "command": "cargo build --release --bin Wakuwaku-Native" }
+            }),
+            tx,
+            290,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_completion_is_announced_once_and_past_runs_are_not_replayed() {
+        let hub = AgentHub::new(0);
+        let result = crate::token_usage::DesktopResult {
+            session: "desktop".into(), turn: "new".into(), project: "Wakuwaku".into(), failed: false,
+            since: hub.started_ms, ended_at: hub.started_ms + 1,
+            reply: "已完成桌面通知移植。".into(),
+            context: ResultContext { files: vec!["src/main.rs".into()], steps: Vec::new() },
+        };
+        hub.observe_desktop_results(&[crate::token_usage::DesktopResult {
+            session: "past".into(), ended_at: hub.started_ms, ..result.clone()
+        }]);
+        assert!(hub.unseen_results_json().is_empty());
+
+        hub.observe_desktop_results(std::slice::from_ref(&result));
+        assert_eq!(hub.unseen_results_json()[0]["resultAt"], result.ended_at);
+        let summary = hub.summary();
+        assert_eq!(summary.unseen_results[0].detail, result.reply);
+        assert_eq!(summary.unseen_results[0].result_context.files, ["src/main.rs"]);
+        let mut late = result.clone();
+        late.context.files.push("src/late.rs".into());
+        hub.observe_desktop_results(&[late]);
+        assert_eq!(hub.summary().unseen_results[0].result_context.files, ["src/main.rs", "src/late.rs"]);
+        hub.ingest_hook("codex", &json!({"hook_event_name":"Stop","session_id":"desktop","turn_id":"new"}), None);
+        hub.ingest_hook("codex", &json!({
+            "hook_event_name":"PostToolUse","session_id":"desktop","turn_id":"new",
+            "tool_name":"Edit","tool_input":{"file_path":"src/after-stop.rs"}
+        }), None);
+        assert_eq!(hub.summary().unseen_results[0].result_context.files, ["src/main.rs", "src/late.rs", "src/after-stop.rs"]);
+        hub.ingest_hook("codex", &json!({"hook_event_name":"SessionEnd","session_id":"desktop"}), None);
+        assert_eq!(hub.unseen_results_json().len(), 1);
+        assert!(hub.mark_result_seen("desktop", Some(result.ended_at)));
+        hub.observe_desktop_results(&[result]);
+        assert!(hub.unseen_results_json().is_empty());
+    }
+
+    #[test]
+    fn result_metadata_keeps_successful_edits_and_the_last_three_tool_steps() {
+        let mut context = ResultContext::default();
+        report_edit(&mut context, "a.rs", "读取问题", true);
+        report_edit(&mut context, "b.rs", "保存修改", true);
+        report_edit(&mut context, "b.rs", "继续修改", true);
+        report_edit(&mut context, "blocked.rs", "校验失败", false);
+        assert_eq!(context.files, ["a.rs", "b.rs"]);
+        assert_eq!(context.steps.len(), 3);
+        assert_eq!(context.steps[0], ("保存修改".into(), true));
+        assert_eq!(context.steps[2], ("校验失败".into(), false));
+
+        fn report_edit(context: &mut ResultContext, path: &str, label: &str, ok: bool) {
+            context.record_tool(&json!({"tool_name":"Edit","tool_input":{"file_path":path}}), label, "", ok);
+        }
+    }
+
+    #[test]
+    fn result_paths_follow_the_session_directory_and_keep_all_patch_files() {
+        let mut context = ResultContext::default();
+        let cwd = r"C:\Demo\项目";
+        context.record_tool(&json!({"tool_name":"apply_patch","tool_input":{"command":
+            "*** Update File: c:/demo/项目/src/main.rs\n*** Add File: C:\\Demo\\项目\\src\\layout.rs\n*** Delete File: C:/Demo/项目-old/outside.rs"
+        }}), "改文件", cwd, true);
+        context.record_tool(&json!({"call":{"tool":"Edit","file":"C:/Demo/项目/src/main.rs"}}), "改文件", cwd, true);
+        assert_eq!(context.files, ["src/main.rs", "src/layout.rs", "C:/Demo/项目-old/outside.rs"]);
+    }
+
+    #[test]
+    fn shows_plan_counts_for_the_same_session_as_the_step_and_timer() {
+        let hub = AgentHub::new(0);
+        let hook = |event| hub.ingest_hook("claude", &event, None);
+        hook(json!({"session_id": "a", "hook_event_name": "SessionStart"}));
+        assert_eq!(hub.summary().running_count, 0);
+
+        hook(json!({"session_id": "a", "hook_event_name": "UserPromptSubmit"}));
+        hook(json!({"session_id": "a", "hook_event_name": "PostToolUse", "tool_name": "Read"}));
+        assert_eq!(hub.summary().total_tasks, 0);
+
+        hook(json!({"session_id": "a", "hook_event_name": "PreToolUse", "tool_name": "TodoWrite",
+            "tool_input": {"todos": [
+                {"content": "Review", "status": "completed"},
+                {"content": "Build", "activeForm": "Building", "status": "in_progress"}
+            ]}
+        }));
+        let summary = hub.summary();
+        assert_eq!((summary.completed_tasks, summary.total_tasks), (1, 2));
+        assert_eq!(summary.primary_step, "Building");
+        hook(json!({"session_id":"a","hook_event_name":"PreToolUse","tool_name":"PowerShell",
+            "tool_input":{"command":"Set-Location project; cargo test --locked | Out-String"}}));
+        assert_eq!(hub.summary().primary_step, "Set-Location project; cargo test --locked | Out-String");
+        hook(json!({"session_id": "a", "hook_event_name": "SubagentStop"}));
+        assert_eq!(hub.summary().unseen_done_count, 0);
+
+        hub.ingest_hook("codex", &json!({"session": "b", "type": "turnStart"}), None);
+        let summary = hub.summary();
+        assert_eq!(summary.primary_session_id.as_deref(), Some("b"));
+        assert_eq!(summary.total_tasks, 0);
+        hub.ingest_hook("codex", &json!({"session": "b", "type": "rest"}), None);
+        assert_eq!(hub.summary().total_tasks, 2);
+    }
+
+    #[test]
+    fn applies_normalized_plan_updates_by_task_id() {
+        let hub = AgentHub::new(0);
+        let send = |kind: &str, id: &str, todo| hub.ingest_hook("opencode", &json!({
+            "session": "plan", "type": kind, "call": {"id": id, "tool": "TaskCreate", "todo": todo}
+        }), None);
+        let add = json!({"change": "add", "item": {"text": "Verify", "status": "pending"}});
+        send("toolStart", "one", add.clone());
+        send("toolDone", "one", add);
+        send("toolDone", "two", json!({"change": "update", "id": "1", "status": "completed"}));
+        let summary = hub.summary();
+        assert_eq!((summary.completed_tasks, summary.total_tasks), (1, 1));
+        send("toolStart", "three", json!({"change": "update", "id": "1", "status": "deleted"}));
+        assert_eq!(hub.summary().total_tasks, 0);
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_visible_pending_request_can_return_a_decision() {
+        let hub = AgentHub::new(0);
+        let prompt = json!({"session_id": "a", "hook_event_name": "PermissionRequest", "tool_name": "Read"});
+        let (send, receive) = std::sync::mpsc::channel();
+        assert!(hub.add_pending_ask("codex", &prompt, send, 10).is_none());
+        assert!(receive.try_recv().is_err());
+
+        hub.set_approval_visible(true);
+        hub.ingest_hook("codex", &prompt, None);
+        let (send, receive) = std::sync::mpsc::channel();
+        let id = hub.add_pending_ask("codex", &prompt, send, 10).unwrap();
+        assert!(!hub.resolve_ask(id, "unknown"));
+        assert!(hub.resolve_ask(id, "deny"));
+        assert_eq!(receive.try_recv().unwrap().unwrap()["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert!(!hub.resolve_ask(id, "allow"));
+
+        let (send, receive) = std::sync::mpsc::channel();
+        hub.add_pending_ask("codex", &prompt, send, 10).unwrap();
+        hub.set_approval_visible(false);
+        assert!(receive.try_recv().is_err());
+        assert!(hub.summary().top_ask.is_none());
+    }
+
+    #[test]
+    fn late_codex_callbacks_do_not_reopen_a_finished_turn() {
+        let hub = AgentHub::new(0);
+        let hook = |event, turn| hub.ingest_hook("codex", &json!({
+            "session_id": "a", "turn_id": turn, "hook_event_name": event
+        }), None);
+        hook("UserPromptSubmit", "one");
+        hook("Stop", "one");
+        let at = hub.unseen_results_json()[0]["resultAt"].as_u64().unwrap();
+        hook("PostToolUse", "one");
+        assert_eq!(hub.summary().unseen_done_count, 1);
+        assert_eq!(hub.summary().running_count, 0);
+        assert!(!hub.mark_result_seen("a", Some(at + 1)));
+        assert!(hub.mark_result_seen("a", Some(at)));
+        hook("UserPromptSubmit", "two");
+        hook("Stop", "one");
+        assert_eq!(hub.summary().running_count, 1);
+    }
+}

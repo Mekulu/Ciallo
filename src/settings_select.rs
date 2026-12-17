@@ -1,0 +1,118 @@
+//! Shared liquid Select for settings. Each page owns its selection and dismissal rules.
+use super::*;
+use crate::primitives::draw_icon_check;
+use skia_safe::PathBuilder;
+
+pub(super) struct Choice {
+    pub label: &'static str,
+    pub note: &'static str,
+    pub action: SettingsAction,
+    pub selected: bool,
+    pub marked: bool,
+}
+
+pub(super) fn tick(progress: &mut f32, open: bool, dt: f32, reduced: bool) -> bool {
+    let old = *progress;
+    *progress = if reduced {
+        if open { 1.0 } else { 0.0 }
+    } else if open {
+        (old + dt / 0.28).min(1.0)
+    } else {
+        (old - dt / 0.18).max(0.0)
+    };
+    old != *progress
+}
+
+impl SettingsPanel {
+    pub(super) fn draw_select_trigger(&mut self, canvas: &Canvas, assets: &AssetLibrary, rect: Rect,
+        current: &str, action: SettingsAction, progress: f32,
+    ) {
+        let ctx = UiCtx::current();
+        let pulse = (progress * std::f32::consts::PI).sin();
+        let face = rect.with_outset((1.8 * pulse, 1.1 * pulse));
+        self.draw_liquid_btn(canvas, face, face.height() * 0.5, ButtonStyle::themed(ButtonRole::Glass), &action, |c, r| {
+            let spec = ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary)).emphasized(true);
+            assets.fonts.draw_text_centered_y(c, current, r.left + 15.0, r.center_y(), r.width() - 45.0, &spec);
+            c.save();
+            c.translate((r.right - 17.0, r.center_y()));
+            c.rotate(180.0 * progress, None);
+            draw_chevron(c, 0.0, 0.0, 13.0, 1.0, ctx.text(TextScale::Body,TextInk::Role(TextRole::Secondary)).color);
+            c.restore();
+        });
+        self.push_viewport_btn(rect, action);
+    }
+
+    pub(super) fn draw_select_menu(&mut self, canvas: &Canvas, assets: &AssetLibrary,
+        anchor: Rect, p: f32, open: bool, cursor: Option<usize>, items: impl ExactSizeIterator<Item = Choice>,
+    ) {
+        if p <= 0.0 || items.len() == 0 { return; }
+        let n = items.len() as f32;
+        let space = self.viewport_rect.bottom - anchor.bottom - 7.0;
+        let row_h = ((space - 12.0) / n).clamp(23.0, 30.0);
+        let height = n * row_h + 12.0;
+        let top = (anchor.bottom + 7.0).min(self.viewport_rect.bottom - height);
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let pop = (p * std::f32::consts::PI * 2.0).sin() * (1.0 - p);
+        let h = 14.0 + (height - 14.0) * ease;
+        let width = anchor.width() * (0.90 + 0.10 * ease + pop * 0.045);
+        let rect = Rect::from_xywh(anchor.center_x() - width * 0.5,
+            anchor.bottom + (top - anchor.bottom) * ease - 3.0 * pop, width, h);
+        let ctx = UiCtx::current();
+        // A short concave bridge stretches from the pill, then releases the list.
+        if p < 0.52 && rect.top > anchor.bottom {
+            let t = p / 0.52;
+            let a = anchor.center_x();
+            let span = (1.0 - t) * width * 0.33 + 9.0;
+            let waist = span * (1.0 - t);
+            let y0 = anchor.bottom - 1.0;
+            let y1 = rect.top + 1.0;
+            let mut path = PathBuilder::new();
+            path.move_to((a - span,y0)).line_to((a + span,y0))
+                .cubic_to((a + waist,y0), (a + waist,y1), (a + span,y1))
+                .line_to((a - span,y1))
+                .cubic_to((a - waist,y1), (a - waist,y0), (a - span,y0)).close();
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true).set_color(theme::opacity(theme::surface_style(SurfaceRole::Popup).fill, (1.0-t)*0.95));
+            canvas.draw_path(&path.detach(), &paint);
+        }
+        let radius = 18.0_f32.min(rect.height()*0.5);
+        theme::draw_tooltip_surface(canvas, rect, radius, SurfaceRole::Popup);
+        canvas.save();
+        canvas.clip_rrect(skia_safe::RRect::new_rect_xy(rect, radius, radius), ClipOp::Intersect, true);
+        for (i, Choice { label, note, action, selected, marked }) in items.enumerate() {
+            let arrival = ((p - 0.09 - 0.26 * i as f32 / n) / 0.60).clamp(0.0,1.0);
+            if arrival <= 0.0 { continue; }
+            let hot = cursor.map_or_else(|| self.hovered.as_ref() == Some(&action), |idx| i == idx);
+            let row = Rect::from_xywh(rect.left + 6.0, rect.top + 6.0 + row_h * i as f32,
+                rect.width() - 12.0, row_h);
+            if row.top >= rect.bottom { continue; }
+            let text = ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary)).emphasized(selected);
+            let secondary = ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
+            let cy = row.center_y() - (1.0 - arrival) * 4.0;
+            if hot || selected {
+                let role = if self.pressed.as_ref() == Some(&action) || selected {SurfaceRole::ActivePill} else {SurfaceRole::HoverSurface};
+                theme::draw_surface(canvas, row.with_inset((0.0,0.5)), 12.0, role);
+            }
+            if selected {
+                draw_icon_check(canvas, row.left+13.0, cy, 15.0, theme::opacity(theme::accent(AccentRole::Blue),arrival));
+            }
+            let mut text = text;
+            text.color = theme::opacity(text.color,arrival);
+            assets.fonts.draw_text_centered_y(canvas, label, row.left+27.0, cy, row.width() - if marked { 47.0 } else if note.is_empty() { 34.0 } else { 85.0 }, &text);
+            if marked {
+                let mut dot = Paint::default();
+                dot.set_anti_alias(true).set_color(theme::opacity(theme::fill_accent(AccentRole::Blue), arrival));
+                canvas.draw_circle((row.right - 12.0, cy), 2.4, &dot);
+            }
+            if !note.is_empty() {
+                let mut caption = secondary.align(TextAlign::Right);
+                caption.color = theme::opacity(caption.color,arrival);
+                assets.fonts.draw_text_centered_y(canvas,note,row.right-64.0,cy,54.0,&caption);
+            }
+            if open && row.bottom <= rect.bottom {
+                self.push_viewport_btn(row, action);
+            }
+        }
+        canvas.restore();
+    }
+}

@@ -1,0 +1,87 @@
+// Cap proportions and check geometry follow Bilal Abdullah Gürşen's Checkbox.tsx
+// (bilalgursen/liquid-glass, MIT; see ../../../THIRD_PARTY_NOTICES.md).
+// Local coordinates are measured in resting cap radii. The shader bends the
+// recessed well, accent, and advancing stroke together before lighting the cap.
+uniform float4 state; // check, press, device pixel width, glass
+layout(color) uniform half4 ring;
+layout(color) uniform half4 fill;
+layout(color) uniform half4 ink;
+
+half4 layer(half4 color, float coverage) {
+    float alpha = color.a * coverage;
+    return half4(color.rgb * alpha, alpha);
+}
+
+half4 over(half4 lower, half4 upper) {
+    return upper + lower * (1.0 - upper.a);
+}
+
+float highlight(float distance, float width) {
+    float d = distance / width;
+    return exp(-d * d);
+}
+
+float segmentDistance(float2 p, float2 a, float2 b, float fraction) {
+    float2 v = b - a;
+    float t = clamp(dot(p - a, v) / dot(v, v), 0.0, fraction);
+    return length(p - a - t * v);
+}
+
+half4 well(float2 p, float progress, float aa, bool glass, float inkClarity) {
+    // dist and stroke coordinates are relative to the well's diameter.
+    float r = length(p);
+    float coverage = 1.0 - smoothstep(0.5 - aa, 0.5 + aa, r);
+    float border = smoothstep(0.438 - aa, 0.438 + aa, r);
+    float tint = glass ? mix(0.045, 0.45, border) : border;
+    half4 surface = over(layer(ring, tint * (1.0 - progress)), layer(fill, progress));
+    if (progress > 0.02) {
+        float2 start = float2(-0.27, 0.02), elbow = float2(-0.08, 0.20), tip = float2(0.29, -0.20);
+        float first = length(elbow - start), second = length(tip - elbow);
+        float visible = (first + second) * progress;
+        float d = segmentDistance(p, start, elbow, min(visible / first, 1.0));
+        if (visible > first) {
+            d = min(d, segmentDistance(p, elbow, tip, (visible - first) / second));
+        }
+        surface = over(surface, layer(ink, inkClarity * progress * (1.0 - smoothstep(0.065 - aa, 0.065 + aa, d))));
+    }
+    return surface * coverage;
+}
+
+half4 main(float2 p) {
+    float check = state.x, press = state.y, pixel = state.z;
+    if (state.w < 0.5) {
+        float diameter = 2.0 - 0.08 * press;
+        return well(p / diameter, check, pixel * 0.5 / diameter, false, 1.0);
+    }
+    // A 120-unit cap covers a 100-unit well. The cap swells independently
+    // of the stationary well. Refraction is already present at rest.
+    float cap = 1.0 + 0.18 * press;
+    float radius = length(p), depth = cap - radius;
+    float2 normal = p / max(radius, 0.0001);
+    float bevel = mix(0.84, 1.22, press);
+    // The reference bends only the outer 35% of the bevel. At native icon
+    // sizes fine strokes lose focus in that band while the accent remains visible.
+    float edge = 1.0 - smoothstep(0.0, bevel * 0.35, depth);
+    float bend = mix(0.40, 0.73, press) * pow(edge, 1.6);
+    float2 seen = p - normal * bend;
+    float aa = (pixel * 0.5 + edge * 0.015) * 0.60;
+    float inkClarity = 1.0 - smoothstep(0.70, 0.80, radius / cap);
+    half4 surface = well(seen * 0.60, check, aa, true, inkClarity);
+    float opacity = max(max(ring.a, fill.a), ink.a);
+    float2 light = float2(-0.60, -0.80);
+    float angle = dot(normal, light);
+    float band = highlight(depth - 0.17, 0.14);
+    float shade = (0.025 * edge + 0.065 * band) * (0.8 - 0.35 * angle);
+    surface = over(surface, layer(half4(0.04, 0.07, 0.11, opacity), shade));
+    float rimWidth = max(0.74 * pixel, 0.041);
+    float line = 1.0 - smoothstep(0.0, 1.30 * rimWidth, abs(depth - rimWidth));
+    surface = over(surface, layer(ring, (1.0 - check) * line * 0.62));
+    float facing = max(angle, 0.0), away = max(-angle, 0.0);
+    float glint = line * (0.17 + 0.58 * facing * facing + 0.40 * away * away);
+    float caustic = 0.10 * away * away * highlight(depth - 0.15, 0.09);
+    surface = over(surface, layer(half4(1.0, 1.0, 1.0, opacity), glint + caustic));
+    float coverage = smoothstep(-0.5 * pixel, 0.5 * pixel, depth);
+    float shadowDepth = length(p - float2(0.0, 0.15 + 0.08 * press)) - cap;
+    float shadow = (0.08 + 0.04 * press) * (1.0 - smoothstep(-0.25, 0.36, shadowDepth));
+    return over(layer(half4(0.0, 0.0, 0.0, opacity), shadow * (1.0 - coverage)), surface * coverage);
+}

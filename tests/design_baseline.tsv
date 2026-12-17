@@ -1,0 +1,6 @@
+# file function color text material implicit legacy
+src/main.rs	export_preview	3	0	0	0	0
+src/messenger/native.rs	<module>	0	0	0	1	0
+src/window.rs	<module>	0	0	0	1	0
+src/window.rs	advance_visibility	1	0	0	0	0
+src/window.rs	present_controls	1	0	0	4	0

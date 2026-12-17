@@ -1,0 +1,60 @@
+use crate::design::colors::SemanticPalette;
+use crate::design::palette::{face, white, Accents, Buttons, MaterialPalette, Surfaces, TextPalette, NONE};
+use crate::assets::tokens::colors::{rgb, rgba};
+
+pub(super) const DARK_GLASS: MaterialPalette = MaterialPalette {
+    text: TextPalette {
+        primary: rgb(246,249,254), secondary: rgb(212,222,234), tertiary: rgb(176,188,204),
+        muted: rgb(143,157,175), on_solid: rgb(18,28,42),
+    },
+    weight_lift: 0,
+    semantic: SemanticPalette {
+        heat_tokens: [rgb(31,39,50), rgb(54,70,126), rgb(54,103,194), rgb(48,156,216), rgb(125,218,255)],
+        heat_cost: [rgb(31,39,50), rgb(104,68,41), rgb(174,109,46), rgb(235,149,59), rgb(255,213,114)],
+        popup: rgba(43,53,69,191),
+        selection_fill: rgb(56, 87, 132),
+        selection_text: rgb(252, 254, 255),
+        focus: rgb(158, 203, 255),
+        scroll: rgba(191, 210, 231, 150),
+        grid: rgba(194, 214, 232, 72),
+        track: rgba(172, 194, 216, 86),
+        code_fill: rgb(38, 47, 62),
+        quote_fill: rgba(144, 178, 215, 38),
+        link: rgb(146, 194, 255),
+        link_hover: rgb(185, 219, 255),
+        code: rgb(216, 231, 255),
+        disabled: rgb(133, 147, 161),
+        placeholder: rgb(182, 194, 208),
+        immersive: rgb(250, 252, 255),
+        tint_alpha: 36,
+        edge_alpha: 128,
+        sky: [0.88, 0.80, 0.68],
+    },
+    surfaces: Surfaces {
+        group: face(rgba(212,226,242,17), white(19), 1.0),
+        nested: face(rgba(213,226,242,24), white(20), 1.0),
+        hover: face(rgba(220,232,246,39), white(25), 1.0),
+        well: face(rgba(4,10,19,58), white(23), 1.0),
+        active: face(rgba(221,234,249,48), white(47), 1.0),
+        track: face(rgba(206,220,237,44), white(23), 1.0),
+        selected: face(rgba(117,170,239,49), rgba(171,206,255,84), 1.0),
+        thumb: face(rgb(246,250,255), white(143), 1.0),
+    },
+    buttons: Buttons {
+        glass: face(rgba(216,232,247,32), white(36), 1.0),
+        icon: face(rgba(207,224,244,25), white(29), 1.0),
+        ghost: face(rgba(213,230,250,25), NONE, 0.0),
+        solid: face(rgb(228,238,251), white(123), 1.0),
+        accent_foreground: rgb(14,24,38), accent_stroke: white(59), accent_width: 1.0,
+    },
+    accents: Accents {
+        blue: rgb(146,194,255), cyan: rgb(128,221,248), mint: rgb(130,230,205),
+        green: rgb(126,225,162), red: rgb(255,147,143), pink: rgb(255,156,183),
+        purple: rgb(209,180,255), orange: rgb(255,186,91),
+    },
+    separator: rgb(216,230,246),
+    lens_substrate: rgb(19,23,30),
+    control_optics: None,
+    status: None,
+    enhanced: None,
+};
