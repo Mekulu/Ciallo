@@ -1,16 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128" role="img" aria-label="Ciallo">
   <defs>
-    <linearGradient id="shell" x2="0" y2="1">
-      <stop stop-color="#202127"/>
-      <stop offset="1" stop-color="#09090c"/>
+    <linearGradient id="night" x1="0" y1="0" x2=".6" y2="1">
+      <stop stop-color="#35364a"/><stop offset=".5" stop-color="#191927"/><stop offset="1" stop-color="#0d0e17"/>
     </linearGradient>
-    <linearGradient id="ink" x2="0.9" y2="1">
-      <stop stop-color="#ffe1ae"/>
-      <stop offset="1" stop-color="#ffa66a"/>
+    <linearGradient id="edge" x1="0" y1="0" x2=".3" y2="1">
+      <stop stop-color="#66667b"/><stop offset="1" stop-color="#232331"/>
+    </linearGradient>
+    <linearGradient id="dawn" x1=".27" y1="0" x2=".64" y2="1">
+      <stop stop-color="#fff3ce"/><stop offset=".44" stop-color="#ffce88"/><stop offset=".78" stop-color="#ff9963"/><stop offset="1" stop-color="#ff7760"/>
+    </linearGradient>
+    <linearGradient id="light" x1=".3" y1="0" x2=".7" y2="1">
+      <stop stop-color="#fffbe7"/><stop offset=".54" stop-color="#ffe5a0"/><stop offset="1" stop-color="#ffb05c"/>
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#shell)" stroke="#35363e"/>
-  <path d="M36.5 21.3C34 18.9 31 17.5 27.4 17.5 19.4 17.5 13.5 24.4 13.5 33.1 13.5 42 19.6 48.5 28.3 48.5 32.4 48.5 36 46.9 38.8 43.8"
-        fill="none" stroke="url(#ink)" stroke-width="8.5" stroke-linecap="round"/>
-  <path d="m51 14 2 7.8L60 24l-7 2.2L51 34l-2-7.8L42 24l7-2.2Z" fill="#ffdc89"/>
+  <path fill="url(#night)" stroke="url(#edge)" stroke-width="1.6" d="M64 3C93 3 104 3 115 14S125 38 125 64 126 103 115 114 93 125 64 125 24 125 13 114 3 90 3 64 2 25 13 14 35 3 64 3Z"/>
+  <path fill="url(#dawn)" d="M70.1 28.52A40 40 0 1 0 86.78 94.04A9.4 9.4 0 0 0 72.78 81.5A21.2 21.2 0 1 1 63.93 46.28A9.4 9.4 0 0 0 70.1 28.52Z"/>
+  <path fill="url(#light)" transform="translate(24.68 -13.36) scale(.78)" d="M92 42Q94 36 96 42C99 54 102 57 114 60Q120 62 114 64C102 67 99 70 96 82Q94 88 92 82C89 70 86 67 74 64Q68 62 74 60C86 57 89 54 92 42Z"/>
 </svg>

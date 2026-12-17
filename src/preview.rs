@@ -1382,7 +1382,7 @@ pub(super) fn export_weather_location(app: &mut AppHost, out: &Path) -> io::Resu
         if Instant::now() >= until { return Err(io::Error::other("live location search did not return 海淀区")); }
         std::thread::sleep(Duration::from_millis(30));
     };
-    require(place.name == "海淀" && place.region.contains("北京"), "location search resolves 海淀区 near Beijing")?;
+    require(place.name == "海淀区" && place.region.contains("北京"), "location search resolves 海淀区 near Beijing")?;
     show_group(app, out, "02-weather-search-results.png", 470.0)?;
 
     // Keep preview changes in memory instead of saving over the user's weather location.

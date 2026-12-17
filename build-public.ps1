@@ -42,6 +42,11 @@ Copy-Item builtin-plugins/qqmusic-lyrics/reader "$bundle/builtin-plugins/qqmusic
 Copy-Item "$target/release/bluetooth-battery-reader.exe" "$bundle/builtin-plugins/device-battery/"
 Copy-Item "$target/release/netease-lyrics-reader.exe" "$bundle/builtin-plugins/netease-lyrics/"
 New-Item -ItemType Directory -Path "$bundle/Licenses" | Out-Null
+Copy-Item LICENSE-WAKUWAKU $bundle
+Copy-Item assets/weather/LICENSE.txt "$bundle/Licenses/ChinaGeoJson.txt"
+New-Item -ItemType Directory -Force -Path "$bundle/assets/icons","$bundle/docs" | Out-Null
+Copy-Item assets/icons/ciallo.svg "$bundle/assets/icons/" -Force
+Copy-Item docs/images "$bundle/docs/images" -Recurse
 Copy-Item assets/fonts/*.txt, assets/icons/*.txt "$bundle/Licenses/"
 Write-Output "Ready: $bundle"
 

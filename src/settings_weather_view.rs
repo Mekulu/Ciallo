@@ -18,6 +18,7 @@ const COMMON_PLACES: [(&str, &str); 12] = [
 
 #[derive(Default)]
 pub(super) struct WeatherSearch {
+    expanded: Vec<u32>,
     query: String,
     composing: String,
     caret: usize,
@@ -34,7 +35,13 @@ impl WeatherSearch {
         self.query.trim().chars().count() >= 2 && self.composing.is_empty()
     }
 
+    pub(super) fn toggle(&mut self, code: u32) {
+        if self.expanded.contains(&code) { self.expanded.retain(|id| *id != code); }
+        else { self.expanded.push(code); }
+    }
+
     fn query_changed(&mut self) {
+        self.expanded.clear();
         self.request = None;
         self.result = None;
         self.due = self.can_search().then(|| Instant::now() + TYPING_PAUSE);
@@ -81,6 +88,7 @@ impl WeatherSearch {
 
     fn submit(&mut self) -> bool {
         if !self.can_search() || self.request.is_some() { return false; }
+        self.expanded.clear();
         self.due = None;
         self.result = None;
         let query = self.query.trim().to_string();
@@ -184,7 +192,7 @@ impl SettingsPanel {
         let city = cfg.and_then(|entry| entry.city.as_deref()).filter(|city| !city.is_empty()).unwrap_or(&live.weather.city);
         let region = cfg.and_then(|entry| entry.region.as_deref()).unwrap_or("");
         let status = if live.weather_loading() { "正在更新天气…".into() }
-            else if let Some(error) = live.weather.error { error.message().into() }
+            else if live.weather.error.is_some() { "预报获取失败 · 点此重试".into() }
             else if live.weather.loaded { format!("{}  {}", live.weather.condition, degrees(live.weather.temp_c)) }
             else { "等待天气数据".into() };
 
@@ -201,6 +209,9 @@ impl SettingsPanel {
         }
         fonts.draw_text_centered_y(canvas, &status, current.right - 170.0, current.center_y(), 157.0,
             &ctx.text(TextScale::Reading, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
+        if live.weather.error.is_some() && !live.weather_loading() {
+            self.push_viewport_btn(current, SettingsAction::RetryWeather);
+        }
         y += 63.0;
 
         let field = Rect::from_xywh(x, y, w - 80.0, 38.0);
@@ -231,7 +242,7 @@ impl SettingsPanel {
             for (i, (name, coords)) in COMMON_PLACES.into_iter().enumerate() {
                 let chip = Rect::from_xywh(x + (i % columns) as f32 * (col_w + gap),
                     y + (i / columns) as f32 * 35.0, col_w, 29.0);
-                let place = WeatherPlace { name: name.into(), region: String::new(), coords: coords.into() };
+                let place = WeatherPlace { code: None, name: name.into(), region: String::new(), coords: coords.into() };
                 let active = cfg.and_then(|entry| entry.at.as_deref()) == Some(coords);
                 let target = SettingsAction::SetWeatherPlace(place);
                 self.draw_liquid_btn(canvas, chip, 12.0, ButtonStyle::themed(ButtonRole::Glass), &target, |c, r| {
@@ -250,32 +261,14 @@ impl SettingsPanel {
         if let Some(places) = state.result.as_ref().and_then(|result| result.as_ref().ok()).filter(|places| !places.is_empty()) {
             draw_section_title(canvas, fonts, x + 4.0, y, w, "搜索结果");
             y += 22.0;
+            let selected = cfg.and_then(|entry| entry.at.as_deref());
             for place in places.clone() {
-                let row = Rect::from_xywh(x + 10.0, y, w - 20.0, 43.0);
-                let current = cfg.and_then(|entry| entry.at.as_deref()) == Some(place.coords.as_str());
-                let target = SettingsAction::SetWeatherPlace(place.clone());
-                self.draw_liquid_btn(canvas, row, 14.0, ButtonStyle::themed(ButtonRole::Glass), &target, |c, r| {
-                    let title_y = if place.region.is_empty() { r.center_y() } else { r.top + 12.0 };
-                    fonts.draw_text_centered_y(c, &place.name, r.left + 14.0, title_y, r.width() - 80.0,
-                        &ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)));
-                    if !place.region.is_empty() {
-                        fonts.draw_text_centered_y(c, &place.region, r.left + 14.0, r.top + 30.0, r.width() - 80.0,
-                            &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
-                    }
-                    if current {
-                        fonts.draw_text_centered_y(c, "当前", r.right - 51.0, r.center_y(), 37.0,
-                            &ctx.text(TextScale::Label, TextInk::Accent(AccentRole::Blue)).align(TextAlign::Right));
-                    } else {
-                        crate::primitives::draw_icon_chevron_right(c, r.right - 17.0, r.center_y(), 9.0, theme::text(TextRole::Tertiary));
-                    }
-                });
-                self.push_viewport_btn(row, target);
-                y += 50.0;
+                y = self.weather_result_row(canvas, assets, &place, selected, x + 10.0, y, w - 20.0);
             }
         } else {
             let message = match &state.result {
                 Some(Ok(_)) => "没找到匹配地点，可以试试上一级城市或邮编",
-                Some(Err(error)) => error.message(),
+                Some(Err(_)) => "在线地点搜索失败，请重试或输入国内城市、区县全名",
                 None if state.request.is_some() || state.due.is_some() => "正在查找…",
                 None => "支持区县，例如昆明呈贡区、北京市海淀区",
             };
@@ -284,6 +277,51 @@ impl SettingsPanel {
             y += 35.0;
         }
         y + 7.0
+    }
+
+    fn weather_result_row(&mut self, canvas: &Canvas, assets: &AssetLibrary, place: &WeatherPlace,
+        selected: Option<&str>, x: f32, mut y: f32, width: f32) -> f32 {
+        let ctx = UiCtx::current();
+        let branch = place.code.filter(|id| crate::weather_api::subdivisions(*id).next().is_some());
+        let row = Rect::from_xywh(x, y, width - if branch.is_some() { 49.0 } else { 0.0 }, 43.0);
+        if row.intersects(self.viewport_rect) {
+            let target = SettingsAction::SetWeatherPlace(place.clone());
+            let current = selected == Some(place.coords.as_str());
+            self.draw_liquid_btn(canvas, row, 14.0, ButtonStyle::themed(ButtonRole::Glass), &target, |c, r| {
+                let title_y = if place.region.is_empty() { r.center_y() } else { r.top + 12.0 };
+                assets.fonts.draw_text_centered_y(c, &place.name, r.left + 14.0, title_y, r.width() - 75.0,
+                    &ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)));
+                if !place.region.is_empty() {
+                    assets.fonts.draw_text_centered_y(c, &place.region, r.left + 14.0, r.top + 30.0, r.width() - 75.0,
+                        &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
+                }
+                if current {
+                    draw_icon_check(c, r.right - 21.0, r.center_y(), 14.0, theme::accent(AccentRole::Blue));
+                }
+            });
+            self.push_viewport_btn(row, target);
+        }
+        y += 50.0;
+        if let Some(code) = branch {
+            let expanded = self.weather_search.expanded.contains(&code);
+            let arrow = Rect::from_xywh(row.right + 6.0, row.top, 43.0, 43.0);
+            let action = SettingsAction::ToggleWeatherDistricts(code);
+            if arrow.intersects(self.viewport_rect) {
+                self.draw_liquid_btn(canvas, arrow, 14.0, ButtonStyle::themed(ButtonRole::Glass), &action, |c, r| {
+                    c.save();
+                    if expanded { c.rotate(90.0, Some(Point::new(r.center_x(), r.center_y()))); }
+                    crate::primitives::draw_icon_chevron_right(c, r.center_x(), r.center_y(), 12.0, theme::text(TextRole::Primary));
+                    c.restore();
+                });
+                self.push_viewport_btn(arrow, action);
+            }
+            if expanded {
+                for child in crate::weather_api::subdivisions(code) {
+                    y = self.weather_result_row(canvas, assets, child, selected, x + 18.0, y, width - 18.0);
+                }
+            }
+        }
+        y
     }
 
     fn draw_weather_field(&mut self, canvas: &Canvas, assets: &AssetLibrary, field: Rect) {
@@ -335,6 +373,7 @@ mod tests {
     fn exercise_weather_buttons(results: bool) {
         let assets = AssetLibrary::load();
         let mut app = crate::AppHost::new(false);
+        app.live.weather.error = None;
         app.store.cfg.plugins.entry("weather".into()).or_default().at = Some(COMMON_PLACES[0].1.into());
         let mut panel = SettingsPanel::new();
         panel.open_plugin_detail_for_preview(Some("weather"));
@@ -343,9 +382,9 @@ mod tests {
         if results {
             panel.weather_search.query = "昆明".into();
             panel.weather_search.result = Some(Ok(vec![
-                WeatherPlace { name: "昆明".into(), region: "云南，中国".into(), coords: COMMON_PLACES[0].1.into() },
-                WeatherPlace { name: "昆明湖".into(), region: "北京，中国".into(), coords: "39.99,116.27".into() },
-                WeatherPlace { name: "昆明路".into(), region: String::new(), coords: "31.25,121.51".into() },
+                WeatherPlace { code: Some(530100), name: "昆明".into(), region: "云南，中国".into(), coords: COMMON_PLACES[0].1.into() },
+                WeatherPlace { code: None, name: "昆明湖".into(), region: "北京，中国".into(), coords: "39.99,116.27".into() },
+                WeatherPlace { code: None, name: "昆明路".into(), region: String::new(), coords: "31.25,121.51".into() },
             ]));
         }
         let mut surface = skia_safe::surfaces::raster_n32_premul((1156, 744)).unwrap();
@@ -366,7 +405,7 @@ mod tests {
         let hits: Vec<_> = panel.buttons.iter().filter(|b| b.action != SettingsAction::WeatherSearchField)
             .map(|b| (b.rect, b.action.clone())).collect();
         assert_eq!(hits.iter().any(|(_, a)| *a == SettingsAction::SearchWeatherPlace), results);
-        assert_eq!(hits.len(), if results { 4 } else { COMMON_PLACES.len() });
+        assert_eq!(hits.len(), if results { 5 } else { COMMON_PLACES.len() });
         for (i, (rect, action)) in hits.iter().enumerate() {
             let (x, y) = (rect.center_x(), rect.center_y());
             panel.on_mouse_move(x, y);
@@ -381,6 +420,13 @@ mod tests {
             assert!(matches!(panel.liquid.release([x, y], Some(action)), Release::Classic));
             assert!(!panel.liquid.captured());
             panel.pressed = None;
+        }
+        if results {
+            panel.weather_search.toggle(530100);
+            paint(&mut panel, "districts");
+            assert!(panel.buttons.iter().any(|b| matches!(&b.action,
+                SettingsAction::SetWeatherPlace(p) if p.code == Some(530102))));
+            panel.weather_search.toggle(530100);
         }
         panel.sync_liquid(false, false);
         paint(&mut panel, "classic");

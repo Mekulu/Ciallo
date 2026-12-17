@@ -476,6 +476,8 @@ pub enum SettingsAction {
     ClosePluginSettings,
     WeatherSearchField,
     SearchWeatherPlace,
+    RetryWeather,
+    ToggleWeatherDistricts(u32),
     SetWeatherPlace(WeatherPlace),
     ToggleLocalTitle,
     LocalPauseDelay(u64),
@@ -1595,7 +1597,11 @@ impl SettingsPanel {
             }
             SettingsAction::WeatherSearchField => self.focus_weather_field(),
             SettingsAction::SearchWeatherPlace => self.submit_weather_search(),
+            SettingsAction::RetryWeather => live.refresh_weather(),
+            SettingsAction::ToggleWeatherDistricts(code) => self.weather_search.toggle(code),
             SettingsAction::SetWeatherPlace(place) => {
+                let same = store.cfg.plugins.get("weather").and_then(|e| e.at.as_deref()) == Some(place.coords.as_str());
+                if same && live.weather.error.is_some() { live.refresh_weather(); }
                 store.set_weather_city(&place.name, &place.coords, &place.region);
                 self.reset_weather_search();
                 self.plugin_detail_scroll = 0.0;
