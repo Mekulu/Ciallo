@@ -107,7 +107,7 @@ impl FrameData {
                 weather: live.weather.clone(),
                 weather_loading: live.weather_loading(),
                 quota: quota.agents.clone(),
-                quota_label: format!("{}{}", quota.updated_label, quota.switch_feedback),
+                quota_label: format!("{}{}{}", quota.updated_label, quota.switch_feedback, quota.price_refresh_status),
                 token_display: quota.token_display.clone(),
                 token_rates: if app.store.cfg.token_rate { quota.usage.rates.clone() } else { serde_json::Value::Null },
                 desktop_activity: quota.usage.desktop_activity.clone(),

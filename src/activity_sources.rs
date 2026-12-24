@@ -102,24 +102,27 @@ impl ActivitySourcesBridge {
 
     pub fn sync_messages(&mut self, engine: &mut ActivityEngine, cfg: &AppConfig) {
         crate::messenger::configure_wechat(cfg.wechat_notifications);
-        let messages = crate::messenger::snapshot().items;
-        for (source, enabled, kind, title, color) in [
-            ("qq", cfg.qq_notifications, ActivityKind::QqNotice, "QQ", ActivityTone::Info.marker()),
-            ("wechat", cfg.wechat_notifications, ActivityKind::WeChatAttention, "微信", ActivityTone::Charging.marker()),
+        let [qq, wechat] = crate::messenger::notice_rows(cfg.qq_notifications, cfg.wechat_notifications);
+        for (source, id, rows, kind, title, color) in [
+            ("qq", "messenger:qq", qq, ActivityKind::QqNotice, "QQ", ActivityTone::Info.marker()),
+            ("wechat", "messenger:wechat", wechat, ActivityKind::WeChatAttention, "微信", ActivityTone::Charging.marker()),
         ] {
-            let id = format!("messenger:{source}");
-            let rows: Vec<_> = messages.iter().filter(|m| m.source == source).cloned().collect();
-            let Some(first) = rows.first().filter(|_| enabled) else { engine.remove(&id); continue; };
+            let Some(first) = rows.first() else { engine.remove(id); continue; };
             let summary = if source == "qq" { format!("{} 条消息", rows.len()) } else { format!("{} 条提醒", rows.len()) };
             let detail = if !cfg.detailed { String::new() } else if source == "qq" {
                 format!("{}  {}", first.title, first.body)
             } else { first.body.clone() };
-            let mut item = if let Some(old) = engine.get(&id).filter(|old| {
+            let old = engine.get(id);
+            if old.is_some_and(|item| item.summary == summary && item.details == detail
+                && matches!(&item.payload, NoticePayload::Messages(items) if items == &rows)) {
+                continue;
+            }
+            let mut item = if let Some(old) = old.filter(|old| {
                 matches!(&old.payload, NoticePayload::Messages(items) if rows.iter().all(|row| items.iter().any(|item| item.same_receipt(row))))
             }) {
                 old.clone()
             } else {
-                new_notice(engine, &id, kind, Priority::P1, Presentation::Pending,
+                new_notice(engine, id, kind, Priority::P1, Presentation::Pending,
                     title.into(), summary.clone(), detail.clone(), color, None, 3.0)
             };
             item.summary = summary;
@@ -582,10 +585,10 @@ impl ActivitySourcesBridge {
         dt: f32,
         viewing: bool,
     ) {
-        let sum = hub.summary();
+        let (top_ask, unseen_results) = hub.notice_snapshot();
 
         // 1. Agent 审批挂起（P1 重要提醒，右侧优先侧岛）
-        let active_ask_id = sum.top_ask.as_ref().map(|a| format!("agent:ask:{}", a.ask_id));
+        let active_ask_id = top_ask.as_ref().map(|a| format!("agent:ask:{}", a.ask_id));
         let stale_asks: Vec<String> = engine
             .items
             .iter()
@@ -595,7 +598,7 @@ impl ActivitySourcesBridge {
         for id in stale_asks {
             engine.remove(&id);
         }
-        if let Some(ask) = &sum.top_ask {
+        if let Some(ask) = &top_ask {
             let id = format!("agent:ask:{}", ask.ask_id);
             let ep = engine
                 .get(&id)
@@ -627,7 +630,7 @@ impl ActivitySourcesBridge {
             });
         }
 
-        let mut results: Vec<_> = sum.unseen_results.iter().filter_map(|session| {
+        let mut results: Vec<_> = unseen_results.iter().filter_map(|session| {
             let epoch = session.result_at?;
             let error = session.phase == SessionPhase::Error;
             let (headline, description) = session.detail.split_once('\n').unwrap_or((&session.detail, ""));

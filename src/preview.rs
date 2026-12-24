@@ -247,7 +247,17 @@ pub(super) fn export_general(app: &mut AppHost, out: &Path) -> io::Result<()> {
     app.island.settings.set_scroll_for_preview(0, 320.0);
     show_group(app, out, "02-clipboard-network.png", 480.0)?;
     app.island.settings.set_scroll_for_preview(0, 600.0);
-    show_group(app, out, "03-window.png", 480.0)
+    show_group(app, out, "03-window.png", 480.0)?;
+    app.island.settings.scroll_to_end_for_preview();
+    show_group(app, out, "04-software-update.png", 480.0)?;
+    app.island.settings.open_appearance();
+    app.island.settings.select_look_subtab_for_preview(1);
+    show_group(app, out, "05-tasklet.png", 480.0)?;
+    app.island.settings.scroll_to_end_for_preview();
+    show_group(app, out, "06-tasklet-end.png", 480.0)?;
+    app.store.cfg.set_shell_material(crate::config::ShellMaterial::Ios27Glass);
+    app.island.settings.material_menu_for_preview();
+    material_scene(app, out, "07-material-menu.png", 480.0)
 }
 
 pub(super) fn export_pet(app: &mut AppHost, out: &Path) -> io::Result<()> {
@@ -1286,6 +1296,12 @@ pub(super) fn export_performance_monitor(app: &mut AppHost, out: &Path) -> io::R
     require(app.island.overview_sub == OverviewSubView::Monitor && app.island.workspace_preview_hit(Some(0)).is_none(),
         "performance details replace the four overview tabs")?;
     show_group(app, out, "05-island-monitor-cpu.png", 492.0)?;
+    app.on_island_input(InputEvent::MouseMove(ISLAND_CANVAS_W * 0.5, 190.0));
+    app.on_island_input(InputEvent::MouseWheel(-20.0));
+    advance(app, 8);
+    show_group(app, out, "05a-storage.png", 492.0)?;
+    app.on_island_input(InputEvent::MouseWheel(20.0));
+    advance(app, 8);
     click_group(app, hit(app, "monitor-memory")?);
     advance(app, 18);
     show_group(app, out, "06-island-monitor-ram.png", 492.0)?;
@@ -1705,6 +1721,13 @@ pub(super) fn export_notifications(app: &mut AppHost, out: &Path) -> io::Result<
     group_steps(app, 6);
     require(app.hub.summary().unseen_results.is_empty(), "viewed Agent results clear on close")?;
     show_group(app, out, "06-charge-wechat-mail.png", 100.0)?;
+    let mail = app.island.side_rect("mail:unread").ok_or_else(|| io::Error::other("mail seat"))?;
+    require(mail.width() == 36.0 && mail.height() == 36.0, "compact mail seat")?;
+    app.on_island_input(InputEvent::MouseMove(mail.center_x(), mail.center_y()));
+    group_steps(app, 24);
+    show_group(app, out, "06a-mail-peek.png", 100.0)?;
+    app.on_island_input(InputEvent::MouseLeave);
+    group_steps(app, 16);
     open(app, "device:charge:preview-headset")?;
     show_group(app, out, "07-device-detail.png", 186.0)?;
     app.on_island_input(InputEvent::KeyEscape);

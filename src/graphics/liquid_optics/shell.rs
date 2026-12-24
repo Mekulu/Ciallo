@@ -110,6 +110,28 @@ fn create_stats_staging(device: &ID3D11Device) -> Result<ID3D11Texture2D> {
     Ok(tex.unwrap())
 }
 
+// Inspect actual BGRA bytes, including antialiased shadows, pet overlays and
+// outlying notifications. Geometry alone cannot conservatively bound all ink.
+// Compare whole blocks against zero; never compare just alpha or use a hash.
+pub(crate) fn ink_bounds(pixels: &[u8], stride: usize, size: [u32; 2]) -> IRect {
+    const ZERO: [u8; 256] = [0; 256];
+    let width = size[0] as usize * 4;
+    let (mut left, mut right, mut top, mut bottom) = (width, 0usize, size[1], 0u32);
+    for y in 0..size[1] {
+        let offset = y as usize * stride;
+        let row = &pixels[offset..offset + width];
+        let nonzero = |block: &[u8]| block != &ZERO[..block.len()];
+        let Some(first) = row.chunks(ZERO.len()).position(nonzero) else { continue };
+        let last = row.chunks(ZERO.len()).rposition(nonzero).unwrap_or(first);
+        left = left.min(first * ZERO.len());
+        right = right.max(((last + 1) * ZERO.len()).min(width));
+        top = top.min(y);
+        bottom = y + 1;
+    }
+    if bottom == 0 { IRect::new_empty() }
+    else { IRect::new((left/4) as i32, top as i32, (right/4) as i32, bottom as i32) }
+}
+
 pub struct Frame {
     mask_surface: Surface,
     mask: Texture,
@@ -121,6 +143,8 @@ pub struct Frame {
     had_coverage: bool,
     ios27_controls: super::liquid_optics::Requests,
     foreground: Texture,
+    // None requires a complete upload (new texture or GPU-written frame).
+    foreground_bounds: Option<IRect>,
     local: Option<LocalBackdrop>,
     stats: Texture,
     stats_staging: [ID3D11Texture2D; 2],
@@ -162,6 +186,7 @@ impl Frame {
             had_coverage: false,
             ios27_controls: Default::default(),
             foreground: Texture::new(device, size, false, false)?,
+            foreground_bounds: None,
             local: None,
             stats: Texture::new(device, [STATS_W, STATS_TEXTURE_H], true, false)?,
             stats_staging: [create_stats_staging(device)?, create_stats_staging(device)?],
@@ -392,6 +417,8 @@ impl Frame {
             if upload.is_empty() { continue; }
 
             let canvas = self.mask_surface.canvas();
+            canvas.save();
+            canvas.clip_irect(upload, skia_safe::ClipOp::Intersect);
             canvas.clear(Color::TRANSPARENT);
             for &index in plane {
                 let region = &regions[index];
@@ -417,6 +444,7 @@ impl Frame {
                     canvas.restore();
                 }
             }
+            canvas.restore();
             if let Some(matte) = &coverage {
                 if !bounds.is_empty() {
                     self.pack_ios27_coverage(matte, bounds, |region| plane.iter().any(|&i| regions[i].region == region));
@@ -480,17 +508,38 @@ impl Frame {
         row_bytes: u32,
         regions: Vec<BackdropRegion>,
     ) -> Result<()> {
-        unsafe {
-            context.UpdateSubresource(
-                &self.foreground.image,
-                0,
-                None,
-                pixels.as_ptr().cast(),
-                row_bytes,
-                0,
-            );
+        let size = self.size();
+        let full = IRect::from_wh(size[0] as i32, size[1] as i32);
+        let current = if self.scope == GlassRegion::ISLAND {
+            ink_bounds(pixels, row_bytes as usize, size)
+        } else { full };
+        let upload = self.foreground_bounds.replace(current)
+            .map_or(full, |previous| IRect::join(&previous, &current));
+        if !upload.is_empty() {
+            let dst = D3D11_BOX {
+                left: upload.left as u32, top: upload.top as u32, front: 0,
+                right: upload.right as u32, bottom: upload.bottom as u32, back: 1,
+            };
+            let offset = upload.top as usize * row_bytes as usize + upload.left as usize * 4;
+            unsafe {
+                context.UpdateSubresource(&self.foreground.image, 0, Some(&dst),
+                    pixels[offset..].as_ptr().cast(), row_bytes, 0);
+            }
         }
         self.update_regions(context, regions)
+    }
+
+    pub(crate) fn clear_foreground(&self, canvas: &skia_safe::Canvas) {
+        if let Some(bounds) = self.foreground_bounds.filter(|_| self.scope == GlassRegion::ISLAND) {
+            if !bounds.is_empty() {
+                canvas.save();
+                canvas.clip_irect(bounds, skia_safe::ClipOp::Intersect);
+                canvas.clear(Color::TRANSPARENT);
+                canvas.restore();
+            }
+        } else {
+            canvas.clear(Color::TRANSPARENT);
+        }
     }
 
     /// 启用控件光学时的路径：从已经叠加控件光学的 back_buffer 捕获前景。
@@ -502,6 +551,7 @@ impl Frame {
     ) -> Result<()> {
         unsafe {
             context.CopyResource(&self.foreground.image, back);
+            self.foreground_bounds = None;
         }
         self.update_regions(context, regions)
     }
@@ -970,6 +1020,30 @@ pub(crate) mod tests {
                 .collect();
             context.Unmap(&staging, 0);
             pixels
+        }
+    }
+
+    #[test]
+    fn foreground_bounds_ignore_padding_and_cover_disjoint_ink() {
+        let mut bytes = vec![0; 3 * 1280];
+        for row in bytes.chunks_mut(1280) { row[1204..].fill(255); }
+        assert!(ink_bounds(&bytes, 1280, [301, 3]).is_empty());
+        bytes[300 * 4] = 1;
+        bytes[2560 + 4] = 1;
+        assert_eq!(ink_bounds(&bytes, 1280, [301, 3]), IRect::from_wh(301, 3));
+    }
+
+    #[test]
+    fn island_partial_upload_matches_full_texture_across_moves_and_empty_frames() {
+        let (device, context) = create_warp();
+        let mut frame = Frame::new(&device, [333, 79]).unwrap();
+        frame.scope = &GlassRegion::ISLAND;
+        let mut pixels = vec![0u8; 333 * 79 * 4];
+        for pos in [None, Some((0,0)), Some((332,78)), Some((129,39)), None, None, Some((230,11))] {
+            pixels.fill(0);
+            if let Some((x,y)) = pos { pixels[(y*333+x)*4 + 3] = 1; }
+            frame.upload_foreground(&context, &pixels, 333 * 4, vec![]).unwrap();
+            assert_eq!(read_back(&device, &context, &frame.foreground), pixels);
         }
     }
 

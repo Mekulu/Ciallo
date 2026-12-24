@@ -13,9 +13,11 @@ use crate::window::InputEvent;
 use skia_safe::{Canvas, Rect};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+const PROJECT_URL: &str = "https://github.com/Mekulu/Ciallo";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    Login, Shortcuts, Record(Shortcut), Clear(Shortcut), Avoid,
+    ProjectPage, CheckUpdate, InstallUpdate, Login, Shortcuts, Record(Shortcut), Clear(Shortcut), Avoid,
     ClipboardLinks, ClipboardRecord, ClipboardLimit(usize),
     NetworkMode(&'static str), NetworkKind(&'static str), NetworkField, NetworkSave, NetworkTest,
 }
@@ -34,6 +36,9 @@ pub(super) struct General {
     proxy_field: Option<Rect>,
     proxy_note: String,
     test: Option<Receiver<String>>,
+    update: Option<Receiver<Result<Option<String>, &'static str>>>,
+    update_note: String,
+    available: Option<String>,
 }
 
 impl SettingsPanel {
@@ -54,6 +59,27 @@ impl SettingsPanel {
     }
 
     pub fn tick_general(&mut self) -> bool {
+        if let Some(rx) = &self.general.update {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("检查失败，请重试")),
+            };
+            if let Some(result) = result {
+                self.general.update = None;
+                self.general.update_note = match result {
+                    Ok(Some(tag)) => {
+                        let note = format!("发现新版本 v{tag}");
+                        self.general.available = Some(tag);
+                        note
+                    }
+                    Ok(None) if crate::updater::restarting() => "正在重启…".into(),
+                    Ok(None) => "已是最新版本".into(),
+                    Err(msg) => msg.into(),
+                };
+                return true;
+            }
+        }
         let Some(test) = &self.general.test else { return false; };
         let note = match test.try_recv() {
             Ok(note) => note,
@@ -150,6 +176,25 @@ impl SettingsPanel {
 
     pub(super) fn apply_general(&mut self, action: Action, store: &mut ConfigStore, clipboard: &mut ClipboardStore) {
         match action {
+            Action::ProjectPage => {
+                if !crate::link_activity::open_uri(PROJECT_URL) {
+                    self.general.update_note = "无法打开默认浏览器".into();
+                }
+            }
+            Action::CheckUpdate | Action::InstallUpdate => {
+                if self.general.update.is_some() { return; }
+                let tag = if action == Action::InstallUpdate { self.general.available.take() } else { None };
+                self.general.update_note = if tag.is_some() { "正在下载并校验更新…" } else { "正在检查 GitHub 发行版…" }.into();
+                let (tx, rx) = mpsc::channel();
+                self.general.update = Some(rx);
+                std::thread::spawn(move || {
+                    let result = match tag {
+                        Some(v) => crate::updater::install(&v).map(|_| None),
+                        None => crate::updater::latest(),
+                    };
+                    let _ = tx.send(result);
+                });
+            }
             Action::Login => {
                 let on = !general_services::starts_at_login();
                 self.general.login_error = general_services::set_start_at_login(on).is_err();
@@ -237,6 +282,32 @@ impl SettingsPanel {
             Action::NetworkTest => {}
         }
     }
+
+    pub(super) fn draw_software_update(&mut self, canvas: &Canvas, assets: &AssetLibrary,
+        x: f32, mut y: f32, w: f32) -> f32 {
+        let fonts = &assets.fonts;
+        let quick = SettingsAction::General;
+        draw_section_title(canvas, fonts, x + 4.0, y, w, "软件更新");
+        y += 20.0;
+        theme::draw_surface(canvas, Rect::from_xywh(x, y, w, 82.0), 18.0, SurfaceRole::GroupCard);
+        self.general_text(canvas, assets, x + 14.0, y + 19.0, w - 136.0,
+            concat!("Ciallo  v", env!("CARGO_PKG_VERSION")), theme::text(TextRole::Primary));
+        let note = if self.general.update_note.is_empty() { "从 GitHub 获取最新稳定版" } else { &self.general.update_note };
+        self.general_text(canvas, assets, x + 14.0, y + 39.0, w - 136.0, note, theme::text(TextRole::Secondary));
+        if self.general.update.is_none() {
+            let (label, action) = if self.general.available.is_some() { ("更新并重启", Action::InstallUpdate) }
+                else { ("检查更新", Action::CheckUpdate) };
+            self.track_button(canvas, assets, Rect::from_xywh(x + w - 110.0, y + 15.0, 96.0, 28.0), label, quick(action));
+        }
+        let action = quick(Action::ProjectPage);
+        let link = Rect::from_xywh(x + 12.0, y + 50.0, (w - 28.0).min(245.0), 26.0);
+        let ink = if self.hovered.as_ref() == Some(&action) { theme::text(TextRole::Primary) }
+            else { theme::accent(AccentRole::Blue) };
+        self.general_text(canvas, assets, link.left + 2.0, link.center_y(), link.width(), PROJECT_URL, ink);
+        self.push_viewport_btn(link, action);
+        y + 92.0
+    }
+
 
     pub(super) fn draw_general_controls(
         &mut self, canvas: &Canvas, assets: &AssetLibrary, x: f32, mut y: f32, w: f32, store: &ConfigStore,

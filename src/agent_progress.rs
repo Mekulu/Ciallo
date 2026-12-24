@@ -34,6 +34,7 @@ pub(crate) fn display_progress<'a>(hud: &'a AgentHudSummary, mirror: Option<&'a 
         let same_session = |s: &AgentSession| s.agent == "codex" && s.id == row.session;
         !hud.active_sessions.iter().any(same_session)
             && !hud.unseen_results.iter().any(|s| same_session(s) && s.result_at.is_some_and(|at| at >= row.since))
+            && !hud.ended_codex.get(&row.session).is_some_and(|&at| at >= row.since)
             && !mirrored.is_some_and(|s| s.agent == "codex" && s.session.as_deref() == Some(row.session.as_str()))
     }).peekable();
     let recent_desktop = desktop_turns.peek().copied();

@@ -245,6 +245,11 @@ pub fn draw_rail(
             if account.cached {
                 fonts.draw_text(canvas, &account.sample, x, rect.bottom - 20.0, width, &design_ctx.text(TextScale::Caption, TextInk::Accent(AccentRole::Orange)));
             }
+        } else if card.id == "agy" {
+            let caption = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
+            fonts.draw_text(canvas, "暂未读取到额度", x, rect.top + 40.0, width, &caption);
+            fonts.draw_text(canvas, "请确认已打开并登录", x, rect.top + 70.0, width, &caption);
+            fonts.draw_text(canvas, "点击查看本机用量", x, rect.top + 103.0, width, &caption);
         } else {
             fonts.draw_text(canvas, "本机会话", x, rect.top + 40.0, width, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
             let count = quota.usage.statistics["sessions"].as_array().map_or(0, |sessions| {

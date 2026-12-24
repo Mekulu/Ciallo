@@ -276,7 +276,8 @@ fn handle_conn(
             };
 
             if agent == "codex" && event["hook_event_name"] == "PermissionRequest"
-                && crate::agent_hook_cli::delegated_review(&event)
+                && (crate::agent_hook_cli::delegated_review(&event)
+                    || hub.is_codex_delegated_review(&event))
             {
                 send_json(&mut stream, 200, "OK", &json!({}));
                 return;
@@ -284,8 +285,6 @@ fn handle_conn(
             let is_permission = event["hook_event_name"] == "PermissionRequest"
                 && agent != "reasonix"
                 && !(agent == "dsh" && event.get("answerable") != Some(&Value::Bool(true)));
-
-            hub.ingest_hook(agent, &event, chain);
 
             if is_permission {
                 let timeout_s = if agent == "codex" {
@@ -295,15 +294,19 @@ fn handle_conn(
                 };
                 let (tx, rx) = mpsc::channel();
                 if hub.add_pending_ask(agent, &event, tx, timeout_s).is_none() {
+                    // 灵动岛未启用审批接管（如手动隐藏/勿扰/全屏）时直接交回终端，
+                    // 避免把会话误置为“等待批准”导致左下角卡死或唤醒空岛。
                     send_json(&mut stream, 200, "OK", &json!({}));
                     return;
                 }
+                hub.ingest_hook(agent, &event, chain);
                 let _ = stream.set_read_timeout(None);
                 match rx.recv_timeout(Duration::from_secs(timeout_s + 2)) {
                     Ok(Some(val)) => send_json(&mut stream, 200, "OK", &val),
                     _ => send_json(&mut stream, 200, "OK", &json!({})),
                 }
             } else {
+                hub.ingest_hook(agent, &event, chain);
                 send_json(&mut stream, 200, "OK", &json!({}));
             }
         }

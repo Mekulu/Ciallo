@@ -12,7 +12,19 @@ use std::cell::RefCell;
 /// - 拉丁字母、数字、标点 -> Inter（<20px 用 Text opsz=17，>=20px 用 Display opsz=28，启用 tnum + kern）
 pub struct FontSystem {
     collection: FontCollection,
+    motion_text: std::cell::RefCell<Option<Vec<MotionText>>>,
     italic_provider: RefCell<Option<TypefaceFontProvider>>,
+}
+
+// Only short, single-line labels survive between frames of one transition.
+// The resolved weight and ink can change even with an identical TextSpec.
+struct MotionText {
+    text: String,
+    spec: TextSpec,
+    width: f32,
+    weight: u16,
+    color: Color,
+    paragraph: Paragraph,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -283,7 +295,7 @@ impl FontSystem {
         collection.set_asset_font_manager(Some(provider.clone().into()));
         collection.set_default_font_manager(mgr, "Noto Sans SC");
 
-        Self { collection, italic_provider: RefCell::new(Some(provider)) }
+        Self { collection, motion_text: Default::default(), italic_provider: RefCell::new(Some(provider)) }
     }
 
     fn cjk_weight(ui_weight: u16) -> u16 {
@@ -534,20 +546,47 @@ impl FontSystem {
         para
     }
 
+    pub(crate) fn set_motion_cache(&self, active: bool) {
+        let mut cache = self.motion_text.borrow_mut();
+        if active {
+            cache.get_or_insert_with(Vec::new);
+        } else {
+            *cache = None;
+        }
+    }
+
+    fn with_label<R>(&self, text: &str, spec: &TextSpec, width: f32, paint: impl FnOnce(&Paragraph) -> R) -> R {
+        let mut cache = self.motion_text.borrow_mut();
+        let Some(entries) = cache.as_mut().filter(|_| text.len() <= 128 && spec.max_lines == Some(1)) else {
+            return paint(&self.build_paragraph(text, spec, width));
+        };
+        let (weight, color) = (spec.draw_weight(), spec.draw_color());
+        if let Some(hit) = entries.iter().find(|e| e.width == width && e.weight == weight
+            && e.color == color && e.text == text && e.spec == *spec) {
+            return paint(&hit.paragraph);
+        }
+        let paragraph = self.build_paragraph(text, spec, width);
+        let result = paint(&paragraph);
+        if entries.len() < 96 {
+            entries.push(MotionText { text: text.to_owned(), spec: *spec, width, weight, color, paragraph });
+        }
+        result
+    }
+
     pub fn text_height(&self, text: &str, width: f32, spec: &TextSpec) -> f32 {
         self.build_paragraph(text, spec, width).height()
     }
 
     pub fn measure_width(&self, text: &str, spec: &TextSpec) -> f32 {
-        let para = self.build_paragraph(text, spec, 2000.0);
-        para.max_intrinsic_width()
+        self.with_label(text, spec, 2000.0, |para| para.max_intrinsic_width())
     }
 
     pub fn draw_text(&self, canvas: &Canvas, text: &str, x: f32, y: f32, max_width: f32, spec: &TextSpec) -> f32 {
         let spec = spec.at_text(canvas, text, x, y + spec.size * 0.6, max_width);
-        let para = self.build_paragraph(text, &spec, max_width);
-        para.paint(canvas, (x, y));
-        para.height()
+        self.with_label(text, &spec, max_width, |para| {
+            para.paint(canvas, (x, y));
+            para.height()
+        })
     }
 
     pub fn draw_text_centered_y(
@@ -560,10 +599,11 @@ impl FontSystem {
         spec: &TextSpec,
     ) -> f32 {
         let spec = spec.at_text(canvas, text, x, cy, max_width);
-        let para = self.build_paragraph(text, &spec, max_width);
-        let h = para.height();
-        para.paint(canvas, (x, cy - h * 0.5));
-        para.max_intrinsic_width()
+        self.with_label(text, &spec, max_width, |para| {
+            let h = para.height();
+            para.paint(canvas, (x, cy - h * 0.5));
+            para.max_intrinsic_width()
+        })
     }
 }
 

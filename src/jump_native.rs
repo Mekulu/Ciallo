@@ -500,5 +500,60 @@ pub fn foreground_matches_session(
     desktop_programs(agent).iter().any(|program| program.eq_ignore_ascii_case(fg_exe))
 }
 
+const HOOK_SHELLS: [&str; 8] = [
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "sh.exe",
+    "bash.exe",
+    "wsl.exe",
+    "ciallo.exe",
+];
+
+/// 从 Hook 进程链中识别真正持有会话的 Agent 进程（跳过短命壳进程），用于异常退出检测
+pub fn find_agent_process(chain: &ProcessChain, agent: &str) -> Option<(u32, u64)> {
+    if chain.is_empty() {
+        return None;
+    }
+    let all = processes_map();
+    let preferred = desktop_programs(agent);
+    let mut fallback = None;
+    for &(pid, started) in chain {
+        if process_started(pid) != Some(started) {
+            continue;
+        }
+        let Some((_, exe)) = all.get(&pid) else {
+            continue;
+        };
+        let is_shell = HOOK_SHELLS.iter().any(|s| exe.eq_ignore_ascii_case(s))
+            || (exe.starts_with("ciallo") && exe.ends_with(".exe"));
+        if preferred.iter().any(|p| exe.eq_ignore_ascii_case(p)) {
+            return Some((pid, started));
+        }
+        if !is_shell && fallback.is_none() {
+            fallback = Some((pid, started));
+        }
+    }
+    fallback.or_else(|| {
+        chain
+            .iter()
+            .rev()
+            .copied()
+            .find(|&(pid, started)| process_started(pid) == Some(started))
+    })
+}
+
+/// 检查某类桌面 Agent 客户端当前是否仍有任一主进程在运行
+pub fn any_desktop_program_running(agent: &str) -> bool {
+    let programs = desktop_programs(agent);
+    if programs.is_empty() {
+        return true;
+    }
+    let all = processes_map();
+    all.values()
+        .any(|(_, exe)| programs.iter().any(|p| exe.eq_ignore_ascii_case(p)))
+}
+
 #[allow(dead_code)]
 pub fn _keep_pcwstr(_: PCWSTR) {}

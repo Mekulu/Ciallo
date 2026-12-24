@@ -217,8 +217,14 @@ impl IslandView {
             return;
         }
         let (icon, tint) = match kind {
-            ActivityKind::WeChatAttention => ("wechat", theme::accent(AccentRole::Green)),
-            ActivityKind::MailNotice => ("mail", theme::accent(AccentRole::Blue)),
+            ActivityKind::WeChatAttention => {
+                draw_notice_icon(canvas, "wechat", x, y, size * 0.94, theme::accent(AccentRole::Green));
+                return;
+            }
+            ActivityKind::MailNotice => {
+                draw_notice_icon(canvas, "mail", x, y, (size * 0.91).min(29.0), theme::accent(AccentRole::Blue));
+                return;
+            }
             ActivityKind::Network if summary == "网络已断开" => ("wifi-off", theme::accent(AccentRole::Orange)),
             ActivityKind::DiskLowSpace => ("disk", theme::accent(AccentRole::Orange)),
             ActivityKind::ResourceP0 => ("warning", theme::accent(AccentRole::Red)),
@@ -386,7 +392,7 @@ impl IslandView {
             }
             NoticePayload::Messages(rows) => {
                 let Some(row) = rows.first() else { return; };
-                ("微信", row.body.as_str(), time_label(row.at), format!("{} 条", rows.len()), theme::accent(AccentRole::Green))
+                ("微信", "点击打开微信", time_label(row.at), banner.summary.clone(), theme::accent(AccentRole::Green))
             }
             NoticePayload::Mail(rows) => {
                 let Some(row) = rows.first() else { return; };
@@ -513,7 +519,7 @@ impl IslandView {
         let (w, h) = match item.map(|item| &item.payload) {
             Some(NoticePayload::Messages(rows)) if item.is_some_and(|item| item.kind == ActivityKind::QqNotice) =>
                 (424.0, 16.0 + (QQ_ROW * conversations(rows).len().max(1) as f32).min(MAX_LIST_HEIGHT)),
-            Some(NoticePayload::Messages(_)) => (424.0, 20.0 + MAIL_ROW),
+            Some(NoticePayload::Messages(_)) => (316.0, 78.0),
             Some(NoticePayload::Agents(rows)) if item.is_some_and(|item| item.kind == ActivityKind::AgentGroup) => (
                 424.0_f32.min((self.viewport.1 - self.viewport.0).max(1.0)),
                 self.selected_agent_receipt(rows).map_or_else(
@@ -548,8 +554,9 @@ impl IslandView {
             NoticePayload::Messages(rows) if item.kind == ActivityKind::QqNotice => self.render_qq_card(canvas, rect, rows, interactive),
             NoticePayload::Messages(rows) => {
                 if let Some(row) = rows.first() {
-                    self.rich_row(canvas, rect.with_inset((10.0, 10.0)), &item,
-                        "微信", &item.summary, &time_label(row.at), &row.body, ClickTarget::OpenActivitySource, interactive);
+                    let area = rect.with_inset((8.0, 8.0));
+                    self.rich_row(canvas, area, &item, "微信", &item.summary, &time_label(row.at),
+                        "点击打开微信", ClickTarget::OpenActivitySource, interactive);
                 }
             }
             NoticePayload::Agents(rows) if item.kind == ActivityKind::AgentGroup => {
@@ -970,8 +977,8 @@ impl IslandView {
                 let mut mail_hit = row;
                 if mail_hit.intersect(visible) {
                     if interactive { view.register_context_row(mail_hit, action.clone()); }
-                    let title = if detailed { mail.from_name.as_str() } else { "新邮件" };
-                    let subject = if detailed { mail.subject.as_str() } else { "有新内容待查看" };
+                    let title = if detailed && !mail.from_name.trim().is_empty() { mail.from_name.as_str() } else { "新邮件" };
+                    let subject = if !detailed { "有新内容待查看" } else if mail.subject.trim().is_empty() { "无主题" } else { &mail.subject };
                     view.rich_row(canvas, row, item, title, "邮件", &time_label(mail.date_ms), subject, action.clone(),
                         interactive && visible.left <= row.left && visible.right >= row.right && visible.top <= row.top && visible.bottom >= row.bottom);
                 }

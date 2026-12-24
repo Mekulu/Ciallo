@@ -1,11 +1,11 @@
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{mpsc::{self, Receiver, Sender}, Arc},
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::{
@@ -19,7 +19,7 @@ pub(crate) use ledger::Ledger;
 pub(crate) use ledger::{ReceiptRounds, ReceiptUsage};
 mod output;
 pub use output::hash_account;
-pub(crate) use codex_activity::{DesktopActivity, DesktopResult};
+pub(crate) use codex_activity::{DesktopAborted, DesktopActivity, DesktopResult};
 use output::sha256;
 
 const MAX_READ: u64 = 64 * 1024 * 1024;
@@ -178,9 +178,12 @@ pub struct UsageSnapshot {
     pub(crate) receipt_rounds: Arc<ReceiptRounds>,
     pub(crate) desktop_activity: Vec<DesktopActivity>,
     pub(crate) desktop_results: Vec<DesktopResult>,
+    pub(crate) desktop_aborts: Vec<DesktopAborted>,
+    pub(crate) codex_delegated: Arc<BTreeSet<String>>,
     pub(crate) agy_commands: Arc<BTreeMap<String, crate::antigravity::CommandStep>>,
     pub(crate) daily_usage: Arc<ledger::DailyUsage>,
     pub(crate) round_sources: Arc<BTreeMap<String, (PathBuf, String)>>,
+    pub(crate) round_prices: Arc<(Value, BTreeMap<String, [f64; 4]>)>,
     pub(crate) preview_account_series: Arc<BTreeMap<(String, String), Value>>,
 }
 
@@ -198,7 +201,7 @@ impl UsageSnapshot {
 
     pub fn rounds(&self, id: &str) -> Result<Value, String> {
         let (path, agent) = self.round_sources.get(id).ok_or("找不到会话日志")?;
-        ledger::rounds(agent, path)
+        ledger::rounds_with_prices(agent, path, &self.round_prices.0, &self.round_prices.1)
     }
 }
 
@@ -256,9 +259,15 @@ struct Scanner {
     archive: bool,
     data: Option<PathBuf>,
     prices: Value,
+    price_cache_stamp: Option<(SystemTime, u64)>,
     ledger: ledger::Ledger,
     antigravity_workspaces: crate::antigravity::WorkspaceIndex,
     cursors: HashMap<PathBuf, u64>,
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 impl Scanner {
@@ -266,8 +275,24 @@ impl Scanner {
         let (day, date) = local_midnight();
         let archive = config.settings["tokenArchive"] == true;
         let prices = &config.settings["tokenPrices"];
-        if self.date != date || self.data != config.data || self.archive != archive || &self.prices != prices {
-            *self = Self { date, archive, data: config.data.clone(), prices: prices.clone(), ..Self::default() };
+        let price_cache_stamp = config
+            .data
+            .as_deref()
+            .and_then(|dir| file_stamp(&crate::token_prefs::price_cache_path(dir)));
+        if self.date != date
+            || self.data != config.data
+            || self.archive != archive
+            || &self.prices != prices
+            || self.price_cache_stamp != price_cache_stamp
+        {
+            *self = Self {
+                date,
+                archive,
+                data: config.data.clone(),
+                prices: prices.clone(),
+                price_cache_stamp,
+                ..Self::default()
+            };
         }
         self.ledger.start(day, &self.date);
         if let Some(dir) = config.data.as_deref() {
@@ -336,13 +361,24 @@ impl Scanner {
         let rates = if config.settings["tokenRate"] == true {
             self.ledger.rates(crate::agent_hub::now_ms())
         } else { Value::Null };
+        let now_ms = crate::agent_hub::now_ms();
+        let mut desktop_activity = self.ledger.desktop_activity(now_ms);
+        if config.data.is_some()
+            && !desktop_activity.is_empty()
+            && !crate::jump_native::any_desktop_program_running("codex")
+        {
+            desktop_activity.clear();
+        }
         UsageSnapshot {
             ready: true, totals, by_agent, rates,
-            receipt_rounds: Arc::new(self.ledger.receipt_rounds(crate::agent_hub::now_ms())),
-            desktop_activity: self.ledger.desktop_activity(crate::agent_hub::now_ms()),
-            desktop_results: self.ledger.desktop_results(crate::agent_hub::now_ms()),
-            agy_commands: Arc::new(self.ledger.agy_commands(crate::agent_hub::now_ms())),
+            receipt_rounds: Arc::new(self.ledger.receipt_rounds(now_ms)),
+            desktop_activity,
+            desktop_results: self.ledger.desktop_results(now_ms),
+            desktop_aborts: self.ledger.desktop_aborts(now_ms),
+            codex_delegated: Arc::new(self.ledger.codex_delegated()),
+            agy_commands: Arc::new(self.ledger.agy_commands(now_ms)),
             round_sources: Arc::new(self.ledger.round_sources(&statistics)),
+            round_prices: Arc::new(self.ledger.remote_prices_snapshot()),
             statistics: Arc::new(statistics),
             daily_usage: Arc::new(self.ledger.daily_usage()),
             preview_account_series: Default::default(),

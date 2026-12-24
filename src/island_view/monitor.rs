@@ -9,7 +9,7 @@ use crate::design::{
 use crate::file_shelf_icons::ICON_SIZE;
 use crate::graphics::theme::{self, AccentRole, SurfaceRole, TextRole};
 use crate::primitives::{
-    draw_icon_battery, draw_icon_bolt, draw_icon_gear, linear_color_gradient,
+    draw_icon_gear, linear_color_gradient,
 };
 use crate::proc_monitor::{
     bin_core_loads, format_io_rate, format_mbps, format_mem_compact, format_mem_short,
@@ -42,7 +42,6 @@ const IO_ROW_H: f32 = 32.0;
 const WAVE_H: f32 = 122.0;
 const PROC_MIN_H: f32 = 222.0;
 const PROC_ROW_H: f32 = 34.0;
-const BOTTOM_STRIP_H: f32 = 32.0;
 const DISK_PAIR_H: f32 = 50.0;
 const DISK_PAIR_GAP: f32 = 10.0;
 const MAX_SHELL_H: f32 = 460.0;
@@ -125,7 +124,6 @@ struct CockpitLayout {
     net: bool,
     chart: bool,
     processes: bool,
-    battery: bool,
     disks_count: usize,
     disk_temps_count: usize,
     show_disks_extra: bool,
@@ -143,7 +141,6 @@ impl CockpitLayout {
             net: card.net,
             chart: card.chart,
             processes: card.processes,
-            battery: card.battery && mon.battery_pct.is_some(),
             disks_count,
             disk_temps_count,
             show_disks_extra: disks_count > 0 || disk_temps_count > 0,
@@ -218,10 +215,6 @@ impl CockpitLayout {
         }
     }
 
-    fn has_bottom_strip(&self) -> bool {
-        self.battery || self.show_disks_extra
-    }
-
     fn extra_storage_height(&self) -> f32 {
         if !self.show_disks_extra {
             return 0.0;
@@ -243,18 +236,8 @@ impl CockpitLayout {
         h
     }
 
-    fn primary_content_height(&self) -> f32 {
-        let stage = self.stage_height();
-        let strip = if self.has_bottom_strip() {
-            BOTTOM_STRIP_H + if stage > 0.0 { 8.0 } else { 0.0 }
-        } else {
-            0.0
-        };
-        stage + strip
-    }
-
     fn total_content_height(&self) -> f32 {
-        let base = self.primary_content_height();
+        let base = self.stage_height();
         let extra = self.extra_storage_height();
         if extra > 0.0 {
             base + if base > 0.0 { 8.0 } else { 0.0 } + extra + 2.0
@@ -264,9 +247,9 @@ impl CockpitLayout {
     }
 
     fn shell_height(&self) -> f32 {
-        // 默认壳体严格贴合主驾驶舱 + 底带（约 456 DIP，一屏完整展示零滚动），
-        // 扩展多盘容量条位于下方滚轮展开区，不撑爆主屏高度。
-        (30.0 + HEADER_H + self.primary_content_height()).clamp(156.0, MAX_SHELL_H)
+        let stage = self.stage_height();
+        let height = if stage > 0.0 { stage } else { self.extra_storage_height() };
+        (30.0 + HEADER_H + height).clamp(156.0, MAX_SHELL_H)
     }
 
     fn resolve_channel(&self, current: MonitorChannel) -> MonitorChannel {
@@ -565,20 +548,10 @@ impl IslandView {
             cursor_y += stage_h;
         }
 
-        // 3. 底部硬件紧凑状态带（电量 + 存储/硬盘温度快览）
-        if layout.has_bottom_strip() {
-            if stage_h > 0.0 {
-                cursor_y += 8.0;
-            }
-            let strip_rect = Rect::from_xywh(list.left, cursor_y, list.width(), BOTTOM_STRIP_H);
-            self.draw_bottom_hardware_strip(canvas, fonts, strip_rect, list, &layout, cfg, mon, hw, interactive);
-            cursor_y += BOTTOM_STRIP_H;
-        }
-
-        // 4. 下方滚动扩展区：多盘位容量条 + NVMe 硬盘温度详单（零功能回退）
+        // 3. 直接衔接磁盘容量与温度详情。
         let extra_h = layout.extra_storage_height();
         if extra_h > 0.0 {
-            cursor_y += 8.0;
+            if stage_h > 0.0 { cursor_y += 8.0; }
             let extra_rect = Rect::from_xywh(list.left, cursor_y, list.width(), extra_h);
             draw_storage_thermal_card(canvas, fonts, extra_rect, cfg, mon, hw);
         }
@@ -1352,122 +1325,6 @@ impl IslandView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_bottom_hardware_strip(
-        &mut self,
-        canvas: &Canvas,
-        fonts: &FontSystem,
-        rect: Rect,
-        viewport: Rect,
-        layout: &CockpitLayout,
-        cfg: &MonitorCardConfig,
-        mon: &SystemMonitor,
-        hw: &HardwareSnapshot,
-        interactive: bool,
-    ) {
-        let design_ctx = StyleContext::current();
-        let target = ClickTarget::MonitorToggleStorage;
-        let hovered = layout.show_disks_extra && self.hovered.as_ref() == Some(&target);
-        theme::draw_surface(
-            canvas,
-            rect,
-            12.0,
-            if hovered {
-                SurfaceRole::HoverSurface
-            } else {
-                SurfaceRole::GroupCard
-            },
-        );
-        let cy = rect.center_y();
-        let mut lx = rect.left + 12.0;
-
-        // 左侧：本机电池状态
-        if let Some(pct) = mon.battery_pct.filter(|_| layout.battery) {
-            let charging = mon.battery_charging == Some(true);
-            let state = match (mon.battery_charging, mon.ac_online) {
-                (Some(true), _) => "充电中",
-                (_, Some(true)) => "已插电源",
-                (_, Some(false)) => "电池供电",
-                _ => "",
-            };
-            let bat_col = if charging {
-                theme::status_icon(theme::fill_accent(AccentRole::Green))
-            } else if pct <= 20 {
-                theme::status_icon(theme::fill_accent(AccentRole::Red))
-            } else {
-                theme::text(TextRole::Primary)
-            };
-            if charging {
-                draw_icon_bolt(canvas, lx + 6.0, cy, 12.5, bat_col);
-            } else {
-                draw_icon_battery(canvas, lx + 7.0, cy, 13.5, bat_col);
-            }
-            lx += 18.0;
-            let bat_text = if state.is_empty() {
-                format!("电量 {pct}%")
-            } else {
-                format!("电量 {pct}% · {state}")
-            };
-            let bat_spec = design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Primary));
-            let bw = fonts.measure_width(&bat_text, &bat_spec).ceil();
-            fonts.draw_text_centered_y(canvas, &bat_text, lx, cy, bw + 4.0, &bat_spec);
-            lx += bw + 12.0;
-        }
-
-        // 右侧：盘位容量 + NVMe 温度快览（点击可平滑滚动查看下方多盘详情）
-        if layout.show_disks_extra {
-            let mut items = Vec::new();
-            if cfg.disk {
-                for disk in mon.display_disks().into_iter().take(2) {
-                    items.push(format!("{} 盘 {}%", disk.letter, disk.used_pct()));
-                }
-            }
-            if cfg.disk_temp {
-                if let Some((model, deg, _)) = hw.disk_temps.first() {
-                    items.push(format!("{} {deg}°C", short_disk_model(model)));
-                }
-            }
-            let summary = items.join(" · ");
-            if !summary.is_empty() {
-                let avail = (rect.right - 26.0 - lx).max(120.0);
-                let align = if layout.battery {
-                    TextAlign::Right
-                } else {
-                    TextAlign::Left
-                };
-                let draw_x = if layout.battery {
-                    rect.right - 26.0 - avail
-                } else {
-                    lx
-                };
-                fonts.draw_text_centered_y(
-                    canvas,
-                    &summary,
-                    draw_x,
-                    cy,
-                    avail,
-                    &design_ctx
-                        .text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary))
-                        .align(align),
-                );
-                // 轻指示符提示可展开/滚动多盘详情
-                draw_icon_chevron_right(
-                    canvas,
-                    rect.right - 14.0,
-                    cy,
-                    9.5,
-                    theme::text(TextRole::Tertiary),
-                );
-                if interactive {
-                    let mut hit = rect;
-                    if hit.intersect(viewport) {
-                        self.register_btn(hit, 12.0, target);
-                    }
-                }
-            }
-        }
-    }
-
     fn resolve_process_icon(&mut self, key: &str) -> Option<Image> {
         if let Some(cached) = self.proc_icon_images.get(key) {
             return cached.clone();
@@ -2236,6 +2093,8 @@ mod tests {
         assert_eq!(full.panel_width(), MONITOR_COCKPIT_W);
         assert!(full.shell_height() <= MAX_SHELL_H);
         assert!(full.dual_column());
+        mon.battery_pct = None;
+        assert_eq!(full.shell_height(), CockpitLayout::new(&cfg.card, &mon, &hw).shell_height());
 
         // 关闭右侧脉冲与进程后平滑收窄回标准工作区宽度
         cfg.card.chart = false;

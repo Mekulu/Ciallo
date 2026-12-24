@@ -71,8 +71,11 @@ pub struct QuotaStore {
     pub account_snapshot: Value,
     pub token_display: Value,
     pub switch_feedback: String,
+    pub price_refresh_status: String,
     token_config: Option<(PathBuf, crate::config::AppConfig)>,
     exchange_refresh: Option<Instant>,
+    price_refresh: Option<Instant>,
+    price_refresh_in_flight: Option<std::sync::mpsc::Receiver<bool>>,
     switch_status: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     usage_reader: UsageReader,
     companion: Option<(PathBuf, u16)>,
@@ -98,8 +101,11 @@ impl QuotaStore {
             account_snapshot: Value::Null,
             token_display: Value::Null,
             switch_feedback: String::new(),
+            price_refresh_status: String::new(),
             token_config: None,
             exchange_refresh: None,
+            price_refresh: None,
+            price_refresh_in_flight: None,
             switch_status: None,
             usage_reader: UsageReader::default(),
             companion: None,
@@ -135,6 +141,24 @@ impl QuotaStore {
 
     pub fn switch_busy(&self) -> bool { self.switch_status.is_some() }
 
+    pub fn refresh_prices_now(&mut self) {
+        if self.price_refresh_in_flight.is_some() { return; }
+        let Some(path) = self.token_config.as_ref().map(|(path, _)| path.clone()) else { return };
+        self.price_refresh_status = "正在更新模型价目…".into();
+        self.spawn_price_refresh(path, true);
+    }
+
+    fn spawn_price_refresh(&mut self, native: PathBuf, force: bool) {
+        if self.price_refresh_in_flight.is_some() { return; }
+        self.price_refresh = Some(Instant::now());
+        let (send, recv) = std::sync::mpsc::channel();
+        self.price_refresh_in_flight = Some(recv);
+        std::thread::spawn(move || {
+            let updated = crate::token_prefs::refresh_model_prices(&native, force);
+            let _ = send.send(updated);
+        });
+    }
+
     pub fn switch_codex(&mut self, id: &str) {
         if self.switch_status.is_some() { return; }
         if !self.agents.iter().filter(|agent| agent.id == "codex")
@@ -164,6 +188,18 @@ impl QuotaStore {
             self.switch_feedback = result.err().unwrap_or_else(|| "已切换账号".into());
             self.poll_now();
         }
+        if let Some(updated) = self.price_refresh_in_flight.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.price_refresh_in_flight = None;
+            if updated {
+                self.price_refresh_status = "模型价目已更新".into();
+                if let Some((path, cfg)) = &self.token_config {
+                    self.token_display = crate::token_prefs::read_display(cfg, path, self.legacy_dir.as_deref());
+                }
+                self.poll_usage();
+            } else if self.price_refresh_status == "正在更新模型价目…" {
+                self.price_refresh_status = "更新失败，保留当前价目".into();
+            }
+        }
         if self.last_poll.elapsed().as_secs() >= 5 {
             self.poll_now();
         } else if (antigravity_running || self.usage_settings["tokenRate"] == true)
@@ -176,6 +212,7 @@ impl QuotaStore {
     pub fn poll_now(&mut self) {
         if self.preview_snapshot { return; }
         self.last_poll = Instant::now();
+        let mut trigger_price: Option<PathBuf> = None;
         if let Some((path, cfg)) = &self.token_config {
             self.token_display = crate::token_prefs::read_display(cfg, path, self.legacy_dir.as_deref());
             if self.companion.is_some() && cfg.token_currency != "USD"
@@ -185,6 +222,16 @@ impl QuotaStore {
                 let path = path.clone();
                 std::thread::spawn(move || crate::token_prefs::refresh_exchange(&path));
             }
+            if self.companion.is_some() && self.price_refresh_in_flight.is_none() {
+                let has_unpriced = self.usage.totals[0].unpriced > 0 || self.usage.totals[2].unpriced > 0;
+                let interval = if has_unpriced { Duration::from_secs(900) } else { Duration::from_secs(3600) };
+                if self.price_refresh.is_none_or(|at| at.elapsed() >= interval) {
+                    trigger_price = Some(path.clone());
+                }
+            }
+        }
+        if let Some(path) = trigger_price {
+            self.spawn_price_refresh(path, false);
         }
         self.poll_usage();
         let mut live = None;

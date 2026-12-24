@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use skia_safe::Color;
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, time::Duration};
 use crate::config::AppConfig;
+
+pub const PRICE_CACHE_FILE: &str = "token-prices.json";
+const PRICE_TTL_SECS: u64 = 86_400;
 
 pub(crate) fn token_parts() -> [Color; 4] {
     use crate::graphics::theme::{self, AccentRole};
@@ -33,7 +36,7 @@ fn read_json(path: &Path) -> Value {
 }
 
 pub fn display(cfg: &AppConfig) -> Value {
-    display_data(cfg, Value::Null, Value::Null)
+    display_data(cfg, Value::Null, Value::Null, Value::Null)
 }
 
 pub fn read_display(cfg: &AppConfig, native: &Path, original: Option<&Path>) -> Value {
@@ -45,10 +48,14 @@ pub fn read_display(cfg: &AppConfig, native: &Path, original: Option<&Path>) -> 
     let environment = if environment["services"].is_object() { environment } else {
         original.map(|path| read_json(&path.join("usage-environment.json"))).unwrap_or_default()
     };
-    display_data(cfg, exchange, environment)
+    let price_catalog = read_price_meta(native);
+    let price_catalog = if price_catalog.is_object() { price_catalog } else {
+        original.map(read_price_meta).unwrap_or_default()
+    };
+    display_data(cfg, exchange, environment, price_catalog)
 }
 
-fn display_data(cfg: &AppConfig, exchange: Value, environment: Value) -> Value {
+fn display_data(cfg: &AppConfig, exchange: Value, environment: Value, price_catalog: Value) -> Value {
     let currency = if matches!(cfg.token_currency.as_str(), "CNY" | "JPY") { &cfg.token_currency } else { "USD" };
     let mut rates = exchange["rates"].as_object().cloned().unwrap_or_default();
     for (code, rate) in &cfg.token_rates {
@@ -58,7 +65,8 @@ fn display_data(cfg: &AppConfig, exchange: Value, environment: Value) -> Value {
     }
     rates.insert("USD".into(), json!(1.0));
     json!({"currency":currency, "rate":rates.get(currency), "rates":rates,
-        "subscriptions":cfg.token_subscriptions, "services":environment["services"]})
+        "subscriptions":cfg.token_subscriptions, "services":environment["services"],
+        "priceCatalog":price_catalog})
 }
 
 pub fn money(usd: f64, tokens: u64, unpriced: u64, display: &Value) -> String {
@@ -119,6 +127,35 @@ mod tests {
         assert_eq!(money(0.0, 100, 100, &Value::Null), "—");
         assert_eq!(money(2.0, 100, 0, &json!({"currency":"CNY"})), "—");
     }
+
+    #[test]
+    fn parses_models_dev_and_openrouter_pricing_catalogs() {
+        let md = json!({
+            "openai": {"models": {
+                "gpt-6.3-astra": {"cost": {"input": 8, "output": 40, "cache_read": 0.4, "cache_write": 10}},
+                "free-only": {"cost": {"input": 0, "output": 0}}
+            }},
+            "thirdparty": {"models": {
+                "openai/gpt-6.3-astra": {"cost": {"input": 99, "output": 99}},
+                "brand-new-model": {"cost": {"input": 1.5, "output": 6.0}}
+            }}
+        });
+        let parsed = parse_models_dev_prices(&md);
+        // 官方 provider 优先，不被第三方高价覆盖
+        assert_eq!(parsed.get("gpt-6.3-astra"), Some(&[8.0, 0.4, 10.0, 40.0]));
+        assert_eq!(parsed.get("brand-new-model"), Some(&[1.5, 1.5, 1.875, 6.0]));
+        assert!(!parsed.contains_key("free-only"));
+
+        let or = json!({"data": [
+            {"id": "openai/gpt-6.3-astra", "pricing": {"prompt": "0.000008", "completion": "0.00004", "input_cache_read": "0.0000004", "input_cache_write": "0.00001"}},
+            {"id": "openai/gpt-6.3-astra:batch", "pricing": {"prompt": "0.000004", "completion": "0.00002"}},
+            {"id": "anthropic/claude-opus-5.5", "pricing": {"prompt": "0.000004", "completion": "0.00002", "input_cache_read": "0.0000002"}}
+        ]});
+        let parsed_or = parse_openrouter_prices(&or);
+        assert_eq!(parsed_or.get("gpt-6.3-astra"), Some(&[8.0, 0.4, 10.0, 40.0]));
+        assert_eq!(parsed_or.get("claude-opus-5.5"), Some(&[4.0, 0.2, 5.0, 20.0]));
+        assert_eq!(parsed_or.len(), 2);
+    }
 }
 
 pub fn time_label(ms: u64) -> String {
@@ -134,7 +171,7 @@ pub fn time_label(ms: u64) -> String {
 }
 
 pub fn refresh_exchange(native: &Path) {
-    use std::{collections::BTreeMap, os::windows::process::CommandExt, process::Command};
+    use std::{os::windows::process::CommandExt, process::Command};
     let path = native.join("token-rates.json");
     let at = crate::agent_hub::now_ms() / 1000;
     let cached = read_json(&path);
@@ -153,4 +190,183 @@ pub fn refresh_exchange(native: &Path) {
     let temporary = path.with_extension("tmp");
     let _ = fs::create_dir_all(native).and_then(|()|fs::write(&temporary, json!({"at":at,"rates":values}).to_string()))
         .and_then(|()|fs::rename(temporary, path));
+}
+
+pub(crate) fn price_cache_path(native: &Path) -> PathBuf {
+    native.join(PRICE_CACHE_FILE)
+}
+
+pub(crate) fn read_price_meta(native: &Path) -> Value {
+    let cached = read_json(&price_cache_path(native));
+    let Some(prices) = cached["prices"].as_object().filter(|m| !m.is_empty()) else {
+        return Value::Null;
+    };
+    json!({
+        "at": cached["at"].as_u64().unwrap_or(0),
+        "updated": cached["updated"].as_str().unwrap_or(""),
+        "source": cached["source"].as_str().unwrap_or(""),
+        "count": prices.len(),
+    })
+}
+
+pub(crate) fn read_price_cache(native: &Path) -> Option<(String, BTreeMap<String, [f64; 4]>)> {
+    let cached = read_json(&price_cache_path(native));
+    let obj = cached["prices"].as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let Some(arr) = v.as_array().filter(|a| a.len() == 4) else { continue };
+        let (Some(i), Some(c), Some(w), Some(o)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64(), arr[3].as_f64()) else { continue };
+        if [i, c, w, o].iter().all(|x| x.is_finite() && *x >= 0.0) {
+            out.insert(k.to_ascii_lowercase(), [i, c, w, o]);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let updated = cached["updated"].as_str().unwrap_or("").to_owned();
+    Some((updated, out))
+}
+
+fn normalize_price_key(raw: &str) -> Option<String> {
+    let tail = raw.trim().rsplit('/').next()?.trim();
+    if tail.is_empty() || tail.len() > 128 || tail.contains(':') {
+        return None;
+    }
+    Some(tail.to_ascii_lowercase())
+}
+
+fn round_rate(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+pub(crate) fn parse_models_dev_prices(root: &Value) -> BTreeMap<String, [f64; 4]> {
+    let mut out = BTreeMap::new();
+    let Some(providers) = root.as_object() else { return out };
+    const OFFICIAL: &[&str] = &[
+        "openai", "anthropic", "google", "deepseek", "xai",
+        "moonshotai", "zhipuai", "zai", "minimax", "alibaba", "qwen", "mistral", "cohere",
+    ];
+    let mut insert_provider = |provider: &Value| {
+        let Some(models) = provider["models"].as_object() else { return };
+        for (raw_id, info) in models {
+            let Some(key) = normalize_price_key(raw_id) else { continue };
+            if out.contains_key(&key) { continue; }
+            let cost = &info["cost"];
+            let (Some(input), Some(output)) = (
+                cost["input"].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+                cost["output"].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+            ) else { continue };
+            if input == 0.0 && output == 0.0 { continue; }
+            let cached = cost["cache_read"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(input);
+            let write = cost["cache_write"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| round_rate(input * 1.25));
+            out.insert(key, [round_rate(input), round_rate(cached), round_rate(write), round_rate(output)]);
+        }
+    };
+    for &id in OFFICIAL {
+        if let Some(provider) = providers.get(id) {
+            insert_provider(provider);
+        }
+    }
+    for (id, provider) in providers {
+        if !OFFICIAL.contains(&id.as_str()) {
+            insert_provider(provider);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_openrouter_prices(root: &Value) -> BTreeMap<String, [f64; 4]> {
+    let mut out = BTreeMap::new();
+    let Some(rows) = root["data"].as_array() else { return out };
+    const OFFICIAL_PREFIXES: &[&str] = &[
+        "openai/", "anthropic/", "google/", "deepseek/", "x-ai/",
+        "moonshotai/", "z-ai/", "minimax/", "qwen/", "mistralai/", "cohere/",
+    ];
+    let parse_per_million = |val: &Value| -> Option<f64> {
+        let n = val.as_f64().or_else(|| val.as_str()?.trim().parse::<f64>().ok())?;
+        (n.is_finite() && n >= 0.0).then(|| round_rate(n * 1_000_000.0))
+    };
+    for official_pass in [true, false] {
+        for row in rows {
+            let Some(full_id) = row["id"].as_str() else { continue };
+            let is_official = OFFICIAL_PREFIXES.iter().any(|p| full_id.starts_with(p));
+            if is_official != official_pass { continue; }
+            let Some(key) = normalize_price_key(full_id) else { continue };
+            if out.contains_key(&key) { continue; }
+            let pricing = &row["pricing"];
+            let (Some(input), Some(output)) = (
+                parse_per_million(&pricing["prompt"]),
+                parse_per_million(&pricing["completion"]),
+            ) else { continue };
+            if input == 0.0 && output == 0.0 { continue; }
+            let cached = parse_per_million(&pricing["input_cache_read"]).unwrap_or(input);
+            let write = parse_per_million(&pricing["input_cache_write"])
+                .unwrap_or_else(|| round_rate(input * 1.25));
+            out.insert(key, [input, cached, write, output]);
+        }
+    }
+    out
+}
+
+fn fetch_json_url(url: &str, max_bytes: u64) -> Option<Value> {
+    let route = crate::general_services::network_route(url);
+    let agent = crate::mail::proxy::agent(route.as_ref(), Duration::from_secs(15));
+    if let Ok(mut resp) = agent.get(url).header("User-Agent", "Ciallo").call() {
+        if let Ok(json) = resp.body_mut().with_config().limit(max_bytes).read_json::<Value>() {
+            return Some(json);
+        }
+    }
+    use std::{os::windows::process::CommandExt, process::Command};
+    let output = Command::new("curl.exe")
+        .args(["-fsS", "--max-time", "15", "-A", "Ciallo", url])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.len() as u64 > max_bytes {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+/// 定期在线同步最新模型单价并缓存至 `<data>/token-prices.json`（每 24 小时自动刷新，可强制触发）
+pub fn refresh_model_prices(native: &Path, force: bool) -> bool {
+    let path = price_cache_path(native);
+    let at = crate::agent_hub::now_ms() / 1000;
+    if !force {
+        let cached = read_json(&path);
+        let fresh = cached["at"].as_u64().is_some_and(|t| at.saturating_sub(t) < PRICE_TTL_SECS);
+        let has_rows = cached["prices"].as_object().is_some_and(|m| !m.is_empty());
+        if fresh && has_rows {
+            return false;
+        }
+    }
+
+    let fetched = fetch_json_url("https://models.dev/api.json", 24 * 1024 * 1024)
+        .map(|root| ("models.dev", parse_models_dev_prices(&root)))
+        .filter(|(_, map)| map.len() >= 20)
+        .or_else(|| {
+            fetch_json_url("https://openrouter.ai/api/v1/models", 8 * 1024 * 1024)
+                .map(|root| ("openrouter", parse_openrouter_prices(&root)))
+                .filter(|(_, map)| map.len() >= 20)
+        });
+
+    let Some((source, prices)) = fetched else { return false };
+    let (_, updated) = crate::token_usage::local_midnight();
+    let payload = json!({
+        "at": at,
+        "updated": updated,
+        "source": source,
+        "prices": prices,
+    });
+    let temporary = path.with_extension("tmp");
+    fs::create_dir_all(native)
+        .and_then(|()| fs::write(&temporary, payload.to_string()))
+        .and_then(|()| fs::rename(&temporary, &path))
+        .is_ok()
 }

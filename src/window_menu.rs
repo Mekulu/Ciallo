@@ -17,7 +17,6 @@ const WIDTH: f32 = 238.0;
 const SHADOW: f32 = 12.0;
 const PAD: f32 = 7.0;
 const ROW: f32 = 32.0;
-const TITLE: f32 = 29.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind { Pet, Tray }
@@ -95,13 +94,11 @@ impl Model {
 
     fn panel(&self) -> Rect {
         let extra = self.rows.iter().filter(|row| row.separated).count() as f32 * PAD;
-        Rect::from_xywh(self.origin.0, self.origin.1, WIDTH, PAD * 2.0 + self.title_height() + ROW * self.rows.len() as f32 + extra)
+        Rect::from_xywh(self.origin.0, self.origin.1, WIDTH, PAD * 2.0 + ROW * self.rows.len() as f32 + extra)
     }
 
-    fn title_height(&self) -> f32 { if self.kind == Kind::Tray { TITLE } else { 0.0 } }
-
     fn row_layout(&self) -> impl Iterator<Item = (&Row, Rect)> {
-        let mut top = self.origin.1 + PAD + self.title_height();
+        let mut top = self.origin.1 + PAD;
         self.rows.iter().map(move |row| {
             if row.separated { top += PAD; }
             let rect = Rect::from_xywh(self.origin.0 + PAD, top, WIDTH - PAD * 2.0, ROW);
@@ -137,7 +134,6 @@ impl Model {
 
     fn draw(&self, canvas: &Canvas, assets: &AssetLibrary, hovered: Option<Action>, pressed: Option<Action>,
         motion: &PopoverMotion, frame: &PopoverFrame) {
-        let panel = self.panel();
         let shape = frame.path();
         let opacity = motion.opacity();
         if opacity <= 0.0 { return; }
@@ -154,14 +150,6 @@ impl Model {
             canvas.clip_path(&shape, ClipOp::Intersect, true);
             let _coverage_clip = crate::graphics::ios27::clip_path(canvas, &shape, ClipOp::Intersect, true);
             let fonts = &assets.fonts;
-            if self.kind == Kind::Tray {
-                let title = Rect::from_xywh(panel.left + PAD, panel.top + PAD, WIDTH - PAD * 2.0, TITLE);
-                let ink = InkFrame { opacity: motion.row_opacity(0, self.rows.len()), ..InkFrame::SHARP };
-                draw_with_ink(canvas, title, ink, (0.0, 0.0), |canvas| {
-                    fonts.draw_text_centered_y(canvas, "Ciallo 设置", title.left + 10.0, title.center_y(),
-                        WIDTH - 32.0, &ctx.text(TextScale::Heading, TextInk::Role(TextRole::Secondary)));
-                });
-            }
             let mut divider = Paint::default();
             divider.set_color(theme::separator(17));
             for (index, (row, rect)) in self.row_layout().enumerate() {

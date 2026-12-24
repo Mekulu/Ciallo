@@ -27,9 +27,9 @@ fn compact_host(playing: bool) -> crate::AppHost {
     app.store.cfg.capsule.members.clear();
     app.store.cfg.region_glass.clear();
     app.store.cfg.multi_island = false;
-    app.store.cfg.frosted_panels = false;
-    app.store.cfg.copy_global_glass(Region::MainCapsule);
-    app.store.cfg.region_glass.get_mut(&Region::MainCapsule).unwrap().material = ShellMaterial::Ios27Glass;
+    app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+    app.store.cfg.copy_global_glass(Region::NotificationCard);
+    app.store.cfg.region_glass.get_mut(&Region::NotificationCard).unwrap().material = ShellMaterial::Plain;
     app.live.music.active = playing;
     app.live.music.playing = playing;
     app.live.music.player = crate::music_controls::Player::Netease;

@@ -673,6 +673,10 @@ impl SettingsPanel {
         ];
     }
 
+    pub fn scroll_to_end_for_preview(&mut self) {
+        self.scroll_y[self.active_tab] = self.max_scroll;
+    }
+
     pub fn set_scroll_for_preview(&mut self, tab: usize, y: f32) {
         if tab < self.scroll_y.len() {
             self.scroll_y[tab] = y.max(0.0);
@@ -706,6 +710,12 @@ impl SettingsPanel {
         self.hovered = None;
         self.buttons.clear();
         self.liquid.clear();
+    }
+
+    pub(crate) fn material_menu_for_preview(&mut self) {
+        self.material_section_for_preview(OUTER_GLASS);
+        self.glass_menu = Some(GlassMenu::Targets);
+        self.glass_target_progress = 1.0;
     }
 
     pub(crate) fn material_section_for_preview(&mut self, section: usize) {
@@ -2059,6 +2069,7 @@ impl SettingsPanel {
             self.hovered.as_ref() == Some(&action));
         let strength = options.strength();
         let shown = match effect {
+            GlassEffect::FloatingBlur if !options.enabled => "跟随".into(),
             GlassEffect::CenterLens => format!("{:.2}×", 1.0 + 0.28 * strength),
             GlassEffect::GlassIor => format!("{:.2}", 1.15 + 0.50 * strength),
             GlassEffect::Saturation => format!("{}%", Ios27GlassOptions::saturation_percent(amount as u8)),
@@ -2103,6 +2114,8 @@ impl SettingsPanel {
         for (index, &(effect, label)) in rows.iter().enumerate() {
             let label = if effect == GlassEffect::Blur && options.ios27.auto_blur && options.ios27.blur.is_none() {
                 "背景模糊（自动）"
+            } else if effect == GlassEffect::FloatingBlur && !options.ios27_appearance.floating_blur.enabled {
+                "浮层跟随背景"
             } else { label };
             let row = Rect::from_xywh(x, y, w, MATERIAL_ROW_H);
             if index > 0 { canvas.draw_line((x + 14.0, y), (x + w - 14.0, y), &separator); }
@@ -2403,7 +2416,7 @@ impl SettingsPanel {
         });
         self.push_viewport_btn(btn_quit, SettingsAction::QuitApp);
 
-        y + info_h + 8.0
+        self.draw_software_update(canvas, assets, x, y + info_h + 14.0, w)
     }
 
     pub fn recording_shortcut(&self) -> bool { self.general.recording.is_some() }
@@ -2439,9 +2452,18 @@ impl SettingsPanel {
             Some(GlassMenu::Options) => Some(Rect::from_xywh(chrome.right - 175.0, chrome.top + 35.0, 164.0, 76.0)),
             _ => None,
         };
-        let menu_clip = menu_bounds.map(|bounds| {
-            canvas.clip_rect(bounds, ClipOp::Difference, true);
-            crate::graphics::ios27::clip_rect(canvas, bounds, ClipOp::Difference, true)
+        // Clip the page and its optical mask together so text cannot bleed through the menu.
+        let anchor = self.glass_target_rect(chrome);
+        let menu_shape = menu_bounds.map(|bounds| (bounds, 14.0)).or_else(|| {
+            (self.glass_target_progress > 0.0).then(|| {
+                let (rect, _, radius) = self.select_geometry(anchor, self.glass_target_progress, GLASS_TARGETS.len());
+                (rect, radius)
+            })
+        });
+        let menu_clip = menu_shape.map(|(bounds, radius)| {
+            let path = crate::graphics::shape::outline(bounds, radius);
+            canvas.clip_path(&path, ClipOp::Difference, true);
+            crate::graphics::ios27::clip_path(canvas, &path, ClipOp::Difference, true)
         });
         canvas.save();
         let clip = Rect::new(visible.left - 6.0, visible.top, visible.right + 3.0, visible.bottom + 8.0);
@@ -2466,19 +2488,24 @@ impl SettingsPanel {
         canvas.restore();
         self.viewport_rect = view;
         self.collect_hits = collect;
-        let anchor = self.draw_glass_header(canvas, assets, chrome, &store.cfg, selected, editable);
+        self.draw_glass_header(canvas, assets, chrome, &store.cfg, selected, editable);
         drop(menu_clip);
         canvas.restore();
-        if let Some(bounds) = menu_bounds {
-            self.draw_glass_menu(canvas, assets, bounds, &store.cfg);
-        } else if self.glass_target_progress > 0.0 {
-            let selected = self.glass_target;
-            self.draw_select_menu(canvas, assets, anchor, self.glass_target_progress,
-                self.glass_menu == Some(GlassMenu::Targets), self.glass_target_cursor,
-                GLASS_TARGETS.into_iter().map(|(target, label)| select_ui::Choice {
-                    label, note: "", action: SettingsAction::SetGlassTarget(target), selected: target == selected,
-                    marked: target.is_some_and(|region| store.cfg.region_glass_override(region).is_some()),
-                }));
+        if menu_shape.is_some() {
+            let ctx = UiCtx::for_profile(profile, self.glass_target.unwrap_or(Region::SettingsPanel));
+            ctx.scope(|| crate::graphics::surface::with_glass_sample(profile, || {
+                if let Some(bounds) = menu_bounds {
+                    self.draw_glass_menu(canvas, assets, bounds, &store.cfg);
+                } else {
+                    let selected = self.glass_target;
+                    self.draw_select_menu(canvas, assets, anchor, self.glass_target_progress,
+                        self.glass_menu == Some(GlassMenu::Targets), self.glass_target_cursor,
+                        GLASS_TARGETS.into_iter().map(|(target, label)| select_ui::Choice {
+                            label, note: "", action: SettingsAction::SetGlassTarget(target), selected: target == selected,
+                            marked: target.is_some_and(|region| store.cfg.region_glass_override(region).is_some()),
+                        }));
+                }
+            }));
         }
         end
     }
@@ -2639,17 +2666,21 @@ impl SettingsPanel {
         }
     }
 
+    fn glass_target_rect(&self, card: Rect) -> Rect {
+        let left = card.left + if self.glass_target == Some(Region::SettingsPanel) { 10.0 } else { 57.0 };
+        let file_left = card.right - if self.glass_target.is_some() { 184.0 } else { 10.0 } - 150.0;
+        Rect::from_xywh(left, card.top + 7.0, (file_left - left - 10.0).min(176.0), 27.0)
+    }
+
     fn draw_glass_header(&mut self, canvas: &Canvas, assets: &AssetLibrary, card: Rect, config: &AppConfig,
         profile: GlassProfile, editable: bool,
-    ) -> Rect {
+    ) {
         let ctx = UiCtx::current();
         theme::draw_surface(canvas, card, 14.0, SurfaceRole::GroupCard);
-        let has_sample = self.glass_target != Some(Region::SettingsPanel);
-        let left = card.left + if has_sample { 57.0 } else { 10.0 };
         let target = GLASS_TARGETS.iter().find(|(region, _)| *region == self.glass_target).unwrap().1;
         let file_right = card.right - if self.glass_target.is_some() { 184.0 } else { 10.0 };
         let file_left = file_right - 150.0;
-        let target_rect = Rect::from_xywh(left, card.top + 7.0, (file_left - left - 10.0).min(176.0), 27.0);
+        let target_rect = self.glass_target_rect(card);
         self.draw_select_trigger(canvas, assets, target_rect, target,
             SettingsAction::ToggleGlassMenu(GlassMenu::Targets), self.glass_target_progress);
         let collect = self.collect_hits;
@@ -2674,6 +2705,8 @@ impl SettingsPanel {
             }
         }
 
+        // While global plain is active the stored regional material is dormant.
+        let editable = editable && (self.glass_target.is_none() || config.regional_materials_active());
         let header_live = self.collect_hits;
         self.collect_hits &= editable && self.glass_menu.is_none();
         let fields = |this: &mut Self| {
@@ -2704,7 +2737,6 @@ impl SettingsPanel {
             for (i, hit) in hits.into_iter().enumerate() { self.push_viewport_btn(hit, SettingsAction::SetIos27Section(i)); }
         }
         self.collect_hits = collect;
-        target_rect
     }
 
     fn glass_preset_rect(card: Rect) -> Rect {
@@ -2718,7 +2750,7 @@ impl SettingsPanel {
     }
 
     fn draw_glass_menu(&mut self, canvas: &Canvas, assets: &AssetLibrary, card: Rect, config: &AppConfig) {
-        theme::draw_surface(canvas, card, 14.0, SurfaceRole::Popup);
+        theme::draw_tooltip_surface(canvas, card, 14.0, SurfaceRole::Popup);
         match self.glass_menu {
             Some(GlassMenu::Presets) => {
                 let preset = self.selected_glass(config).options.ios27_preset;
@@ -3222,16 +3254,7 @@ impl SettingsPanel {
         }
         y += 14.0;
 
-        let action = SettingsAction::OpenPluginSettings("monitor");
-        let link = Rect::from_xywh(x, y, w, 41.0);
-        let hovered = self.hovered.as_ref() == Some(&action);
-        theme::draw_surface(canvas, link, 13.0, if hovered { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard });
-        draw_plugin_icon(canvas, PluginIconKind::Monitor, x + 19.0, link.center_y(), 16.0, theme::accent(AccentRole::Cyan));
-        fonts.draw_text_centered_y(canvas, "性能监控显示设置", x + 36.0, link.center_y(), 200.0,
-            &design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)));
-        crate::primitives::draw_icon_chevron_right(canvas, link.right - 17.0, link.center_y(), 10.0, theme::text(TextRole::Secondary));
-        self.push_viewport_btn(link, action);
-        y + 50.0
+        y
     }
 
     fn draw_tab_alerts(
@@ -4323,7 +4346,6 @@ impl SettingsPanel {
             ("net", "实时网速", c.net, theme::accent(AccentRole::Mint)),
             ("disk", "磁盘容量详单", c.disk, theme::accent(AccentRole::Purple)),
             ("disk_temp", "硬盘温度", c.disk_temp, theme::accent(AccentRole::Orange)),
-            ("battery", "本机电池", c.battery, theme::accent(AccentRole::Green)),
             ("uptime", "运行时间", c.uptime, theme::text(TextRole::Secondary)),
             ("clock", "系统时钟", c.clock, theme::text(TextRole::Secondary)),
         ];
@@ -4856,7 +4878,13 @@ mod tests {
             panel.buttons.clear();
             panel.liquid.invalidate_layout();
             raster.canvas().clear(colors::rgb(22, 29, 40));
-            panel.draw_tab_material(raster.canvas(), &assets, 0.0, 0.0, w, &app.store);
+            use crate::graphics::{backdrop, surface};
+            let (_, shells) = backdrop::collect(|| surface::with_live_backdrop(true, || {
+                surface::with_shell_render(surface::ShellRender::Studio, || {
+                    panel.draw_tab_material(raster.canvas(), &assets, 0.0, 0.0, w, &app.store);
+                })
+            }));
+            assert!(shells.is_empty(), "the menu must not register a separate backdrop at {name}");
             if let Some(dir) = std::env::var_os("CIALLO_GLASS_FILE_PREVIEW") {
                 let png = raster.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, 100).unwrap();
                 std::fs::write(std::path::PathBuf::from(dir).join(format!("select-{name}.png")), png.as_bytes()).unwrap();

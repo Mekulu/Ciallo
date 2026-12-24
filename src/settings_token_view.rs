@@ -10,7 +10,7 @@ pub enum Editor { Rates, Subscription, Price }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Currency(&'static str), Archive, Rate, Advanced, Edit(Editor), Field(usize),
-    NextAccount, Delete(Editor, String), Save,
+    NextAccount, Delete(Editor, String), Save, RefreshPrices,
 }
 
 #[derive(Default)]
@@ -64,12 +64,13 @@ impl SettingsPanel {
         true
     }
 
-    pub(super) fn apply_token_setting(&mut self, action: Action, store: &mut ConfigStore, quota: &QuotaStore) {
+    pub(super) fn apply_token_setting(&mut self, action: Action, store: &mut ConfigStore, quota: &mut QuotaStore) {
         let state = &mut self.token_settings;
         if !matches!(action, Action::Field(_)) { state.active = None; state.composing.clear(); }
         state.invalid = false;
         let cfg = &mut store.cfg;
         match action {
+            Action::RefreshPrices => { quota.refresh_prices_now(); return; }
             Action::Currency(code) => cfg.token_currency = code.into(),
             Action::Archive => cfg.token_archive = !cfg.token_archive,
             Action::Rate => cfg.token_rate = !cfg.token_rate,
@@ -192,11 +193,31 @@ impl SettingsPanel {
             };
             let editing = self.token_settings.editor == Some(editor);
             let edit_h = if editing { if editor == Editor::Price { 128.0 } else { 79.0 } } else { 0.0 };
-            theme::draw_surface(canvas, Rect::from_xywh(x, cy, w, 40.0 + records.len() as f32 * 30.0 + edit_h), 16.0, SurfaceRole::GroupCard);
-            fonts.draw_text(canvas, title, x0, cy + 12.0, w - 103.0, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
+            let meta_h = if editor == Editor::Price { 24.0 } else { 0.0 };
+            theme::draw_surface(canvas, Rect::from_xywh(x, cy, w, 40.0 + meta_h + records.len() as f32 * 30.0 + edit_h), 16.0, SurfaceRole::GroupCard);
+            let title_w = if editor == Editor::Price { w - 178.0 } else { w - 103.0 };
+            fonts.draw_text(canvas, title, x0, cy + 12.0, title_w, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
+            if editor == Editor::Price {
+                self.track_button(canvas, assets, Rect::from_xywh(right - 126.0, cy + 7.0, 66.0, 26.0),
+                    "更新价目", SettingsAction::Token(Action::RefreshPrices));
+            }
             self.track_button(canvas, assets, Rect::from_xywh(right - 54.0, cy + 7.0, 54.0, 26.0),
                 if editing { "收起" } else if editor == Editor::Rates { "编辑" } else { "添加" }, SettingsAction::Token(Action::Edit(editor)));
             cy += 40.0;
+            if editor == Editor::Price {
+                let catalog = &quota.token_display["priceCatalog"];
+                let summary = if !quota.price_refresh_status.is_empty() {
+                    quota.price_refresh_status.clone()
+                } else if let Some(count) = catalog["count"].as_u64().filter(|&n| n > 0) {
+                    let updated = catalog["updated"].as_str().unwrap_or("");
+                    format!("在线价目：已更新 {updated} · {count} 模型（每 24h 自动同步）")
+                } else {
+                    "在线价目：等待自动同步（每 24h 拉取最新模型单价）".into()
+                };
+                fonts.draw_text_centered_y(canvas, &summary, x0, cy + 8.0, right - x0,
+                    &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
+                cy += meta_h;
+            }
             for (key, amount) in records {
                 let label = match editor {
                     Editor::Subscription => accounts(quota).into_iter().find(|row| row.0 == key).map(|row| row.1),

@@ -42,11 +42,8 @@ impl SettingsPanel {
         self.push_viewport_btn(rect, action);
     }
 
-    pub(super) fn draw_select_menu(&mut self, canvas: &Canvas, assets: &AssetLibrary,
-        anchor: Rect, p: f32, open: bool, cursor: Option<usize>, items: impl ExactSizeIterator<Item = Choice>,
-    ) {
-        if p <= 0.0 || items.len() == 0 { return; }
-        let n = items.len() as f32;
+    pub(super) fn select_geometry(&self, anchor: Rect, p: f32, count: usize) -> (Rect, f32, f32) {
+        let n = count as f32;
         let space = self.viewport_rect.bottom - anchor.bottom - 7.0;
         let row_h = ((space - 12.0) / n).clamp(23.0, 30.0);
         let height = n * row_h + 12.0;
@@ -57,6 +54,16 @@ impl SettingsPanel {
         let width = anchor.width() * (0.90 + 0.10 * ease + pop * 0.045);
         let rect = Rect::from_xywh(anchor.center_x() - width * 0.5,
             anchor.bottom + (top - anchor.bottom) * ease - 3.0 * pop, width, h);
+        (rect, row_h, 18.0_f32.min(rect.height() * 0.5))
+    }
+
+    pub(super) fn draw_select_menu(&mut self, canvas: &Canvas, assets: &AssetLibrary,
+        anchor: Rect, p: f32, open: bool, cursor: Option<usize>, items: impl ExactSizeIterator<Item = Choice>,
+    ) {
+        if p <= 0.0 || items.len() == 0 { return; }
+        let n = items.len() as f32;
+        let (rect, row_h, radius) = self.select_geometry(anchor, p, items.len());
+        let width = rect.width();
         let ctx = UiCtx::current();
         // A short concave bridge stretches from the pill, then releases the list.
         if p < 0.52 && rect.top > anchor.bottom {
@@ -75,7 +82,6 @@ impl SettingsPanel {
             paint.set_anti_alias(true).set_color(theme::opacity(theme::surface_style(SurfaceRole::Popup).fill, (1.0-t)*0.95));
             canvas.draw_path(&path.detach(), &paint);
         }
-        let radius = 18.0_f32.min(rect.height()*0.5);
         theme::draw_tooltip_surface(canvas, rect, radius, SurfaceRole::Popup);
         canvas.save();
         canvas.clip_rrect(skia_safe::RRect::new_rect_xy(rect, radius, radius), ClipOp::Intersect, true);

@@ -1,77 +1,103 @@
 <div align="center">
   <img src="assets/icons/ciallo.svg" width="100" height="100" alt="Ciallo">
   <h1>Ciallo</h1>
-  <p><strong>Windows 桌面灵动岛</strong></p>
-  <p>看一眼下一件待办，跟着音乐读一句歌词，或在 Agent 等你批准时接手。</p>
+  <p><strong>Windows 多岛桌面交互与 AI Agent 控制台</strong></p>
+  <p>主岛、多侧岛与任务栏胶囊协同工作——实时接管 AI Agent 审批与进度，聚合消息与工作流，原生液态玻璃渲染。</p>
   <p>
     <a href="https://github.com/Mekulu/Ciallo/releases/latest"><strong>下载 Windows x64 版</strong></a> ·
+    <a href="#多岛系统archipelago">多岛系统</a> ·
+    <a href="#ai-agent-全链路协同">AI Agent 协同</a> ·
+    <a href="#界面材质与桌面工作台">界面与工作台</a> ·
     <a href="#上手指南">上手指南</a> ·
-    <a href="#功能一览">功能一览</a> ·
     <a href="https://github.com/Mekulu/Ciallo/issues">反馈问题</a>
   </p>
-  <img src="docs/images/islands.png" width="820" alt="主岛显示待办总数，右侧小岛展开显示到期事项">
+  <img src="docs/images/archipelago-islands.png" width="860" alt="Ciallo 多岛系统：中央主岛与左右独立侧岛（微信、Agent 聚合、邮件、QQ）并行协作">
 </div>
 
-> Ciallo 基于 **[Pengjie Zhou 的 Wakuwaku](https://github.com/zhoupengjie/wakuwaku)** 开发，是独立维护的衍生项目。感谢原作者开源 Windows 桌面交互和 AI 会话管理的实现。[原项目许可](LICENSE-WAKUWAKU)
+> Ciallo 基于 **[Pengjie Zhou 的 Wakuwaku](https://github.com/zhoupengjie/wakuwaku)** 开发，是独立维护的衍生项目。感谢原作者以 MIT 许可开源 Windows 桌面交互与 AI 会话管理的基础实现。[原项目许可](LICENSE-WAKUWAKU)
 
-Ciallo 在屏幕顶部留出一小块空间，放你随时想看的信息。主岛可以固定一项内容，也可以在多个小工具之间轮播。计时、充电、下载等活动可以留在两侧，展开主岛就能处理待办、文件和消息。
+---
 
-如果你喜欢干净的桌面，可以把天气和性能读数放进任务栏胶囊，主岛只在需要时展开。看电影或玩游戏时，还可以让它们随全屏应用自动隐藏。
+## 多岛系统（Archipelago）
 
-## 上手指南
+Ciallo 的核心不是单一的顶部胶囊，而是一套 **“主岛 + 动态侧岛 + 任务栏胶囊”** 分工协作的桌面多岛系统：
 
-1. 从 [Releases](https://github.com/Mekulu/Ciallo/releases/latest) 下载文件名含 **Windows-x64** 的 ZIP。系统要求为 Windows 10 或 11 x64，需安装 Microsoft Visual C++ x64 运行库。
-2. 将整个压缩包解压到一个文件夹，双击 **Ciallo.exe**。请保留同目录的 `runtime` 和 `builtin-plugins`。首次运行无需登录。
-3. 从系统托盘打开设置。在 **插件** 里开启常用功能，在 **外观** 里决定它们放在哪里，在 **材质** 里调节玻璃效果。
+- **中央主岛（Main Island）**：常驻屏幕顶部，支持固定核心小工具或自动轮播；点击或按 `Alt + W` 顺滑展开完整面板。支持窗口避让与全屏应用自动隐藏，手动隐藏后绝不误弹打扰。
+- **动态侧岛（Side Islands）**：在主岛左右两侧按需生长与收拢，将 **AI Agent 状态聚合、微信/QQ 消息、新邮件、文件暂存、充电与外设提醒** 拆分为互不干扰的独立圆岛，不再挤占主岛视野。
+- **悬停轻展开（Peek）**：鼠标移过任意侧岛即可原地轻量展开摘要（如新邮件数、暂存文件数、充电电量），点击直达详情卡片，划走自动收回。
+- **任务栏胶囊（Taskbar Capsule）**：把高频关注的系统监控、Agent 实时进度与账号额度下沉到任务栏，与顶部多岛形成上下协同，保持桌面干净克制。
 
-> **推荐先试试这组布局**<br>
-> 固定本地播放器歌词，让天气和待办轮播，把性能监控放在任务栏。播放带歌词的歌时，主岛跟着进度走。切到没有字幕的音频时，主岛会把位置让给天气和待办。
+<p align="center">
+  <img src="docs/images/archipelago-peek.png" width="860" alt="侧岛悬停轻展开：左侧微信与文件暂存（1 项），右侧邮件展开显示 1 封新邮件及 72% 充电侧岛">
+</p>
 
-## 功能一览
+---
 
-### 把手边的事放到岛上
+## AI Agent 全链路协同
 
-| 功能 | 可以做什么 |
+面向日常重度使用 AI 编程助手的开发者，Ciallo 将审批、进度、多账号额度与 Token 成本统一收口到桌面多岛与任务栏：
+
+### 1. 岛上即时审批与完成反馈
+
+- **免切窗审批**：接入 **Claude Code、Codex、Antigravity、OpenCode** 等客户端，在顶部岛上直接预览待执行命令或工具调用，一键选择 **允许执行 / 拒绝 / 交回终端**，也支持全局快捷键 `Alt + Y` / `Alt + N` 秒批。
+- **精准状态追踪**：自动过滤委托自动审核等无感事件；实时检测宿主进程存活与异常中止，杜绝任务异常中断后“卡在进行中”；任务完成后在岛上呈现耗时、摘要、改动文件与本次 Token / 费用消耗，前台停留自动收起已读通知。
+
+<p align="center">
+  <img src="docs/images/agent-approval.png" width="420" alt="Claude Code 运行命令审批卡片，支持拒绝、交回终端与允许执行">
+  &nbsp;
+  <img src="docs/images/agent-done.png" width="420" alt="Codex 任务完成卡片，展示耗时、改动文件标签与本次 Token 及费用估算">
+</p>
+
+### 2. 任务栏联动与多账号额度追踪
+
+- **多服务多账号总览**：支持追踪 **Codex、Claude、Antigravity（支持本机 Hub 直连）、DeepSeek** 等多个账号的 5 小时与每周额度及重置进度，与任务栏胶囊无缝联动。
+- **今日 / 本月费用速览**：在任务栏或顶部弹层一眼掌握当前消耗，点击即可切换账号与查看明细。
+
+<p align="center">
+  <img src="docs/images/agent-taskbar-quota.png" width="840" alt="任务栏胶囊、多 Agent 额度浮窗与 Codex 多账号 5 小时/每周额度详情联动界面">
+</p>
+
+### 3. Token 用量统计与在线模型价目
+
+- **多维可视化面板**：提供日 / 月 / 年维度的用量热力图、模型 **Token 分布** 与 **费用分布** 环形图、近 14 天费用 K 线趋势以及完整历史会话检索。
+- **自动同步模型单价**：每 24 小时自动在线同步最新模型价目（支持手动立即刷新与用户自定义单价覆盖），本地缓存并自动重算历史费用。
+
+<p align="center">
+  <img src="docs/images/agent-token-stats.png" width="760" alt="用量统计面板：年度热力图、Token 与费用分布环形图、近 14 天趋势与历史会话">
+</p>
+
+---
+
+## 界面、材质与桌面工作台
+
+Ciallo 基于 **Rust + Skia + Direct3D 11 / DirectComposition** 原生构建，展开与收起采用局部脏区上传与动画文本排版缓存优化，兼顾流畅度与低资源占用：
+
+- **三材质视觉体系**：内置 **液态玻璃（Liquid Glass）**、**暗黑玻璃（Dark Glass）** 与 **简洁（Plain）** 风格，可在设置中细调背景模糊、折射高光，并让浮层与右键菜单自动继承主界面材质质感。
+- **随手桌面工作台**：展开主岛即可一站式处理高频事务，无需频繁切换窗口。
+
+| 模块 | 核心能力 |
 | --- | --- |
-| 待办清单 | 随手记下任务、设置优先级与到期时间，在全部、今日和已完成之间切换。到期时直接从侧岛查看。 |
-| 番茄专注与倒计时 | 自定义专注和休息时长，查看剩余时间，暂停或继续计时。 |
-| 文件暂存 | 把分散在不同窗口里的文件拖到岛上暂存，切换到目标应用后再拖出去。 |
-| 剪贴板历史 | 找回之前复制的文字、图片和链接，识别常用内容，把需要跟进的文字加入待办。 |
-| 拖入翻译 | 将选中的文字拖到主岛，松开后查看在线译文。 |
-
-<p align="center"><img src="docs/images/todo.png" width="760" alt="待办清单的优先级、截止时间和已完成分组"></p>
-
-### 听歌、看天气、留意设备
-
-| 功能 | 可以做什么 |
-| --- | --- |
-| 音乐与桌面歌词 | 支持网易云音乐、QQ 音乐和兼容的本地播放器。切歌、暂停、查看同步歌词和专辑封面配色。逐字高亮取决于歌词时间信息。 |
-| 本地字幕 | 支持 LRC、SRT、ASS、SSA、VTT。可调时间偏移，显示双语字幕，选择无字幕时隐藏或显示标题，以及暂停后立即、3 秒或 10 秒隐藏。 |
-| 天气 | 搜索城市或区县，查看体感温度、湿度、风速、逐小时降雨概率和多日趋势。试试搜索“昆明呈贡区”。 |
-| 外设电量 | 集中查看支持的蓝牙和部分 2.4 GHz 设备，接收连接、断开、低电量与充电提醒。支持程度取决于设备提供的读数。 |
-| 性能监控 | 查看 CPU、显卡、内存、网络和应用资源占用，把最关心的读数固定到任务栏。 |
-
-<p align="center"><img src="docs/images/weather.png" width="760" alt="天气详情展示逐小时气温、降水概率和未来几天的温度范围"></p>
+| **待办与番茄专注** | 随时记下任务、优先级与到期时间，到期时在侧岛提醒；内置自定义时长的番茄专注与倒计时。 |
+| **文件暂存与剪贴板** | 跨窗口拖入文件到岛上暂存再拖出；剪贴板历史支持文字、图片、链接回溯与一键转待办；选中文字拖到主岛即可翻译。 |
+| **邮件与消息通知** | 多邮箱聚合收件、侧岛轻提醒、主岛一键复制识别到的验证码；统一汇集微信、QQ 与系统通知，支持分场景勿扰。 |
+| **音乐歌词与本地字幕** | 支持网易云音乐、QQ 音乐及 PotPlayer 等本地播放器，读取 LRC/SRT/ASS/SSA/VTT 字幕并支持双语与偏移微调。 |
+| **性能监控、外设与天气** | 任务栏实时监控 CPU/GPU/内存/网络与应用占用；查看蓝牙与部分 2.4 GHz 外设电量；内置离线区县天气查询。 |
 
 <details>
-<summary>查看设备电量面板</summary>
+<summary>查看更多工作台界面（待办清单 / 外设电量）</summary>
 
-![不同连接和充电状态的鼠标、耳机、键盘与手柄](docs/images/devices.png)
+<p align="center">
+  <img src="docs/images/todo.png" width="760" alt="待办清单界面，支持优先级、到期时间与已完成分组">
+</p>
+<p align="center">
+  <img src="docs/images/devices.png" width="760" alt="外设电量面板，展示鼠标、耳机、键盘与手柄的连接及充电状态">
+</p>
 
 </details>
 
-### 在工作中接收消息和处理审批
+### 全局快捷键
 
-- **Agent 会话** · 接入 Codex、Claude Code 等工具，查看任务进度、等待审批和完成结果。支持的客户端可以直接在岛上允许或拒绝请求。
-- **额度与用量** · 按账号查看支持服务的额度和重置时间，查看今日 Token、历史用量以及模型和项目分布。各服务提供的数据不同。
-- **邮件** · 管理多个邮箱，查看未读邮件和会话，在主岛一键复制识别到的验证码。
-- **通知** · 汇集微信、QQ、下载进度和系统状态提示。可按场景设置勿扰、提示音和消息详情。
-
-### 让它适合你的桌面
-
-**主岛、侧岛与任务栏胶囊** 可以分工使用。设置小工具的顺序和轮播时间，把偶尔才看的内容设为“仅展开”。材质页提供玻璃、模糊和控件外观设置。还可以导入自有桌宠或按 [插件指南](distribution/USER_PLUGINS.md) 扩展功能。
-
-在 **设置 → 通用 → 全局快捷键** 开启后，可使用以下默认组合，也可以重新绑定。
+在 **设置 → 通用 → 全局快捷键** 开启后可使用（均支持自定义重绑）：
 
 | 快捷键 | 操作 |
 | --- | --- |
@@ -80,62 +106,66 @@ Ciallo 在屏幕顶部留出一小块空间，放你随时想看的信息。主�
 | `Alt + S` | 切换主岛窗口避让 |
 | `Alt + Y` / `Alt + N` | 允许 / 拒绝当前 Agent 审批 |
 
+---
+
+## 上手指南
+
+1. 前往 [Releases](https://github.com/Mekulu/Ciallo/releases/latest) 下载文件名包含 **`Windows-x64`** 的 ZIP 压缩包（系统要求 Windows 10 / 11 x64，需已安装 Microsoft Visual C++ x64 运行库）。
+2. 将压缩包完整解压至任意目录，双击 **`Ciallo.exe`** 启动（请保留同目录的 `runtime`、`builtin-plugins` 与 `reader_runtime.py`）。首次运行无需登录。
+3. 右键系统托盘图标进入设置：
+   - 在 **Agent** 中接入 Codex / Claude Code / Antigravity 等客户端并开启审批与额度追踪；
+   - 在 **外观** 中自由编排主岛、侧岛与任务栏胶囊的内容布局；
+   - 在 **材质** 中切换液态玻璃或暗黑玻璃效果；
+   - 后续可在 **设置 → 通用** 底部直接点击检查更新，自动校验 SHA-256 并平滑升级重启（保留全部个人数据，启动异常时自动回滚）。
+
 ## 常见问题
 
-**怎样选择具体的区县？**<br>
-打开 **设置 → 插件 → 天气**，搜索城市名。点城市名称选用市级坐标，点右边的箭头展开下辖地区，再点区县名称。也可以直接输入“北京市海淀区”。重名时查看名称下方的所属地区。
-
-国内地点索引保存在本地，有下级数据的结果才显示箭头。索引外的地点使用在线搜索。实况和预报仍需联网，获取失败时点当前天气卡片重试。
-
-
-**PotPlayer 正在播放，为什么岛上没有文字？**<br>
-本地播放器默认只显示当前有内容的字幕。把同名字幕和媒体放在一起，例如 `夜航.flac` 与 `夜航.lrc`。想让纯音乐也显示曲名，可以在 **插件 → 本地播放器** 开启“无字幕时显示标题”。双语模式需要字幕自带译文。
-
 **为什么同一时间只能打开一个 Ciallo？**<br>
-同一 Windows 登录会话只运行一个实例。切换版本前，请先从系统托盘退出当前实例，再启动新目录中的程序。
+同一 Windows 登录会话仅运行一个实例。手动切换版本前，请先从系统托盘退出当前实例，再启动新目录中的程序。
 
-**下载后找不到可执行文件？**<br>
-GitHub 自动生成的 Source code 是源码。请在发布页的 Assets 中选择 Windows x64 压缩包。公开程序尚未签名，可用发布页给出的 SHA-256 校验下载文件。
+**下载后找不到 `Ciallo.exe`？**<br>
+GitHub 自动生成的 `Source code` 是源码归档。请在发布页的 **Assets** 中下载 `Ciallo-x.y.z-Windows-x64.zip`。公开程序尚未签名，可用发布页提供的 SHA-256 校验文件完整性。
+
+**本地播放器（如 PotPlayer）播放时为什么岛上没有字幕？**<br>
+默认仅显示当前有内容的字幕（将同名字幕文件与媒体放在同一目录即可）。如需纯音乐也显示曲名，请在 **设置 → 插件 → 本地播放器** 中开启“无字幕时显示标题”。
 
 ---
 
-## 构建 Windows x64 版
+## 从源码构建（Windows x64）
 
-准备 Windows 10/11、Rust stable 的 x86_64-pc-windows-msvc 工具链、Visual Studio C++ 桌面开发工具和 Windows SDK。建议使用 PowerShell 7。首次构建需要访问 Cargo、GitHub 上的 Skia 预编译依赖和 Python 官网。
+准备 Windows 10/11、Rust stable（`x86_64-pc-windows-msvc`）、Visual Studio C++ 桌面开发工具和 Windows SDK（建议使用 PowerShell 7）。首次构建需访问 Cargo、GitHub 上的 Skia 预编译依赖与 Python 官网。
 
-~~~powershell
+```powershell
 git clone https://github.com/Mekulu/Ciallo.git
 cd Ciallo
 ./build-public.ps1
-~~~
+```
 
-脚本编译主程序与两个 Rust 读取器，下载并校验 Python 3.13.13 x64 嵌入包，最后输出可运行目录。首次构建默认为 `target/Ciallo`，再次构建会创建独立目录。保留整个目录，运行其中的 `Ciallo.exe`。切换版本前，请先从系统托盘退出旧实例。
-
-如已有本地缓存，可通过 `-PythonZip` 指向同版本的官方嵌入包，并在 Cargo 和 Skia 依赖就绪后加 `-Offline`。Skia 下载失败时可设置 `SKIA_BINARIES_URL` 指向匹配的二进制包。
+脚本会编译主程序及内置 Rust 读取器，下载并校验 Python 3.13.13 x64 嵌入包，最终在 `target/Ciallo` 输出完整可运行目录。如已有本地缓存，可通过 `-PythonZip` 指定官方嵌入包，并在 Cargo 与 Skia 依赖就绪后加 `-Offline`（Skia 离线缓存可通过 `SKIA_BINARIES_URL` 指定）。
 
 ## 开发与测试
 
-~~~powershell
+```powershell
 cargo test --release --locked --bin Ciallo
 cargo test --release --locked --test design_guard
 python -B test_local_lyrics.py
-~~~
+```
 
-部分渲染测试需要交互式 Windows 桌面。公开仓库不分发第三方桌宠图集，依赖该素材的测试默认跳过。内嵌文本字幕提取需要自行提供兼容的 ffmpeg.exe 和 ffprobe.exe，放在构建产物的 runtime 目录下。外挂字幕不需要这些工具。
+部分渲染测试需要交互式 Windows 桌面。公开仓库不分发第三方桌宠图集，相关测试默认跳过。内嵌文本字幕提取需自行将兼容的 `ffmpeg.exe` 与 `ffprobe.exe` 放入运行目录的 `runtime/` 下（外挂字幕无需此依赖）。
 
 ## 可选的账号授权
 
-使用 Antigravity 额度登录前，请在本机设置环境变量 `ANTIGRAVITY_OAUTH_CLIENT_ID` 和 `ANTIGRAVITY_OAUTH_CLIENT_SECRET`，并重启应用。公开版不提供 Google OAuth 应用凭据，不影响本地播放器、外设和天气功能。
+使用 Antigravity OAuth 登录前，请在本机配置环境变量 `ANTIGRAVITY_OAUTH_CLIENT_ID` 与 `ANTIGRAVITY_OAUTH_CLIENT_SECRET` 并重启应用（本机已运行 Antigravity Hub 时可直接读取当前账号额度，无需额外配置）。公开版不包含任何 OAuth 客户端凭据。
 
 ## 数据与网络
 
-公开构建将配置和本地数据保存在 `%LOCALAPPDATA%\Ciallo\Data`，用户插件放在 `%LOCALAPPDATA%\Ciallo\Plugins`。开发模式可在工程旁生成 native-data。请勿把这些目录、邮箱记录、凭据或日志提交到仓库。
+公开构建默认将配置与本地数据保存于 `%LOCALAPPDATA%\Ciallo\Data`，用户插件位于 `%LOCALAPPDATA%\Ciallo\Plugins`（开发模式读写程序旁的 `native-data/`）。请勿将包含个人数据的目录提交到仓库。
 
-天气预报会向 [Open-Meteo](https://open-meteo.com/) 发送所选地点的坐标。未命中本地索引的搜索词会交给在线地理编码服务。邮件、在线歌词、账号额度等功能会访问相应服务。运行第三方插件前请检查来源和权限。插件目录结构见 [用户插件说明](distribution/USER_PLUGINS.md)。
+在线模型价目、应用更新检查、邮件、在线歌词、账号额度与天气预报会访问对应的公开接口或所配置的代理服务。运行第三方插件前请核验来源与权限，插件扩展规范见 [用户插件说明](distribution/USER_PLUGINS.md)。
 
 ## 设计与许可
 
 - [控件资产清单](assets/控件资产清单.md) · [动画资产清单](assets/动画资产清单.md)
-- 公开版使用 Inter、Noto Sans SC、Noto Sans JP 假名子集和 JetBrains Mono。字体文件及 SIL OFL 许可见 [assets/fonts](assets/fonts/)。
+- 公开版使用 Inter、Noto Sans SC、Noto Sans JP 假名子集和 JetBrains Mono，字体文件及 SIL OFL 许可见 [assets/fonts](assets/fonts/)。
 - 原项目 [Wakuwaku](https://github.com/zhoupengjie/wakuwaku) © 2026 Pengjie Zhou，保留 [MIT 原文](LICENSE-WAKUWAKU)。国内地点索引整理自 [ChinaGeoJson](https://github.com/zhChuXiao/ChinaGeoJson)，见 [数据许可](assets/weather/LICENSE.txt)。
-- Ciallo 原创代码使用 [MIT License](LICENSE)。第三方代码、字体、标识及辅助程序保留各自的许可与权利，见 [第三方说明](THIRD_PARTY_NOTICES.md) 和各插件目录。
+- Ciallo 原创代码使用 [MIT License](LICENSE)。第三方代码、字体、标识及辅助程序保留各自许可与权利，见 [第三方说明](THIRD_PARTY_NOTICES.md) 和各插件目录。

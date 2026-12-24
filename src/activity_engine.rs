@@ -52,6 +52,10 @@ pub enum ActivityKind {
 }
 
 impl ActivityKind {
+    pub(crate) fn compact_notice(self) -> bool {
+        matches!(self, Self::QqNotice | Self::WeChatAttention | Self::MailNotice)
+    }
+
     pub(crate) fn is_todo(self) -> bool {
         matches!(self, Self::TodoList | Self::TodoDue)
     }
@@ -404,8 +408,8 @@ impl ActivityEngine {
                 todo.or_else(|| self.items.iter().filter(|item| item.presentation == Presentation::Pending
                     && item.kind != ActivityKind::TodoDue
                     && fresh_ids.contains(&item.id)
-                    && (!self.dense_suppressed || matches!(item.kind, ActivityKind::DeviceCharging | ActivityKind::QqNotice)))
-                    .max_by_key(|item| (matches!(item.kind, ActivityKind::DeviceCharging | ActivityKind::QqNotice), item.created_at)))
+                    && (!self.dense_suppressed || matches!(item.kind, ActivityKind::DeviceCharging | ActivityKind::QqNotice | ActivityKind::WeChatAttention)))
+                    .max_by_key(|item| (matches!(item.kind, ActivityKind::DeviceCharging | ActivityKind::QqNotice | ActivityKind::WeChatAttention), item.created_at)))
             } else { None };
 
             if let Some(it) = chosen_brief.or(chosen_pending) {

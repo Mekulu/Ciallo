@@ -47,7 +47,7 @@ pub fn arrange(
     let mut place = |item: &ActivityItem, i: usize, width: f32| {
         if counts[i] == 2 { return false; }
         let x = if i == 0 { edges[i] - width } else { edges[i] };
-        let height = if matches!(item.kind, ActivityKind::QqNotice | ActivityKind::DeviceCharging) { 36.0 } else { metrics::SIDE_ISLAND_H };
+        let height = if item.kind.compact_notice() || item.kind == ActivityKind::DeviceCharging { 36.0 } else { metrics::SIDE_ISLAND_H };
         let rect = Rect::from_xywh(x, home.top, width, height);
         if rect.left < bounds.0 || rect.right > bounds.1 { return false; }
         let side = if i == 0 { SideSlot::Left } else { SideSlot::Right };
@@ -62,7 +62,7 @@ pub fn arrange(
             let summary = summary(item);
             let ink = design_ctx.text(TextScale::Reading, TextInk::Color(crate::activity_engine::ActivityTone::display(item.accent)));
             let width = match item.kind {
-                ActivityKind::QqNotice => 36.0,
+                kind if kind.compact_notice() => 36.0,
                 ActivityKind::DeviceCharging => {
                     (48.0 + fonts.measure_width("100%", &design_ctx.text(TextScale::Reading, TextInk::Role(TextRole::Primary)))).max(72.0).ceil()
                 }
@@ -93,14 +93,15 @@ pub fn expand_peek(seats: &mut [Seat], item: &ActivityItem, value: f32, bounds: 
     let available = (if left { seat.compact.right - bounds.0 } else { bounds.1 - seat.compact.left }) - reserved;
     let todo = item.kind.is_todo();
     let scale = if todo { TextScale::Body } else { TextScale::Heading };
-    let title_width = fonts.measure_width(&item.title, &design_ctx.text(scale, TextInk::Role(TextRole::Primary)));
+    let label = if item.kind.compact_notice() { &item.summary } else { &item.title };
+    let title_width = fonts.measure_width(label, &design_ctx.text(scale, TextInk::Role(TextRole::Primary)));
     let min_width: f32 = if item.kind == ActivityKind::DeviceCharging { 150.0 } else { 92.0 };
     let title_pad = if todo { 36.0 + TODO_LABEL_END } else { 55.0 + agent_stack_width(item) };
     let wanted = (title_width.ceil() + title_pad + 3.0).max(seat.compact.width()).clamp(min_width, 320.0);
     let width = wanted.min(available).max(seat.compact.width());
     let lines = if title_width > width - title_pad { 2 } else { 1 };
     let w = lerp(seat.compact.width(), width, value);
-    let h = if item.kind == ActivityKind::QqNotice { 36.0 }
+    let h = if item.kind.compact_notice() { 36.0 }
         else { lerp(seat.compact.height(), if lines == 1 { 60.0 } else { 78.0 }, value) };
     let x = if left { seat.compact.right - w } else { seat.compact.left };
     let seat = &mut seats[index];

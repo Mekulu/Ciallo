@@ -229,7 +229,40 @@ def antigravity_windows(payload):
     return windows
 
 
-def read_antigravity():
+def antigravity_hubs(folder):
+    # Hub keeps discovery files across restarts. Match both loopback listeners
+    # to the recorded PID before using its session header, over HTTPS only.
+    if not folder.is_dir():
+        return
+    netstat = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/netstat.exe"
+    result = subprocess.run([str(netstat), "-ano", "-p", "tcp"], capture_output=True,
+                            timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    listeners = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 5 or fields[2] != b"0.0.0.0:0" or not fields[1].startswith(b"127.0.0.1:"):
+            continue
+        port = fields[1].split(b":")[-1]
+        if port.isdigit() and fields[4].isdigit():
+            listeners[int(port)] = int(fields[4])
+    for http, pid in listeners.items():
+        path = folder / f"hub_{http}.json"
+        if not path.is_file():
+            continue
+        info = read_json(path)
+        https, token = info.get("httpsPort"), info.get("csrfToken")
+        if (pid and info.get("pid") == pid and info.get("httpPort") == http
+                and type(https) is int and https != http and listeners.get(https) == pid
+                and isinstance(token, str) and token.isascii() and token.isprintable() and token):
+            yield "https", https, token, True
+
+
+def antigravity_endpoints():
+    try:
+        yield from antigravity_hubs(Path.home() / ".gemini/antigravity/daemon")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # Older IDE and CLI installations advertise their endpoints via process flags.
     powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     script = r"""
     $rows = Get-CimInstance Win32_Process -Filter "Name LIKE 'language_server%' OR Name LIKE 'language-server%' OR Name LIKE 'agy%' OR Name LIKE 'antigravity%'"
@@ -243,9 +276,6 @@ def read_antigravity():
     """
     result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
                             capture_output=True, timeout=7, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    deadline = time.monotonic() + 6
-    # The installed language server presents a local self-signed certificate.
-    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl._create_unverified_context())).open
     for line in result.stdout.decode(errors="replace").splitlines():
         port, _, command = line.partition(" ")
         if not port.isascii() or not port.isdecimal() or not 0 < int(port) < 65536:
@@ -254,43 +284,56 @@ def read_antigravity():
         if csrf is None and not re.search(r'(?i)antigravity[-_]cli|[\\/]agy(?:\.exe)?(?:["\s]|$)', command):
             continue
         for scheme in ("https", "http"):
-            url = f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService"
-            headers = {"Content-Type": "application/json", "Connect-Protocol-Version": "1"}
-            if csrf:
-                headers["X-Codeium-CSRF-Token"] = csrf[1]
-            if time.monotonic() >= deadline:
-                return None
+            yield scheme, port, csrf[1] if csrf else None, False
+
+
+def read_antigravity():
+    deadline = None
+    # The installed language server presents a local self-signed certificate.
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl._create_unverified_context())).open
+    for scheme, port, csrf, hub in antigravity_endpoints():
+        if deadline is None:
+            deadline = time.monotonic() + 6
+        url = f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService"
+        headers = {"Content-Type": "application/json", "Connect-Protocol-Version": "1"}
+        if csrf:
+            headers["X-Codeium-CSRF-Token"] = csrf
+        if time.monotonic() >= deadline:
+            return None
+        try:
             try:
-                try:
-                    summary = request_json(url + "/RetrieveUserQuotaSummary", headers=headers,
-                                           body={"forceRefresh": True}, opener=opener, timeout=.9)
-                except (OSError, ValueError):
-                    summary = {}
-                windows = antigravity_windows(summary)
-                try:
-                    status = request_json(url + "/GetUserStatus", headers=headers,
-                                          body={"metadata": {"ideName": "antigravity", "extensionName": "antigravity", "locale": "en"}},
-                                          opener=opener, timeout=.9).get("userStatus") or {}
-                except (OSError, ValueError):
-                    status = {}
-                if not windows:
-                    models = (status.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []
-                    pools = {}
-                    for model in models:
-                        info = model.get("quotaInfo") or {}
-                        left = numeric(info.get("remainingFraction"))
-                        if left is None:
-                            continue
-                        label = str(model.get("label") or "").lower()
-                        pool = "Gemini Pro" if "gemini" in label and "pro" in label else "Gemini Flash" if "gemini" in label and "flash" in label else "Claude"
-                        candidate = percentage(pool, 100 - left * 100, info.get("resetTime"))
-                        if pool not in pools or candidate["remaining"] < pools[pool]["remaining"]:
-                            pools[pool] = candidate
-                    windows = list(pools.values())
-                if windows:
-                    return reading("rpc", windows, str(status.get("email") or ""), str((status.get("userTier") or {}).get("name") or ""))
+                summary = request_json(url + "/RetrieveUserQuotaSummary", headers=headers,
+                                       body={"forceRefresh": True}, opener=opener, timeout=3 if hub else .9)
             except (OSError, ValueError):
-                continue
+                summary = {}
+            windows = antigravity_windows(summary)
+            try:
+                status = request_json(url + "/GetUserStatus", headers=headers,
+                                      body={"metadata": {"ideName": "antigravity", "extensionName": "antigravity", "locale": "en"}},
+                                      opener=opener, timeout=3 if hub else .9).get("userStatus") or {}
+            except (OSError, ValueError):
+                status = {}
+            if not windows:
+                models = (status.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []
+                pools = {}
+                for model in models:
+                    info = model.get("quotaInfo") or {}
+                    left = numeric(info.get("remainingFraction"))
+                    if left is None:
+                        continue
+                    label = str(model.get("label") or "").lower()
+                    pool = "Gemini Pro" if "gemini" in label and "pro" in label else "Gemini Flash" if "gemini" in label and "flash" in label else "Claude"
+                    candidate = percentage(pool, 100 - left * 100, info.get("resetTime"))
+                    if pool not in pools or candidate["remaining"] < pools[pool]["remaining"]:
+                        pools[pool] = candidate
+                windows = list(pools.values())
+            if windows:
+                result = reading("rpc", windows, str(status.get("email") or ""), str((status.get("userTier") or {}).get("name") or ""))
+                if not (result.get("account") or {}).get("label"):
+                    result["label"] = "本机账号"
+                return result
+        except (OSError, ValueError):
+            continue
     return None
 
 

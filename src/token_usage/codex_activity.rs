@@ -1,7 +1,7 @@
 use crate::{agent_hub::ResultContext, agent_progress::{command_line, command_step}, agent_result::{failure_reply, notification_reply}};
 use serde_json::Value;
 
-const ACTIVE_TIMEOUT_MS: u64 = 25 * 60 * 1000;
+const ACTIVE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DesktopActivity {
@@ -22,12 +22,29 @@ pub(crate) struct DesktopResult {
     pub context: ResultContext,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DesktopAborted {
+    pub session: String,
+    pub turn: String,
+    pub since: u64,
+    pub ended_at: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Reader {
     desktop: bool,
+    main_session: bool,
+    delegated_review: bool,
     cwd: String,
     turn: Option<Turn>,
     result: Option<FinishedTurn>,
+    aborted: Option<AbortedTurn>,
+}
+
+struct AbortedTurn {
+    id: String,
+    since: u64,
+    ended_at: u64,
 }
 
 struct Turn {
@@ -53,12 +70,29 @@ impl Reader {
     pub fn record(&mut self, event: &Value, timestamp: impl FnOnce() -> u64) {
         let payload = &event["payload"];
         if event["type"] == "session_meta" {
-            self.desktop = payload["originator"] == "codex_work_desktop"
-                && payload["source"]["subagent"].is_null();
+            let is_subagent = !payload["source"]["subagent"].is_null();
+            let originator = payload["originator"].as_str().unwrap_or_default();
+            self.main_session = !is_subagent;
+            self.desktop = !is_subagent
+                && (originator == "codex_work_desktop"
+                    || originator.eq_ignore_ascii_case("Codex Desktop")
+                    || originator.to_ascii_lowercase().contains("desktop"));
+            if is_subagent {
+                self.delegated_review = true;
+            }
             if let Some(cwd) = payload["cwd"].as_str() { self.cwd = cwd.to_owned(); }
             return;
         }
-        if !self.desktop {
+        if event["type"] == "turn_context" {
+            if let Some(delegated) = crate::agent_hook_cli::review_fields_delegated(payload) {
+                self.delegated_review = delegated;
+            }
+        } else if event["type"] == "event_msg" && payload["type"] == "thread_settings_applied" {
+            if let Some(delegated) = crate::agent_hook_cli::review_fields_delegated(&payload["thread_settings"]) {
+                self.delegated_review = delegated;
+            }
+        }
+        if !self.main_session {
             return;
         }
 
@@ -79,23 +113,44 @@ impl Reader {
                 }
                 return;
             }
-            if matches!(kind, "task_complete" | "turn_aborted") {
+            let fatal_error = kind == "error" && payload["will_retry"] != true;
+            if matches!(kind, "task_complete" | "turn_aborted" | "turn_failed" | "task_failed") || fatal_error {
                 let at = timestamp();
                 if self.turn.as_ref().is_some_and(|turn| at >= turn.since
                     && id.is_none_or(|id| id == turn.id))
                 {
                     let turn = self.turn.take().unwrap();
-                    if kind == "task_complete" {
+                    if matches!(kind, "task_complete" | "turn_failed" | "task_failed") || fatal_error {
                         let error = &payload["error"];
-                        let failed = !error.is_null() && error.as_str() != Some("");
+                        let failed = kind != "task_complete"
+                            || (!error.is_null() && error.as_str() != Some(""));
                         let final_reply = payload["last_agent_message"].as_str().or_else(|| payload["last_assistant_message"].as_str())
                             .map(notification_reply).filter(|text| !text.is_empty()).unwrap_or(turn.final_reply);
                         let reply = if failed {
-                            let headline = error.as_str().or_else(|| error["message"].as_str()).or_else(|| error["said"].as_str()).unwrap_or("");
+                            let headline = error.as_str()
+                                .or_else(|| error["message"].as_str())
+                                .or_else(|| error["said"].as_str())
+                                .or_else(|| payload["message"].as_str())
+                                .unwrap_or("");
                             failure_reply(headline, &final_reply)
                         } else { final_reply };
-                        self.result = Some(FinishedTurn {
-                            id: turn.id, since: turn.since, ended_at: at, failed, reply, context: turn.context,
+                        if self.desktop {
+                            self.result = Some(FinishedTurn {
+                                id: turn.id.clone(), since: turn.since, ended_at: at, failed, reply, context: turn.context,
+                            });
+                        }
+                        if failed {
+                            self.aborted = Some(AbortedTurn { id: turn.id, since: turn.since, ended_at: at });
+                        }
+                    } else {
+                        self.aborted = Some(AbortedTurn { id: turn.id, since: turn.since, ended_at: at });
+                    }
+                } else if matches!(kind, "turn_aborted" | "turn_failed" | "task_failed") || fatal_error {
+                    if at > 0 {
+                        self.aborted = Some(AbortedTurn {
+                            id: id.unwrap_or_default().to_owned(),
+                            since: at,
+                            ended_at: at,
                         });
                     }
                 }
@@ -188,9 +243,25 @@ impl Reader {
     }
 
     pub fn active(&self, session: &str, now: u64) -> Option<DesktopActivity> {
+        if !self.desktop { return None; }
         let turn = self.turn.as_ref()?;
         (!session.is_empty() && now.saturating_sub(turn.updated_at) < ACTIVE_TIMEOUT_MS)
             .then(|| DesktopActivity { session: session.to_owned(), since: turn.since, step: turn.step.clone() })
+    }
+
+    pub fn aborted(&self, session: &str, now: u64) -> Option<DesktopAborted> {
+        let aborted = self.aborted.as_ref()?;
+        (!session.is_empty() && now.saturating_sub(aborted.ended_at) < 180_000)
+            .then(|| DesktopAborted {
+                session: session.to_owned(),
+                turn: aborted.id.clone(),
+                since: aborted.since,
+                ended_at: aborted.ended_at,
+            })
+    }
+
+    pub fn delegated_review(&self) -> bool {
+        self.delegated_review
     }
 }
 
@@ -378,5 +449,25 @@ mod tests {
         reader.record(&json!({"type":"session_meta","payload":{"originator":"codex_work_desktop","source":"vscode"}}), || 4);
         reader.record(&start, || 5);
         assert!(reader.active("desktop", 5 + ACTIVE_TIMEOUT_MS).is_none());
+    }
+
+    #[test]
+    fn codex_desktop_originator_aborts_and_delegated_review_are_tracked() {
+        let mut reader = Reader::default();
+        reader.record(&json!({"type":"session_meta","payload":{"originator":"Codex Desktop","source":"vscode"}}), || 1);
+        reader.record(&json!({"type":"turn_context","payload":{"approvals_reviewer":"auto_review","approval_policy":"on-request"}}), || 2);
+        assert!(reader.delegated_review());
+        reader.record(&json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}), || 10);
+        assert_eq!(reader.active("s1", 11).unwrap().step, "思考中");
+        reader.record(&json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"t1"}}), || 20);
+        assert!(reader.active("s1", 21).is_none());
+        assert!(reader.result("s1", "demo", 21).is_none());
+        assert_eq!(reader.aborted("s1", 21).unwrap().ended_at, 20);
+
+        reader.record(&json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}), || 30);
+        reader.record(&json!({"type":"event_msg","payload":{"type":"error","turn_id":"t2","will_retry":false,"message":"connection reset"}}), || 40);
+        assert!(reader.active("s1", 41).is_none());
+        assert!(reader.result("s1", "demo", 41).unwrap().failed);
+        assert_eq!(reader.aborted("s1", 41).unwrap().turn, "t2");
     }
 }

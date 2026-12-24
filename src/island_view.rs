@@ -1859,7 +1859,7 @@ impl IslandView {
             ClickTarget::AgentAskDecision(ask_id, decision) => {
                 hub.resolve_ask(ask_id, decision);
                 if self.mode == IslandMode::Drawer { self.close_drawer_detail(main_w); }
-                else if self.side_focus.is_some() || hub.summary().top_ask.is_none() {
+                else if self.side_focus.is_some() || !hub.has_pending_ask() {
                     self.set_mode(IslandMode::Archipelago, main_w);
                 }
             }
@@ -3437,7 +3437,7 @@ impl IslandView {
         if self.mode == IslandMode::LinkCard && links.viewing.is_none() {
             self.set_mode(IslandMode::Archipelago, main_w);
         }
-        if self.mode == IslandMode::AgentAsk && self.side_focus.is_none() && hub.summary().top_ask.is_none() {
+        if self.mode == IslandMode::AgentAsk && self.side_focus.is_none() && !hub.has_pending_ask() {
             self.set_mode(IslandMode::Archipelago, main_w);
         }
 
@@ -3691,6 +3691,7 @@ impl IslandView {
                 | IslandMode::DownloadCard | IslandMode::ActivityCard => Region::NotificationCard,
             }
         }
+        self.assets.fonts.set_motion_cache(self.shell.active || self.main_content.active());
         let ctx = UiCtx::from_config(&store.cfg, region_for(self.mode));
         self.countdown_art.begin_frame(live, self.reduced_motion);
         let menu_cutout = self.context_menu.mask_underlay(canvas, self.viewport);
@@ -3925,7 +3926,12 @@ impl IslandView {
             if interactive {
                 if let Some(flight) = &mut self.side_focus { flight.viewed = true; }
             }
-            freeze_page(fixed_rect, LayerKind::ExpandedPanel, |c| {
+            // The overview and its outer transition use exactly the same bounds and ink.
+            // Keep one recording for both, except when a nested transition needs its own layer.
+            let shared_overview = exp_mode == IslandMode::Workspace && self.active_tab == 0
+                && self.overview_sub == OverviewSubView::Main && self.workspace_push.is_none()
+                && !self.board_content.active();
+            let page = freeze_page(fixed_rect, LayerKind::ExpandedPanel, |c| {
                 match exp_mode {
                     IslandMode::Translation => {
                         if matches!(self.translation.phase, crate::translation::Phase::Loading) {
@@ -3934,6 +3940,10 @@ impl IslandView {
                             self.translation_card.paint(c, &self.assets.fonts, fixed_rect, &self.translation,
                                 self.mouse_pos.map(|(x, y)| Point::new(x, y)));
                         }
+                    }
+                    IslandMode::Workspace if shared_overview => {
+                        let (_, body) = self.draw_workspace_tab_bar(c, fixed_rect, 18.0, interactive);
+                        self.render_tab_overview(c, body, store, quota, live, mon, hw, hub, mail, interactive);
                     }
                     IslandMode::Workspace => {
                         self.render_workspace(
@@ -3974,7 +3984,9 @@ impl IslandView {
                     IslandMode::Drawer => self.render_activity_drawer(c, fixed_rect, downloads, live, hub, interactive),
                     IslandMode::Archipelago => {}
                 }
-            })
+            });
+            if shared_overview { self.workspace_picture = page.clone(); }
+            page
         };
         if let Some(current) = current { self.main_content.paint(canvas, main_rect, current); }
         if self.mode == IslandMode::Settings && !self.main_content.active() && !self.shell.active {
@@ -4050,10 +4062,10 @@ impl IslandView {
         canvas.save();
         canvas.clip_path(&flow.path, ClipOp::Intersect, true);
         let charging = item.kind == ActivityKind::DeviceCharging;
-        let is_qq = item.kind == ActivityKind::QqNotice;
+        let messenger = item.kind.compact_notice();
         let is_todo = item.kind.is_todo();
         let cy = rect.center_y();
-        let x = if is_qq { rect.center_x() }
+        let x = if messenger { rect.center_x() }
             else if is_todo { flow.icon_center_x + seats::TODO_ICON_X - 19.0 }
             else { flow.icon_center_x };
         flow.paint_icon(canvas, Rect::from_xywh(x - 15.0, cy - 15.0, 30.0, 30.0), |c| {
@@ -4065,10 +4077,10 @@ impl IslandView {
                 draw_icon_folder_outline(c, x, cy, 17.0, crate::activity_engine::ActivityTone::display(item.accent));
             } else {
                 self.draw_notification_icon(c, &item.id, item.kind, &item.payload, &item.summary, x, cy,
-                    if is_qq { 22.0 } else { 24.0 }, item.accent);
+                    if messenger { 22.0 } else { 24.0 }, item.accent);
             }
         });
-        if !is_qq {
+        if !messenger {
             flow.paint_text(canvas, |c| {
                 let offset = if is_todo { seats::TODO_LABEL_X } else { 36.0 + seats::agent_stack_width(item) };
                 let end = if is_todo { seats::TODO_LABEL_END } else { 8.0 };
@@ -4196,12 +4208,13 @@ impl IslandView {
         let todo = item.kind.is_todo();
         let cx = rect.left + if todo { lerp(seats::TODO_ICON_X, 21.0, peek) } else { lerp(19.0, 27.0, peek) };
         let cy = rect.center_y();
-        if item.kind == ActivityKind::QqNotice {
+        if item.kind.compact_notice() {
             let icon_x = if peek <= 0.001 { rect.center_x() } else if rect.center_x() < CENTER_X { rect.right - 18.0 } else { rect.left + 18.0 };
-            self.assets.icons.draw_qq(canvas, icon_x, cy, 22.0);
+            self.draw_notification_icon(canvas, &item.id, item.kind, &item.payload, &item.summary, icon_x, cy, 22.0, item.accent);
             if peek > 0.1 {
                 let left = if icon_x > rect.center_x() { rect.left + 11.0 } else { rect.left + 35.0 };
-                let ink = colors::with_alpha(theme::accent(AccentRole::Blue), peek.clamp(0.0, 1.0));
+                let tone = if item.kind == ActivityKind::WeChatAttention { AccentRole::Green } else { AccentRole::Blue };
+                let ink = colors::with_alpha(theme::accent(tone), peek.clamp(0.0, 1.0));
                 self.assets.fonts.draw_text_centered_y(canvas, &item.summary, left, cy, (rect.width() - 46.0).max(1.0),
                     &design_ctx.text(TextScale::Reading, TextInk::Color(ink)));
             }
@@ -8877,6 +8890,64 @@ mod transition_tests {
         assert_eq!(direction, FocusDirection::Open);
         assert_eq!(duration, 0.320);
         assert!(matches!(shell, ShellIntent::Settle(t) if t == duration));
+    }
+
+    // Fixed-step CPU raster probe. No HTTP, real-time feeds or desktop capture.
+    #[test]
+    #[ignore = "manual release benchmark at 150% DPI"]
+    fn island_p0_probe() {
+        use std::hash::{DefaultHasher, Hasher};
+        let (mut app, _) = test_host();
+        app.store.cfg.set_shell_material(crate::config::ShellMaterial::Ios27Glass);
+        app.store.cfg.liquid_shell.ios27_appearance.inner_all_frames = true;
+        app.hw_snap = Default::default();
+        app.sysmon.clock_hhmm = "12:00".into();
+        let w = app.store.main_island_width_dip();
+        let mut surface = surfaces::raster_n32_premul((1470, 780)).unwrap();
+        let mut mask = surfaces::raster_n32_premul((1470, 780)).unwrap();
+        surface.canvas().scale((1.5, 1.5));
+        let dt = 1.0 / 165.0;
+        let mut previous = None;
+        for pass in 0..4 {
+            app.island.snap_mode(IslandMode::Archipelago, w);
+            for (mode, frames) in [(IslandMode::Archipelago, 1), (IslandMode::Workspace, 87),
+                                    (IslandMode::Archipelago, 120)] {
+                app.island.set_mode(mode, w);
+                let mut times = Vec::new();
+                let mut uploaded = 0i64;
+                for idx in 0..frames {
+                    let start = std::time::Instant::now();
+                    app.island.shell.step(dt, false);
+                    app.island.main_content.step(dt, false);
+                    let c = surface.canvas();
+                    c.clear(Color::TRANSPARENT);
+                    let (_, matte) = crate::graphics::ios27::record(Rect::from_wh(1470.0, 780.0),
+                        || app.render_island(c, 1.5));
+                    times.push(start.elapsed().as_micros());
+                    if pass == 0 {
+                        mask.canvas().clear(Color::TRANSPARENT);
+                        if let Some(m) = matte { m.draw(mask.canvas(), |_| true); }
+                        let mut h = DefaultHasher::new();
+                        let pixels = surface.peek_pixels().unwrap();
+                        let data = pixels.bytes().unwrap();
+                        h.write(data);
+                        let bounds = crate::graphics::liquid_shell::ink_bounds(data, pixels.row_bytes(), [1470, 780]);
+                        let dirty = previous.replace(bounds).map_or(skia_safe::IRect::from_wh(1470, 780),
+                            |prev| skia_safe::IRect::join(&prev, &bounds));
+                        uploaded += i64::from(dirty.width()) * i64::from(dirty.height());
+                        h.write(mask.peek_pixels().unwrap().bytes().unwrap());
+                        println!("pixels {frames} {idx} {:016x}", h.finish());
+                    }
+                }
+                if pass == 0 {
+                    println!("upload_pixels {frames} {uploaded} {}", frames * 1470 * 780);
+                }
+                if pass > 0 && frames > 1 {
+                    times.sort_unstable();
+                    println!("raster_us {frames} {} {} {}", times[frames/2], times[frames*95/100], times[frames-1]);
+                }
+            }
+        }
     }
 
     #[test]

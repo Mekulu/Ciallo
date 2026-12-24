@@ -1,7 +1,7 @@
 use crate::agent_tasks::TaskProgress;
 use crate::jump_native::{self, ProcessChain};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -111,6 +111,7 @@ pub struct AgentSession {
     pub result_seen: bool,
     pub result_context: ResultContext,
     pub chain: ProcessChain,
+    pub(crate) owner_proc: Option<(u32, u64)>,
     pub(crate) turn: Option<String>,
 }
 
@@ -146,6 +147,7 @@ pub struct AgentHudSummary {
     pub top_ask: Option<PendingAskView>,
     pub unseen_results: Vec<AgentSession>,
     pub active_sessions: Vec<AgentSession>,
+    pub(crate) ended_codex: BTreeMap<String, u64>,
 }
 
 struct Inner {
@@ -154,8 +156,13 @@ struct Inner {
     next_ask_id: u64,
     seen_agents: BTreeMap<String, u64>,
     last_fg_key: Option<(isize, String)>,
+    result_timers: BTreeMap<String, (u64, Option<Instant>)>,
     last_fg_poll: Option<Instant>,
+    last_liveness_poll: Option<Instant>,
     desktop_results: BTreeMap<String, u64>,
+    desktop_aborts: BTreeMap<String, u64>,
+    ended_codex: BTreeMap<String, u64>,
+    codex_delegated: BTreeSet<String>,
     listener_ready: bool,
     approval_visible: bool,
 }
@@ -184,8 +191,13 @@ impl AgentHub {
                 next_ask_id: 1,
                 seen_agents: BTreeMap::new(),
                 last_fg_key: None,
+                result_timers: BTreeMap::new(),
                 last_fg_poll: None,
+                last_liveness_poll: None,
                 desktop_results: BTreeMap::new(),
+                desktop_aborts: BTreeMap::new(),
+                ended_codex: BTreeMap::new(),
+                codex_delegated: BTreeSet::new(),
                 listener_ready: false,
                 approval_visible: false,
             })),
@@ -209,9 +221,37 @@ impl AgentHub {
     pub fn set_approval_visible(&self, visible: bool) {
         let mut state = self.inner.lock().unwrap();
         if !visible {
+            let cleared: Vec<String> = state.asks.iter().map(|a| a.view.session_id.clone()).collect();
             state.asks.clear();
+            for sid in cleared {
+                if let Some(session) = state.sessions.get_mut(&sid) {
+                    if session.phase == SessionPhase::Waiting && session.step_label.starts_with("等待批准") {
+                        session.phase = SessionPhase::Running;
+                        session.step_label = "干活中…".into();
+                        session.updated_at = Instant::now();
+                    }
+                }
+            }
         }
         state.approval_visible = visible;
+    }
+
+    pub(crate) fn sync_codex_delegated(&self, sessions: &BTreeSet<String>) {
+        let mut state = self.inner.lock().unwrap();
+        if &state.codex_delegated != sessions {
+            state.codex_delegated = sessions.clone();
+        }
+    }
+
+    pub fn is_codex_delegated_review(&self, event: &Value) -> bool {
+        let Some(sid) = event["session_id"]
+            .as_str()
+            .or_else(|| event["session"].as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        self.inner.lock().unwrap().codex_delegated.contains(sid)
     }
 
     pub fn agent_display_name(agent: &str) -> &'static str {
@@ -294,7 +334,8 @@ impl AgentHub {
     pub fn ingest_hook(&self, agent: &str, event: &Value, chain: Option<ProcessChain>) {
         let now = Instant::now();
         let ts = now_ms();
-        let mut st = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        let st = &mut *guard;
         st.seen_agents.insert(agent.to_string(), ts);
 
         let session_id = event["session_id"]
@@ -312,13 +353,17 @@ impl AgentHub {
             .or_else(|| event["event"].as_str())
             .or_else(|| event["type"].as_str())
             .unwrap_or("");
+        let has_error = event["error"].as_str().is_some_and(|s| !s.trim().is_empty())
+            || event["error"].as_object().is_some_and(|o| !o.is_empty())
+            || event["error"].as_bool() == Some(true);
+        let term_reason = event["terminationReason"].as_str().unwrap_or("");
         let hook_name = match hook_name {
             "PreInvocation" if agent == "agy" && event["invocationNum"].as_u64() == Some(0) => "UserPromptSubmit",
             "PreInvocation" if agent == "agy" => "Working",
+            "Stop" if agent == "agy" && matches!(term_reason, "USER_CANCELLED" | "CANCELLED" | "ABORTED") => "Rest",
+            "Stop" if agent == "agy" && (has_error || matches!(term_reason, "ERROR" | "FAILED" | "INTERNAL_ERROR" | "TIMEOUT" | "MAX_INVOCATIONS" | "QUOTA_EXCEEDED")) => "Error",
             "Stop" if agent == "agy" && event["fullyIdle"] == false => return,
-            "Stop" if agent == "agy" && event["terminationReason"] == "USER_CANCELLED" => "Rest",
-            "Stop" if agent == "agy" && event["error"].as_str().is_some_and(|s| !s.is_empty()) => "Error",
-            "PostToolUse" if agent == "agy" && event["error"].as_str().is_some_and(|s| !s.is_empty()) => "PostToolUseFailure",
+            "PostToolUse" if agent == "agy" && has_error => "PostToolUseFailure",
             "turnStart" => "UserPromptSubmit",
             "toolStart" => "PreToolUse",
             "toolDone" => "PostToolUse",
@@ -326,10 +371,10 @@ impl AgentHub {
             "waiting" => "PermissionRequest",
             "working" => "Working",
             "done" => "Stop",
-            "failed" | "StopFailure" => "Error",
+            "failed" | "StopFailure" | "TurnFailed" | "turn_failed" | "TaskFailed" | "task_failed" | "StreamError" | "error" => "Error",
             "sessionStart" => "SessionStart",
             "sessionEnd" => "SessionEnd",
-            "rest" | "stopped" | "Interrupt" => "Rest",
+            "rest" | "stopped" | "Interrupt" | "TurnAborted" | "turn_aborted" | "Aborted" | "aborted" | "Cancelled" | "cancelled" | "Cancel" | "cancel" => "Rest",
             "Elicitation" => "NeedsInput",
             other => other,
         };
@@ -348,12 +393,15 @@ impl AgentHub {
         let turn = event["turn_id"].as_str().or_else(|| event["turn"].as_str()).filter(|id| !id.is_empty());
         if matches!(hook_name, "PostToolUse" | "PostToolUseFailure") {
             if let Some(session) = st.sessions.get_mut(&session_id).filter(|session| {
-                matches!(session.phase, SessionPhase::Done | SessionPhase::Error)
-                    && (turn.is_some() && turn == session.turn.as_deref()
-                        || agent == "agy" && turn.is_none())
+                matches!(session.phase, SessionPhase::Done | SessionPhase::Error | SessionPhase::Idle)
             }) {
-                session.result_context.record_tool(event, event["step"].as_str().unwrap_or("完成工具"), &session.cwd,
-                    hook_name == "PostToolUse");
+                let same_or_recent = matches!(session.phase, SessionPhase::Done | SessionPhase::Error)
+                    && (turn.is_some() && turn == session.turn.as_deref()
+                        || (turn.is_none() && (agent == "agy" || now.duration_since(session.updated_at).as_secs() <= 15)));
+                if same_or_recent {
+                    session.result_context.record_tool(event, event["step"].as_str().unwrap_or("完成工具"), &session.cwd,
+                        hook_name == "PostToolUse");
+                }
                 return;
             }
         }
@@ -389,12 +437,18 @@ impl AgentHub {
         }
 
         if hook_name == "SessionEnd" {
+            if agent == "codex" {
+                st.ended_codex.insert(session_id.clone(), ts);
+            }
             if st.sessions.get(&session_id).is_none_or(|s| s.result_seen || !matches!(s.phase, SessionPhase::Done | SessionPhase::Error)) {
                 st.sessions.remove(&session_id);
             }
             return;
         }
         if hook_name == "Rest" {
+            if agent == "codex" {
+                st.ended_codex.insert(session_id.clone(), ts);
+            }
             if let Some(session) = st.sessions.get_mut(&session_id) {
                 if matches!(session.phase, SessionPhase::Running | SessionPhase::Waiting) {
                     session.phase = SessionPhase::Idle;
@@ -425,6 +479,7 @@ impl AgentHub {
                 result_seen: false,
                 result_context: ResultContext::default(),
                 chain: Vec::new(),
+                owner_proc: None,
                 turn: None,
             });
 
@@ -452,11 +507,12 @@ impl AgentHub {
         }
         if let Some(c) = chain {
             if !c.is_empty() {
+                entry.owner_proc = jump_native::find_agent_process(&c, agent);
                 entry.chain = c;
             }
         }
 
-        if matches!(hook_name, "PreToolUse" | "Working" | "PostToolUse" | "PostToolUseFailure")
+        if matches!(hook_name, "PreToolUse" | "Working")
             && matches!(entry.phase, SessionPhase::Idle | SessionPhase::Done | SessionPhase::Error)
         {
             entry.started_at = now;
@@ -557,6 +613,9 @@ impl AgentHub {
                     .filter_map(|key| event[key].as_str())
                     .map(crate::agent_result::notification_reply)
                     .find(|reply| !reply.is_empty()).unwrap_or_default();
+                if agent == "codex" {
+                    st.ended_codex.insert(session_id, ts);
+                }
             }
             "Error" => {
                 entry.phase = SessionPhase::Error;
@@ -574,6 +633,9 @@ impl AgentHub {
                     event["reply"].as_str(), event["last_assistant_message"].as_str()]
                     .into_iter().flatten().find(|text| !text.trim().is_empty() && *text != headline).unwrap_or("");
                 entry.detail = crate::agent_result::failure_reply(headline, description);
+                if agent == "codex" {
+                    st.ended_codex.insert(session_id, ts);
+                }
             }
             _ => {
                 // 兼容 /state 的简洁格式：{ agent, session, state, step, completed, total }
@@ -598,11 +660,17 @@ impl AgentHub {
                             }
                             entry.result_at = Some(ts);
                             entry.result_seen = false;
+                            if agent == "codex" {
+                                st.ended_codex.insert(session_id.clone(), ts);
+                            }
                         }
                         "error" => {
                             entry.phase = SessionPhase::Error;
                             entry.result_at = Some(ts);
                             entry.result_seen = false;
+                            if agent == "codex" {
+                                st.ended_codex.insert(session_id.clone(), ts);
+                            }
                         }
                         _ => {}
                     }
@@ -705,7 +773,8 @@ impl AgentHub {
 
     pub(crate) fn observe_desktop_results(&self, results: &[crate::token_usage::DesktopResult]) {
         if results.is_empty() { return; }
-        let mut state = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        let state = &mut *guard;
         for result in results.iter().filter(|result| result.ended_at > self.started_ms) {
             let cursor = state.desktop_results.entry(result.session.clone()).or_default();
             if result.ended_at < *cursor { continue; }
@@ -737,7 +806,7 @@ impl AgentHub {
                 cwd: String::new(), project: result.project.clone(), detail: String::new(),
                 started_at: now.checked_sub(elapsed).unwrap_or(now), started_ms: result.since,
                 updated_at: now, tasks: TaskProgress::default(), result_at: None, result_seen: false,
-                result_context: ResultContext::default(), chain: Vec::new(), turn: None,
+                result_context: ResultContext::default(), chain: Vec::new(), owner_proc: None, turn: None,
             });
             session.phase = phase;
             session.step_label = if result.failed { "执行出错" } else { "已完成" }.into();
@@ -747,6 +816,37 @@ impl AgentHub {
             session.result_seen = false;
             session.detail.clone_from(&result.reply);
             session.result_context.merge_files_and_steps(&result.context);
+            state.asks.retain(|a| a.view.session_id != result.session);
+            state.ended_codex.insert(result.session.clone(), result.ended_at);
+        }
+    }
+
+    pub(crate) fn observe_desktop_aborts(&self, aborts: &[crate::token_usage::DesktopAborted]) {
+        if aborts.is_empty() { return; }
+        let mut guard = self.inner.lock().unwrap();
+        let state = &mut *guard;
+        let now = Instant::now();
+        for abort in aborts.iter().filter(|a| a.ended_at > self.started_ms) {
+            let cursor = state.desktop_aborts.entry(abort.session.clone()).or_default();
+            if abort.ended_at <= *cursor { continue; }
+            *cursor = abort.ended_at;
+            state.ended_codex.insert(abort.session.clone(), abort.ended_at);
+            let mut cleared = false;
+            if let Some(session) = state.sessions.get_mut(&abort.session) {
+                let matches_active = matches!(session.phase, SessionPhase::Running | SessionPhase::Waiting)
+                    && (abort.turn.is_empty()
+                        || session.turn.as_deref().is_none_or(|turn| turn == abort.turn)
+                        || session.started_ms <= abort.ended_at);
+                if matches_active {
+                    session.phase = SessionPhase::Idle;
+                    session.step_label = "已中断".into();
+                    session.updated_at = now;
+                    cleared = true;
+                }
+            }
+            if cleared {
+                state.asks.retain(|a| a.view.session_id != abort.session);
+            }
         }
     }
 
@@ -758,29 +858,75 @@ impl AgentHub {
 
     pub fn tick(&self) {
         let now = Instant::now();
-        let mut st = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        let st = &mut *guard;
 
-        // 1. 审批超时交回终端
+        // 1. 审批超时交回终端，同时解除对应会话卡在“等待批准”的状态
         let mut expired_indices = Vec::new();
         for (i, a) in st.asks.iter().enumerate() {
             if now.duration_since(a.view.created_at).as_secs() >= a.view.timeout_s {
                 expired_indices.push(i);
             }
         }
+        let mut expired_sessions = Vec::new();
         for i in expired_indices.into_iter().rev() {
             let mut entry = st.asks.remove(i);
+            expired_sessions.push(entry.view.session_id.clone());
             if let Some(tx) = entry.tx.take() {
                 let _ = tx.send(Some(json!({})));
             }
         }
+        for sid in expired_sessions {
+            if !st.asks.iter().any(|a| a.view.session_id == sid) {
+                if let Some(session) = st.sessions.get_mut(&sid) {
+                    if session.phase == SessionPhase::Waiting && session.step_label.starts_with("等待批准") {
+                        session.phase = SessionPhase::Running;
+                        session.step_label = "已交回终端".into();
+                        session.updated_at = now;
+                    }
+                }
+            }
+        }
 
-        // 2. 自动清理已完成且已查看超过 30 秒的旧记录，或运行超 25 分钟无心跳的孤儿记录
+        // 1.5 进程存活检测（每 2 秒检查一次活跃会话的宿主进程是否已崩溃/退出）
+        let check_liveness = st.last_liveness_poll.is_none_or(|at| now.duration_since(at).as_secs() >= 2);
+        if check_liveness {
+            st.last_liveness_poll = Some(now);
+            let dead_sessions: Vec<(String, bool)> = st
+                .sessions
+                .iter()
+                .filter(|(_, s)| matches!(s.phase, SessionPhase::Running | SessionPhase::Waiting))
+                .filter_map(|(id, s)| {
+                    let (pid, started) = s.owner_proc?;
+                    (jump_native::process_started(pid) != Some(started))
+                        .then(|| (id.clone(), s.agent == "codex"))
+                })
+                .collect();
+            if !dead_sessions.is_empty() {
+                let ts = now_ms();
+                for (id, is_codex) in dead_sessions {
+                    st.asks.retain(|a| a.view.session_id != id);
+                    if is_codex {
+                        st.ended_codex.insert(id.clone(), ts);
+                    }
+                    if let Some(session) = st.sessions.get_mut(&id) {
+                        session.phase = SessionPhase::Idle;
+                        session.step_label = "已结束".into();
+                        session.updated_at = now;
+                    }
+                }
+            }
+            let ts = now_ms();
+            st.ended_codex.retain(|_, at| ts.saturating_sub(*at) < 1_800_000);
+        }
+
+        // 2. 自动清理已完成且已查看超过 30 秒的旧记录，或运行超 10 分钟无心跳的孤儿记录
         st.sessions.retain(|_, s| {
             let idle = now.duration_since(s.updated_at).as_secs();
             match s.phase {
                 SessionPhase::Done | SessionPhase::Error => !(s.result_seen && idle > 30) && idle < 1800,
-                SessionPhase::Running => idle < 1500,
-                SessionPhase::Waiting => idle < 600,
+                SessionPhase::Running => idle < 600,
+                SessionPhase::Waiting => idle < 360,
                 SessionPhase::Idle => idle < 1800,
             }
         });
@@ -790,36 +936,45 @@ impl AgentHub {
         if st.last_fg_poll.is_some_and(|at| now.duration_since(at).as_millis() < 200) { return; }
         st.last_fg_poll = Some(now);
         let Some((fg_hwnd, fg_pid, fg_exe, fg_title)) = jump_native::foreground_info() else { return; };
-        let key = (fg_hwnd, fg_title.clone());
-        let changed = st.last_fg_key.replace(key.clone()).is_some_and(|previous| previous != key);
-        if !changed { return; }
-        let unseen_ids: Vec<_> = st
-            .sessions
-            .values()
-            .filter(|s| matches!(s.phase, SessionPhase::Done | SessionPhase::Error) && !s.result_seen)
-            .map(|s| {
-                let mut hints = Vec::new();
-                if !s.project.is_empty() {
-                    hints.push(s.project.clone());
-                }
-                (s.id.clone(), s.result_at.unwrap_or_default(), s.agent.clone(), s.chain.clone(), hints)
-            })
-            .collect();
+        Self::observe_foreground(st, now, fg_hwnd, &fg_title, |session| {
+            jump_native::foreground_matches_session(fg_pid, &fg_exe, &session.chain, &session.agent)
+        });
+    }
 
-        let title = fg_title.to_lowercase();
-        let matched: Vec<_> = unseen_ids.into_iter().filter_map(|(id, _, agent, chain, hints)| {
-            if !jump_native::foreground_matches_session(fg_pid, &fg_exe, &chain, &agent) {
-                return None;
+    fn observe_foreground(st: &mut Inner, now: Instant, hwnd: isize, title: &str,
+                          matches_window: impl Fn(&AgentSession) -> bool) {
+        // A title change during streaming is not a switch back to the app.
+        let previous = st.last_fg_key.replace((hwnd, title.to_owned()));
+        let switched = previous.as_ref().is_some_and(|(old, _)| *old != hwnd);
+        let retitled = previous.is_some_and(|(_, old)| old != title);
+        let Inner { sessions, result_timers, .. } = st;
+        let unseen = |s: &AgentSession| !s.result_seen && matches!(s.phase, SessionPhase::Done | SessionPhase::Error);
+        result_timers.retain(|id, (epoch, _)| sessions.get(id)
+            .is_some_and(|s| unseen(s) && s.result_at == Some(*epoch)));
+
+        // Check each receipt once after its display interval. Background receipts
+        // then wait for a window switch, avoiding repeated native window scans.
+        let mut due = BTreeSet::new();
+        for s in sessions.values().filter(|s| unseen(s) && s.phase == SessionPhase::Done) {
+            let Some(epoch) = s.result_at else { continue };
+            let (_, start) = result_timers.entry(s.id.clone()).or_insert((epoch, Some(now)));
+            if start.map_or(retitled, |at| now.saturating_duration_since(at).as_secs() >= 5) {
+                *start = None;
+                due.insert(s.id.clone());
             }
-            let named = hints.iter().any(|hint| hint.chars().count() >= 2 && title.contains(&hint.to_lowercase()));
-            Some((id, named))
-        }).collect();
+        }
+        if !switched && due.is_empty() { return; }
+        let title = title.to_lowercase();
+        let mut matched: Vec<_> = sessions.values_mut()
+            .filter(|s| unseen(s) && matches_window(s))
+            .map(|s| {
+                let named = s.project.chars().count() >= 2 && title.contains(&s.project.to_lowercase());
+                (s, named)
+            }).collect();
         let has_named = matched.iter().any(|(_, named)| *named);
-        for (id, named) in matched {
-            if named || !has_named {
-                if let Some(session) = st.sessions.get_mut(&id) {
-                    session.result_seen = true;
-                }
+        for (s, named) in &mut matched {
+            if (*named || !has_named) && (switched || due.contains(&s.id)) {
+                s.result_seen = true;
             }
         }
     }
@@ -892,6 +1047,23 @@ impl AgentHub {
         self.inner.lock().unwrap().seen_agents.clone()
     }
 
+    // Activity reconciliation needs no running-session transcripts, task lists,
+    // elapsed clocks or delegated turn history. Capture both inputs under one lock.
+    pub(crate) fn notice_snapshot(&self) -> (Option<PendingAskView>, Vec<AgentSession>) {
+        let st = self.inner.lock().unwrap();
+        (st.asks.first().map(|a| a.view.clone()), Self::unseen_sessions(&st))
+    }
+
+    fn unseen_sessions(st: &Inner) -> Vec<AgentSession> {
+        st.sessions.values()
+            .filter(|s| matches!(s.phase, SessionPhase::Done | SessionPhase::Error) && !s.result_seen)
+            .cloned().collect()
+    }
+
+    pub(crate) fn has_pending_ask(&self) -> bool {
+        !self.inner.lock().unwrap().asks.is_empty()
+    }
+
     pub fn summary(&self) -> AgentHudSummary {
         let now = Instant::now();
         let st = self.inner.lock().unwrap();
@@ -903,12 +1075,7 @@ impl AgentHub {
             .collect();
         running.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
-        let unseen: Vec<AgentSession> = st
-            .sessions
-            .values()
-            .filter(|s| matches!(s.phase, SessionPhase::Done | SessionPhase::Error) && !s.result_seen)
-            .cloned()
-            .collect();
+        let unseen = Self::unseen_sessions(&st);
 
         let running_count = running
             .iter()
@@ -941,6 +1108,7 @@ impl AgentHub {
             top_ask: st.asks.first().map(|a| a.view.clone()),
             unseen_results: unseen,
             active_sessions: running,
+            ended_codex: st.ended_codex.clone(),
         }
     }
 
@@ -1128,6 +1296,27 @@ mod approval_tests {
     }
 
     #[test]
+    fn foreground_completion_expires_without_refocusing_but_background_waits() {
+        let hub = AgentHub::new(0);
+        for id in ["front", "back"] {
+            for event in ["UserPromptSubmit", "Stop"] {
+                hub.ingest_hook("codex", &json!({"session_id":id, "hook_event_name":event}), None);
+            }
+        }
+        let mut st = hub.inner.lock().unwrap();
+        let now = Instant::now();
+        let at = |secs| now + std::time::Duration::from_secs(secs);
+        AgentHub::observe_foreground(&mut st, now, 1, "working", |s| s.id == "front");
+        AgentHub::observe_foreground(&mut st, at(4), 1, "finished", |s| s.id == "front");
+        assert!(!st.sessions["front"].result_seen);
+        AgentHub::observe_foreground(&mut st, at(5), 1, "finished", |s| s.id == "front");
+        assert!(st.sessions["front"].result_seen);
+        assert!(!st.sessions["back"].result_seen);
+        AgentHub::observe_foreground(&mut st, at(6), 2, "other", |s| s.id == "back");
+        assert!(st.sessions["back"].result_seen);
+    }
+
+    #[test]
     fn late_codex_callbacks_do_not_reopen_a_finished_turn() {
         let hub = AgentHub::new(0);
         let hook = |event, turn| hub.ingest_hook("codex", &json!({
@@ -1144,5 +1333,50 @@ mod approval_tests {
         hook("UserPromptSubmit", "two");
         hook("Stop", "one");
         assert_eq!(hub.summary().running_count, 1);
+    }
+
+    #[test]
+    fn abnormal_stops_late_failures_and_desktop_aborts_clear_active_sessions() {
+        let hub = AgentHub::new(0);
+        hub.ingest_hook("agy", &json!({
+            "conversationId": "agy-err", "hook_event_name": "PreInvocation", "invocationNum": 0
+        }), None);
+        assert_eq!(hub.summary().running_count, 1);
+        // Antigravity 带 error 对象但 fullyIdle=false 时也必须结束运行态
+        hub.ingest_hook("agy", &json!({
+            "conversationId": "agy-err", "hook_event_name": "Stop", "fullyIdle": false,
+            "error": {"message": "upstream stream disconnected"}
+        }), None);
+        assert_eq!(hub.summary().running_count, 0);
+        assert_eq!(hub.summary().unseen_done_count, 1);
+        // 迟到的无 turn_id 工具失败不应把已结束会话复活成 Running
+        hub.ingest_hook("agy", &json!({
+            "conversationId": "agy-err", "hook_event_name": "PostToolUseFailure", "error": "timeout"
+        }), None);
+        assert_eq!(hub.summary().running_count, 0);
+
+        // Codex 任务通过日志写入 turn_aborted 后应立刻清除卡住的 Running 与挂起审批
+        hub.set_approval_visible(true);
+        hub.ingest_hook("codex", &json!({
+            "session_id": "codex-abort", "turn_id": "t1", "hook_event_name": "UserPromptSubmit"
+        }), None);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let _ = hub.add_pending_ask("codex", &json!({
+            "session_id": "codex-abort", "tool_name": "Bash"
+        }), tx, 60);
+        hub.ingest_hook("codex", &json!({
+            "session_id": "codex-abort", "turn_id": "t1", "hook_event_name": "PermissionRequest", "tool_name": "Bash"
+        }), None);
+        assert_eq!(hub.summary().waiting_count, 1);
+        hub.observe_desktop_aborts(&[crate::token_usage::DesktopAborted {
+            session: "codex-abort".into(),
+            turn: "t1".into(),
+            since: hub.started_ms,
+            ended_at: now_ms() + 10,
+        }]);
+        let sum = hub.summary();
+        assert_eq!(sum.running_count, 0);
+        assert_eq!(sum.waiting_count, 0);
+        assert!(sum.top_ask.is_none());
     }
 }

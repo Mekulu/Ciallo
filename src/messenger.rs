@@ -137,6 +137,20 @@ pub struct Snapshot {
     pub error: String,
 }
 
+pub(crate) fn notice_rows(qq: bool, wechat: bool) -> [Vec<Message>; 2] {
+    let mut rows = [Vec::new(), Vec::new()];
+    if !qq && !wechat { return rows; }
+    let h = history().lock().unwrap();
+    for message in &h.items {
+        match message.source.as_str() {
+            "qq" if qq => rows[0].push(message.clone()),
+            "wechat" if wechat => rows[1].push(message.clone()),
+            _ => {}
+        }
+    }
+    rows
+}
+
 pub fn snapshot() -> Snapshot {
     let h = history().lock().unwrap();
     Snapshot {

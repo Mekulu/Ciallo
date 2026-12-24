@@ -1216,7 +1216,11 @@ impl DCompWindow {
             crate::graphics::surface::with_live_backdrop(live_backdrop, || crate::graphics::surface::with_shell_render(shell_render, || {
                 crate::graphics::backdrop::with_layer_opacity(self.visibility.alpha, || {
                     let canvas = self.surface.canvas();
-                    canvas.clear(skia_safe::Color::TRANSPARENT);
+                    if let Some(frame) = self.shell_frame.as_ref().filter(|_| studio.is_some()) {
+                        frame.clear_foreground(canvas);
+                    } else {
+                        canvas.clear(skia_safe::Color::TRANSPARENT);
+                    }
                     canvas.save();
                     canvas.scale((self.dpi_scale, self.dpi_scale));
                     if self.visibility.alpha < 1.0 { canvas.save_layer_alpha_f(None, self.visibility.alpha); }

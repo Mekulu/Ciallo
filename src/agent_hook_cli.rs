@@ -81,27 +81,158 @@ fn send(client: Client, port: u16, event: &Value, is_prompt: bool) -> io::Result
     Ok(answer.and_then(|value| value["hookSpecificOutput"]["decision"].is_object().then_some(body)))
 }
 
+pub(crate) fn review_fields_delegated(fields: &Value) -> Option<bool> {
+    if let Some(reviewer) = fields["approvals_reviewer"].as_str() {
+        return Some(matches!(
+            reviewer,
+            "auto_review" | "guardian_subagent" | "auto" | "guardian"
+        ));
+    }
+    if let Some(policy) = fields["approval_policy"].as_str() {
+        return Some(policy == "never");
+    }
+    None
+}
+
+fn check_transcript_line(line: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(line).ok()?;
+    if text.contains("\"turn_context\"") {
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            if value["type"] == "turn_context" {
+                let payload = &value["payload"];
+                if let Some(delegated) = review_fields_delegated(payload) {
+                    return Some(delegated);
+                }
+                return Some(false);
+            }
+        }
+    }
+    if text.contains("\"thread_settings_applied\"") {
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            if value["type"] == "event_msg" && value["payload"]["type"] == "thread_settings_applied" {
+                if let Some(delegated) = review_fields_delegated(&value["payload"]["thread_settings"]) {
+                    return Some(delegated);
+                }
+            }
+        }
+    }
+    if text.contains("\"session_meta\"") {
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            if value["type"] == "session_meta" && !value["payload"]["source"]["subagent"].is_null() {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
+fn line_may_match(bytes: &[u8]) -> bool {
+    bytes.windows(12).any(|w| w == b"turn_context")
+        || bytes.windows(12).any(|w| w == b"session_meta")
+        || bytes.windows(23).any(|w| w == b"thread_settings_applied")
+}
+
 pub fn delegated_review(event: &Value) -> bool {
     use std::io::{Seek, SeekFrom};
+
+    if let Some(delegated) = review_fields_delegated(event)
+        .or_else(|| review_fields_delegated(&event["payload"]))
+    {
+        return delegated;
+    }
+    if !event["source"]["subagent"].is_null() || !event["payload"]["source"]["subagent"].is_null() {
+        return true;
+    }
 
     let Some(path) = event["transcript_path"].as_str().filter(|path| !path.is_empty()) else { return false };
     let Ok(mut file) = std::fs::File::open(path) else { return false };
     let Ok(length) = file.metadata().map(|m| m.len()) else { return false };
-    let start = length.saturating_sub(1024 * 1024);
-    if file.seek(SeekFrom::Start(start)).is_err() {
+    if length == 0 {
         return false;
     }
-    let mut bytes = Vec::new();
-    if file.take(1024 * 1024).read_to_end(&mut bytes).is_err() {
-        return false;
+
+    const CHUNK: u64 = 512 * 1024;
+    const MAX_SCAN: u64 = 64 * 1024 * 1024;
+    const MAX_LINE: usize = 512 * 1024;
+
+    let mut pos = length;
+    let mut scanned = 0u64;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut skip_tail = false;
+    let mut buf: Vec<u8> = Vec::new();
+
+    while pos > 0 && scanned < MAX_SCAN {
+        let start = pos.saturating_sub(CHUNK);
+        let read_len = (pos - start) as usize;
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        buf.resize(read_len, 0);
+        if file.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        pos = start;
+        scanned += read_len as u64;
+
+        let Some(first_nl) = buf.iter().position(|&b| b == b'\n') else {
+            if !skip_tail {
+                if buf.len() + tail.len() <= MAX_LINE {
+                    let mut combined = buf.clone();
+                    combined.extend_from_slice(&tail);
+                    tail = combined;
+                } else if line_may_match(&buf) || line_may_match(&tail) {
+                    let mut combined = buf.clone();
+                    combined.extend_from_slice(&tail);
+                    tail = combined;
+                } else {
+                    tail.clear();
+                    skip_tail = true;
+                }
+            }
+            if pos == 0 && !skip_tail {
+                if let Some(found) = check_transcript_line(&tail) {
+                    return found;
+                }
+            }
+            continue;
+        };
+
+        let last_nl = buf.iter().rposition(|&b| b == b'\n').unwrap();
+        if !skip_tail {
+            let suffix = &buf[last_nl + 1..];
+            if !suffix.is_empty() || !tail.is_empty() {
+                let mut line = Vec::with_capacity(suffix.len() + tail.len());
+                line.extend_from_slice(suffix);
+                line.extend_from_slice(&tail);
+                if let Some(found) = check_transcript_line(&line) {
+                    return found;
+                }
+            }
+        }
+        tail.clear();
+        skip_tail = false;
+
+        if last_nl > first_nl {
+            let middle = &buf[first_nl + 1..last_nl];
+            for line in middle.rsplit(|&b| b == b'\n') {
+                if let Some(found) = check_transcript_line(line) {
+                    return found;
+                }
+            }
+        }
+
+        let head = &buf[..first_nl];
+        if pos == 0 {
+            if let Some(found) = check_transcript_line(head) {
+                return found;
+            }
+        } else if head.len() <= MAX_LINE || line_may_match(head) {
+            tail.extend_from_slice(head);
+        } else {
+            skip_tail = true;
+        }
     }
-    let lines = String::from_utf8_lossy(&bytes);
-    lines.lines().rev()
-        .filter(|line| line.contains("\"turn_context\""))
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|value| value["type"] == "turn_context")
-        .is_some_and(|value| matches!(value["payload"]["approvals_reviewer"].as_str(),
-            Some("auto_review" | "guardian_subagent")))
+    false
 }
 
 #[cfg(test)]
@@ -162,4 +293,47 @@ mod tests {
         assert_eq!(hub.summary().unseen_results[0].result_context.files, ["src/main.rs"]);
     }
 
+    #[test]
+    fn delegated_review_scans_past_one_megabyte_and_checks_policy() {
+        let path = std::env::temp_dir().join(format!("ciallo-delegated-{}.jsonl", std::process::id()));
+        let mut body = String::new();
+        body.push_str(&format!("{}\n", json!({
+            "type": "turn_context",
+            "payload": {"approvals_reviewer": "auto_review", "approval_policy": "on-request"}
+        })));
+        let filler = "x".repeat(4096);
+        for i in 0..700 {
+            body.push_str(&format!("{{\"type\":\"world_state\",\"i\":{i},\"blob\":\"{filler}\"}}\n"));
+        }
+        std::fs::write(&path, &body).unwrap();
+        let event = json!({"transcript_path": path.to_string_lossy()});
+        assert!(delegated_review(&event));
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", json!({
+            "type": "turn_context",
+            "payload": {"approvals_reviewer": "user", "approval_policy": "on-request"}
+        })).unwrap();
+        assert!(!delegated_review(&event));
+
+        writeln!(file, "{}", json!({
+            "type": "turn_context",
+            "payload": {"approval_policy": "never"}
+        })).unwrap();
+        assert!(delegated_review(&event));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hidden_approval_does_not_mark_session_waiting() {
+        let hub = AgentHub::new(0);
+        hub.set_approval_visible(false);
+        let server = local_server::start(0, hub.clone(), DownloadStore::new(), HardwareSensors::start(None));
+        assert!(server.bound);
+        let prompt = json!({"hook_event_name": "PermissionRequest", "session_id": "codex-hidden", "tool_name": "Read"});
+        assert!(send(Client::Codex, server.port, &prompt, true).unwrap().is_none());
+        let summary = hub.summary();
+        assert!(summary.top_ask.is_none());
+        assert_eq!(summary.waiting_count, 0);
+    }
 }

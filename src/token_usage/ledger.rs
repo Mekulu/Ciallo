@@ -1,6 +1,6 @@
 // Bounded aggregates over the existing token reader's lines. No transcript copy,
 // additional watcher or model request. Account attribution needs a log id.
-use std::{collections::{BTreeMap, HashMap, HashSet}, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, path::{Path, PathBuf}};
 use serde_json::{json, Value};
 use serde::{Deserialize, Serialize};
 
@@ -29,13 +29,21 @@ struct Sum {
     #[serde(default)] timed_ms: u64,
 }
 impl Sum {
+    #[cfg(test)]
     fn new(n:Amount, model:&str, custom:&Value) -> Self {
+        Self::new_with_remote(n, model, custom, &BTreeMap::new())
+    }
+    fn new_with_remote(n:Amount, model:&str, custom:&Value, remote:&BTreeMap<String, [f64; 4]>) -> Self {
         let mut sum = Self { amount: n, ..Self::default() };
         if let (Some(input), Some(cached), Some(write), Some(output)) = (
             custom["input"].as_f64(), custom["cached"].as_f64(),
             custom["write"].as_f64(), custom["output"].as_f64(),
         ) {
             sum.cost = (n.input as f64*input + n.cached as f64*cached + n.write as f64*write + n.output as f64*output)/1e6;
+        } else if let Some([input, cached, write, output]) = lookup_remote_price(model, remote) {
+            let write_1h = write.max(input * 2.0);
+            sum.cost = (n.input as f64*input + n.cached as f64*cached + n.output as f64*output
+                + n.write.saturating_sub(n.write_hour) as f64*write + n.write_hour as f64*write_1h)/1e6;
         } else if let Some((input, cached, output)) = price(model) {
             sum.cost = (n.input as f64*input + n.cached as f64*cached + n.output as f64*output
                 + n.write.saturating_sub(n.write_hour) as f64*input*1.25 + n.write_hour as f64*input*2.0)/1e6;
@@ -228,6 +236,8 @@ pub(crate) struct Ledger {
     readers:HashMap<PathBuf,Session>, ids:HashSet<String>,
     files:BTreeMap<PathBuf,FileTotals>, previous:BTreeMap<PathBuf,FileTotals>,
     logs:HashMap<PathBuf,Log>, rates:HashMap<(String,String),(u64,f64)>, prices:Value,
+    remote_prices: BTreeMap<String, [f64; 4]>,
+    prices_at: String,
     dirty:bool, archive_loaded:bool,
 }
 impl Ledger {
@@ -243,6 +253,13 @@ impl Ledger {
 
     pub fn configure(&mut self, dir: &Path, archive: bool, prices: Value) {
         self.prices = prices;
+        if let Some((updated, remote)) = crate::token_prefs::read_price_cache(dir) {
+            self.remote_prices = remote;
+            self.prices_at = updated;
+        } else {
+            self.remote_prices.clear();
+            self.prices_at.clear();
+        }
         if !archive {
             self.previous.clear();
             self.archive_loaded = false;
@@ -252,6 +269,10 @@ impl Ledger {
             self.archive_loaded = true;
             self.dirty = true;
         }
+    }
+
+    pub fn remote_prices_snapshot(&self) -> (Value, BTreeMap<String, [f64; 4]>) {
+        (self.prices.clone(), self.remote_prices.clone())
     }
 
     pub fn cursor(&mut self, path: &Path, cursor: u64) {
@@ -310,8 +331,8 @@ impl Ledger {
         }
         if at<self.oldest || amount.total()==0{return;}
         if agent!="codex" && agent!="reasonix" && (id.is_empty() || !self.ids.insert(format!("{agent}:{id}"))){return;}
-        let custom = &self.prices[&model];
-        let mut sum = Sum::new(amount,&model,custom);
+        let custom = lookup_custom_price(&self.prices, &model);
+        let mut sum = Sum::new_with_remote(amount, &model, custom, &self.remote_prices);
         let elapsed = reader.measure(if has_hour { at } else { 0 }, &mut sum);
         let event_turn = e["payload"]["turn_id"].as_str().or_else(|| e["turn_id"].as_str());
         if let Some(round) = reader.receipt_rounds.iter_mut().rev().find(|round|
@@ -420,6 +441,19 @@ impl Ledger {
         ).collect()
     }
 
+    pub fn desktop_aborts(&self, now: u64) -> Vec<super::DesktopAborted> {
+        self.readers.values().filter_map(|reader|
+            reader.desktop_activity.aborted(&reader.session_id, now)
+        ).collect()
+    }
+
+    pub fn codex_delegated(&self) -> BTreeSet<String> {
+        self.readers.values()
+            .filter(|reader| !reader.session_id.is_empty() && reader.desktop_activity.delegated_review())
+            .map(|reader| reader.session_id.clone())
+            .collect()
+    }
+
     pub fn agy_commands(&self, now: u64) -> BTreeMap<String, crate::antigravity::CommandStep> {
         let mut commands = BTreeMap::new();
         for reader in self.readers.values().filter(|reader| !reader.session_id.is_empty()) {
@@ -458,10 +492,11 @@ impl Ledger {
             result["accounts"] = json!(day.accounts.iter().map(|(id, sum)| (id, sum.json())).collect::<BTreeMap<_,_>>());
             result
         };
+        let prices_at = if self.prices_at.is_empty() { "2026-12-20" } else { self.prices_at.as_str() };
         json!({"today":period(&self.date),
             "week":period(&date_of(self.utc_day.saturating_sub(6*DAY))),
             "month":period(&date_of(self.utc_day.saturating_sub(self.day.saturating_sub(self.month)))),
-            "currency":"USD","basis":"standard-api-estimate","pricesAt":"2026-11-26"})
+            "currency":"USD","basis":"standard-api-estimate","pricesAt":prices_at})
     }
 
     fn display_project<'a>(&'a self, agent: &str, project: &'a str) -> &'a str {
@@ -888,7 +923,12 @@ impl Round {
     }
 }
 
-pub(super) fn rounds(agent: &str, path: &Path) -> Result<Value,String> {
+#[cfg(test)]
+pub(super) fn rounds(agent: &str, path: &Path) -> Result<Value, String> {
+    rounds_with_prices(agent, path, &Value::Null, &BTreeMap::new())
+}
+
+pub(super) fn rounds_with_prices(agent: &str, path: &Path, custom_prices: &Value, remote_prices: &BTreeMap<String, [f64; 4]>) -> Result<Value,String> {
     let full = path.with_file_name("transcript_full.jsonl");
     let path = if agent == "agy" && full.is_file() { full.as_path() } else { path };
     let mut reader = Session::default();
@@ -938,7 +978,8 @@ pub(super) fn rounds(agent: &str, path: &Path) -> Result<Value,String> {
             reader.context(agent, &event);
             let Some((amount, id, at, model)) = reader.amount(agent, path, &event) else { continue };
             if amount.total() == 0 || (!id.is_empty() && !ids.insert(id)) { continue; }
-            let mut sample = Sum { amount, ..Sum::default() };
+            let custom = lookup_custom_price(custom_prices, &model);
+            let mut sample = Sum::new_with_remote(amount, &model, custom, remote_prices);
             reader.measure(at, &mut sample);
             round.usage.merge(sample);
             round.ended = round.ended.max(at);
@@ -949,13 +990,76 @@ pub(super) fn rounds(agent: &str, path: &Path) -> Result<Value,String> {
     Ok(json!(rows))
 }
 
+fn lookup_custom_price<'a>(prices: &'a Value, model: &str) -> &'a Value {
+    if !prices[model].is_null() {
+        return &prices[model];
+    }
+    let Some(map) = prices.as_object() else { return &Value::Null };
+    let norm = model.trim().rsplit('/').next().unwrap_or(model).trim().to_ascii_lowercase();
+    if norm.is_empty() { return &Value::Null; }
+    map.iter()
+        .find(|(k, _)| k.trim().rsplit('/').next().unwrap_or(k).trim().eq_ignore_ascii_case(&norm))
+        .map(|(_, v)| v)
+        .unwrap_or(&Value::Null)
+}
+
+fn normalize_version_separators(norm: &str) -> String {
+    // 将数字之间的版本号分隔符 '.' 统一转为 '-'，兼容 claude-opus-5.5 <-> claude-opus-5-5，
+    // 且不会把日期后缀 -20261201 误转为点号。
+    let bytes = norm.as_bytes();
+    let mut out = String::with_capacity(norm.len());
+    for (i, ch) in norm.char_indices() {
+        let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+        let next_digit = i + ch.len_utf8() < bytes.len() && bytes[i + ch.len_utf8()].is_ascii_digit();
+        if ch == '.' && prev_digit && next_digit {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn lookup_remote_price(model: &str, remote: &BTreeMap<String, [f64; 4]>) -> Option<[f64; 4]> {
+    if remote.is_empty() { return None; }
+    let raw = model.trim().rsplit('/').next()?.trim().to_ascii_lowercase();
+    let norm = raw.split(':').next().unwrap_or(&raw);
+    if norm.is_empty() { return None; }
+    if let Some(&rates) = remote.get(norm) {
+        return Some(rates);
+    }
+    let norm_h = normalize_version_separators(norm);
+    // 精确等价匹配（如 claude-opus-5-5 <-> claude-opus-5.5）
+    for (key, &rates) in remote {
+        if normalize_version_separators(key) == norm_h {
+            return Some(rates);
+        }
+    }
+    // 边界前缀最长匹配：如 gpt-6.3-astra-2026-12-15 -> gpt-6.3-astra，防止 gpt-6.20 误匹配 gpt-6.2
+    let mut best: Option<(usize, [f64; 4])> = None;
+    for (key, &rates) in remote {
+        if key.len() < 4 { continue; }
+        let key_h = normalize_version_separators(key);
+        let matched = norm.strip_prefix(key.as_str()).is_some_and(|suffix| {
+            suffix.starts_with('-') || (key == "gpt-5" && suffix.starts_with('.'))
+        }) || norm_h.strip_prefix(key_h.as_str()).is_some_and(|suffix| {
+            suffix.starts_with('-')
+        });
+        if matched && best.is_none_or(|(len, _)| key.len() > len) {
+            best = Some((key.len(), rates));
+        }
+    }
+    best.map(|(_, rates)| rates)
+}
+
 // Standard text API estimates in USD per million tokens (input, cache hit,
-// output), using the short-context rates checked on 2026-11-26.
-// Sources: developers.openai.com/api/docs/pricing, platform.claude.com/docs/en/about-claude/pricing,
-// ai.google.dev/gemini-api/docs/pricing, api-docs.deepseek.com/quick_start/pricing.
+// output), fallback table when offline or cache is not yet fetched (updated 2026-12-20).
+// Sources: models.dev, openrouter.ai, developers.openai.com/api/docs/pricing,
+// platform.claude.com/docs/en/about-claude/pricing, ai.google.dev/gemini-api/docs/pricing.
 fn price(model:&str)->Option<(f64,f64,f64)> {
     let model = model.trim().rsplit('/').next()?.to_ascii_lowercase();
     let entries = [
+        ("gpt-6.3-astra",(8.,0.40,40.)), ("gpt-6.3",(2.,0.10,10.)),
         ("gpt-6.2-astra",(8.,0.40,40.)), ("gpt-6.2",(2.,0.10,10.)),
         ("gpt-6.1-terra",(1.,0.05,5.)), ("gpt-6.1",(2.,0.10,10.)),
         ("gpt-6-astra",(10.,1.,50.)), ("gpt-6-sol",(2.,0.20,10.)), ("gpt-6-luna",(0.10,0.01,0.50)),
@@ -974,7 +1078,7 @@ fn price(model:&str)->Option<(f64,f64,f64)> {
         ("gemini-4-carbon",(2.,0.10,10.)), ("gemini-4-argon",(2.,0.10,10.)), ("gemini-4",(3.,0.15,15.)),
         ("gemini-2.5-flash-lite",(0.10,0.01,0.40)), ("gemini-2.5-flash",(0.30,0.03,2.50)),
         ("gemini-2.5",(1.25,0.125,10.)),
-        ("deepseek-v4-pro",(1.32,0.044,3.96)), ("deepseek",(0.30,0.006,1.20)),
+        ("deepseek-v4-pro",(1.32,0.044,3.96)), ("deepseek-v4-flash",(0.15,0.003,0.60)), ("deepseek",(0.30,0.006,1.20)),
     ];
     // Match a complete family or a delimited variant, preferring specific tiers.
     entries.into_iter().find(|(key, _)| model == *key || model.strip_prefix(key).is_some_and(|suffix|
@@ -1338,6 +1442,20 @@ mod tests {
         let n = Amount { input: 1_000_000, ..Amount::default() };
         let custom = json!({"input":7.,"cached":0.,"write":0.,"output":0.});
         assert_eq!(Sum::new(n, "gemini-4-neon-xhigh", &custom).cost, 7.);
+        assert_eq!(price("gpt-6.3-astra"), Some((8., 0.4, 40.)));
+
+        let mut remote = BTreeMap::new();
+        remote.insert("gpt-7.0-nova".into(), [3.0, 0.3, 3.75, 15.0]);
+        remote.insert("gpt-7.0".into(), [1.0, 0.1, 1.25, 5.0]);
+        remote.insert("claude-opus-5.5".into(), [4.0, 0.2, 5.0, 20.0]);
+        assert_eq!(lookup_remote_price("openai/gpt-7.0-nova-2027-01-15", &remote), Some([3.0, 0.3, 3.75, 15.0]));
+        assert_eq!(lookup_remote_price("gpt-7.00-other", &remote), None);
+        assert_eq!(lookup_remote_price("claude-opus-5-5-20261201", &remote), Some([4.0, 0.2, 5.0, 20.0]));
+        let priced = Sum::new_with_remote(n, "gpt-7.0-nova-preview", &Value::Null, &remote);
+        assert_eq!(priced.unpriced, 0);
+        assert_eq!(priced.cost, 3.0);
+        let overridden = Sum::new_with_remote(n, "gpt-7.0-nova-preview", &custom, &remote);
+        assert_eq!(overridden.cost, 7.0);
     }
     #[test]
     fn average_output_weights_valid_intervals_and_keeps_every_session() {

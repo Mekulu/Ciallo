@@ -1217,8 +1217,13 @@ impl AppConfig {
         self.region_glass.get(&region).filter(|entry| entry.enabled)
     }
 
+    pub(crate) fn regional_materials_active(&self) -> bool { self.frosted_panels }
+
     pub fn resolved_shell_material(&self, region: GlassRegion) -> ShellMaterial {
-        self.region_glass_override(region).map_or_else(|| self.shell_material(), |entry| entry.material)
+        let global = self.shell_material();
+        // Plain temporarily suspends glass without discarding per-region tuning.
+        if !self.regional_materials_active() { return global; }
+        self.region_glass_override(region).map_or(global, |entry| entry.material)
     }
 
     pub fn resolved_liquid_shell(&self, region: GlassRegion) -> LiquidShellOptions {
@@ -1469,6 +1474,43 @@ mod monitor_tests {
         assert!(settings.ios27_preset.is_none());
         assert_eq!(settings.for_rendering().blur, adaptive.blur);
         assert_eq!(settings.ios27.face_adaptation, adaptive.ios27.face_adaptation);
+    }
+
+    #[test]
+    fn taskbar_and_tray_resume_global_blur_when_floating_override_is_off() {
+        let mut cfg = AppConfig::default();
+        cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        cfg.liquid_shell.ios27_preset = None;
+        cfg.liquid_shell.ios27.blur = Some(GlassEffectOptions::at(7));
+        cfg.liquid_shell.ios27_appearance.floating_blur = GlassEffectOptions::at(60);
+        for (independent, expected) in [(true, 0.60), (false, 0.07)] {
+            cfg.liquid_shell.ios27_appearance.floating_blur.enabled = independent;
+            for region in [GlassRegion::TaskbarPopup, GlassRegion::ContextMenu] {
+                let profile = cfg.glass_for(region).for_rendering();
+                assert!(profile.is_ios27());
+                assert_eq!(profile.options.blur_for_region(region), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_suspends_regional_glass_across_reload_without_losing_tuning() {
+        let mut cfg = AppConfig::default();
+        cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        for region in GlassRegion::ALL {
+            cfg.copy_global_glass(region);
+            cfg.region_glass.get_mut(&region).unwrap().liquid_shell.ios27.outer_shadow.amount = 37;
+        }
+        let before = cfg.glass_config();
+        cfg.set_shell_material(ShellMaterial::Plain);
+        let mut cfg: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        let table = cfg.glass_config().for_rendering();
+        for region in GlassRegion::ALL {
+            assert_eq!(cfg.glass_for(region).material, ShellMaterial::Plain);
+            assert_eq!(table.resolve(region).material, ShellMaterial::Plain);
+        }
+        cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        assert_eq!(cfg.glass_config(), before);
     }
 
     #[test]

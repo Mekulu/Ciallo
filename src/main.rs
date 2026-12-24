@@ -30,6 +30,7 @@ use graphics::liquid_optics;
 mod frame_data;
 mod greeting;
 mod general_services;
+mod updater;
 mod single_instance;
 mod shortcuts;
 mod hw_sensors;
@@ -692,9 +693,15 @@ impl DualHost for AppHost {
         self.mail.tick(dt);
         self.island_dirty |= self.island.poll_mail_read();
         self.live.mail_unread = self.mail.unread_count;
-        self.hub.set_approval_visible(!self.store.cfg.dnd && self.island_visible());
+        let fullscreen_hidden = self.store.cfg.hide_in_fullscreen && self.sysmon.is_fullscreen;
+        // 手动关闭/隐藏主岛时不接管审批；窗口避让自动隐藏时仍接管并自动弹出完整审批卡
+        self.hub.set_approval_visible(
+            !self.store.cfg.dnd && !fullscreen_hidden && (!self.store.cfg.island_hidden || self.island_edge_called),
+        );
+        self.hub.sync_codex_delegated(&self.quota.usage.codex_delegated);
         self.hub.tick();
         self.hub.observe_desktop_results(&self.quota.usage.desktop_results);
+        self.hub.observe_desktop_aborts(&self.quota.usage.desktop_aborts);
 
         self.island.sync_quota_height(&self.store, &self.quota);
         let busy = self.island.is_busy();
@@ -748,15 +755,18 @@ impl DualHost for AppHost {
             &self.hw_snap,
         );
         let original_progress = self.original_agent_progress.snapshot();
-        let wants_stow = self.store.cfg.island_hide_under || self.store.cfg.island_hidden;
-        self.island_attention = wants_stow && {
-            let agent = self.hub.summary();
+        // 手动隐藏主岛（island_hidden）时不自动弹出；仅在自动避让（island_hide_under）且确有主岛可见内容时唤醒
+        let old_attention = self.island_attention;
+        self.island_attention = !self.store.cfg.island_hidden && self.store.cfg.island_hide_under && {
             let music = &self.live.music;
-            !self.layout.active_warnings.is_empty() || agent.waiting_count > 0 || agent.top_ask.is_some()
-                || original_progress.as_ref().is_some_and(|progress| progress.waiting)
+            !self.layout.active_warnings.is_empty()
+                || self.hub.has_pending_ask()
                 || (self.island.music_compact_visible() && music.player == music_controls::Player::Local
                     && music.compact_available() && !music.current_lyric.trim().is_empty())
         };
+        if self.island_attention != old_attention {
+            self.island_dirty = true;
+        }
         let island_visible = self.island_visible();
         if !self.reduced_motion {
             self.island_dirty |= island_visible && self.island.countdown_animating();
@@ -897,7 +907,7 @@ impl DualHost for AppHost {
     }
 
     fn should_quit(&self) -> bool {
-        self.island.quit_requested || self.server.quit_flag.load(Ordering::Relaxed)
+        updater::restarting() || self.island.quit_requested || self.server.quit_flag.load(Ordering::Relaxed)
     }
 }
 
