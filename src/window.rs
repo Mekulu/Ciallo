@@ -1975,6 +1975,11 @@ fn reduced_motion() -> bool {
     }
 }
 
+// Messages wake the wait immediately. Keep the shorter timeout during interaction.
+fn idle_wait_ms(idle_frames: u32, interactive: bool) -> u32 {
+    if interactive || idle_frames < 24 { 16 } else { 32 }
+}
+
 pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2097,6 +2102,7 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
     let mut last_taskbar_check = Instant::now();
     let mut msg = MSG::default();
     let mut shortcuts = crate::shortcuts::Registered::default();
+    let mut idle_frames = 0u32;
 
     'main_loop: loop {
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
@@ -2343,9 +2349,14 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
             || native_profiles.supports_shell_optics(&[GlassRegion::ContextMenu]) && popup.is_open());
         unsafe {
             if island_drawn || tasklet_drawn || pet_drawn || menu_drawn {
+                idle_frames = 0;
                 let _ = DwmFlush();
             } else {
-                MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let interactive = host.wants_pointer_capture() || host.tasklet_pointer_capture()
+                    || host.island_hand() || host.tasklet_hand() || host.clear_hold_active() || popup.is_open();
+                let timeout = idle_wait_ms(idle_frames, interactive);
+                idle_frames = if interactive { 0 } else { idle_frames.saturating_add(1) };
+                MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
     }
@@ -2359,6 +2370,13 @@ mod tests {
     use skia_safe::Rect;
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    #[test]
+    fn sustained_idle_backs_off_without_slowing_pointer_interaction_or_first_frame() {
+        assert_eq!(idle_wait_ms(0, false), 16);
+        assert_eq!(idle_wait_ms(100, true), 16);
+        assert!((30..=50).contains(&idle_wait_ms(100, false)));
+    }
 
     #[test]
     fn outside_click_requires_a_new_external_press_after_opening() {

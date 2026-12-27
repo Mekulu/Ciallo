@@ -39,6 +39,22 @@ pub fn display(cfg: &AppConfig) -> Value {
     display_data(cfg, Value::Null, Value::Null, Value::Null)
 }
 
+// The companion can replace a rates, environment or price file between polls.
+// Include both roots so a newly created native file supersedes the legacy fallback.
+#[derive(Default, PartialEq)]
+pub(crate) struct DisplayFiles([Option<(std::time::SystemTime, u64)>; 6]);
+
+impl DisplayFiles {
+    pub(crate) fn inspect(native: &Path, original: Option<&Path>) -> Self {
+        let names = ["token-rates.json", "usage-environment.json", PRICE_CACHE_FILE];
+        Self(std::array::from_fn(|i| {
+            let root = if i < 3 { native } else { original? };
+            let meta = fs::metadata(root.join(names[i % 3])).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        }))
+    }
+}
+
 pub fn read_display(cfg: &AppConfig, native: &Path, original: Option<&Path>) -> Value {
     let exchange = read_json(&native.join("token-rates.json"));
     let exchange = if exchange["rates"].is_object() { exchange } else {

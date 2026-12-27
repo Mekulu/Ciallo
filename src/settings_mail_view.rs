@@ -127,19 +127,23 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 /// 中文账号登录/代理/连接排障提示（对齐原版 `login_why` 与常见邮箱服务商规则）
+fn is_auth_error(error: &Value) -> bool {
+    let kind = error.as_str().unwrap_or(string(&error["kind"]));
+    let raw_lower = string(&error["text"]).to_ascii_lowercase();
+    matches!(kind, "auth" | "login" | "credentials" | "oauth" | "oauthExpired")
+        || raw_lower.contains("authentication")
+        || raw_lower.contains("invalid credentials")
+        || raw_lower.contains("login failed")
+        || raw_lower.contains("application-specific")
+        || raw_lower.contains("authorized")
+}
+
 pub(crate) fn error_guidance(error: &Value, host: &str, straight: bool) -> String {
     let kind = error.as_str().unwrap_or(string(&error["kind"]));
     let raw = string(&error["text"]);
     let raw_lower = raw.to_ascii_lowercase();
     let host_lower = host.to_ascii_lowercase();
-
-    let is_auth = matches!(kind, "auth" | "login" | "credentials" | "oauth" | "oauthExpired")
-        || raw_lower.contains("authentication")
-        || raw_lower.contains("invalid credentials")
-        || raw_lower.contains("login failed")
-        || raw_lower.contains("application-specific")
-        || raw_lower.contains("authorized");
-    if is_auth {
+    if is_auth_error(error) {
         if host_lower.contains("qq.com") {
             return "登录被拒：QQ 邮箱请使用「授权码」（网页版 设置→账户 开启 IMAP），不要填登录密码".into();
         }
@@ -212,6 +216,16 @@ pub(crate) fn error_guidance(error: &Value, host: &str, straight: bool) -> Strin
         "noAgent" => "未检测到所选 Agent 命令",
         _ => "操作未能完成",
     }.into()
+}
+
+fn account_error(error: &Value, host: &str, straight: bool) -> String {
+    if !is_auth_error(error) { return error_guidance(error, host, straight); }
+    let host = host.to_ascii_lowercase();
+    if host.contains("qq.com") { "需要 QQ 邮箱授权码" }
+    else if host.contains("gmail.com") || host.contains("googlemail.com") { "请检查 Gmail 授权或应用密码" }
+    else if host.contains("office365") || host.contains("outlook") || host.contains("live.com") { "请重新授权 Microsoft 邮箱" }
+    else if host.contains("163.com") || host.contains("126.com") || host.contains("yeah.net") { "需要网易邮箱客户端授权密码" }
+    else { "登录失败，请核对邮箱授权" }.into()
 }
 
 fn message(error: &Value) -> String {
@@ -818,7 +832,7 @@ impl SettingsPanel {
         // 本地纯 UI 动作即使无 engine（如预览/复制）也应生效
         match &action {
             Action::Copy(code) => {
-                if crate::clipboard_store::write_text_to_clipboard(code) {
+                if crate::clipboard_store::write_private_text_to_clipboard(code) {
                     self.mail.otp_copied = Some((code.clone(), 1.8));
                     self.mail.set_toast(format!("已复制验证码 {code}"));
                 }
@@ -1914,6 +1928,7 @@ impl SettingsPanel {
         let mut row_heights = Vec::with_capacity(cfg.mail.len());
         let mut row_notes = Vec::with_capacity(cfg.mail.len());
         let mut row_errors = Vec::with_capacity(cfg.mail.len());
+        let mut reauth = Vec::with_capacity(cfg.mail.len());
         let global_straight = cfg.mail_proxy["mode"].as_str() == Some("none")
             || (cfg.mail_proxy["mode"].as_str().unwrap_or("follow") == "follow"
                 && cfg.net_proxy["mode"].as_str() == Some("none"));
@@ -1940,12 +1955,14 @@ impl SettingsPanel {
                     }
                 }
                 (true, "connecting") => "正在同步…".into(),
-                (true, "error") => error_guidance(&status["error"], &account.host, straight),
+                (true, "error") => account_error(&status["error"], &account.host, straight),
                 (true, _) => "等待同步".into(),
             };
             let via = string(&status["via"]);
             let note = if !account.on || via.is_empty() || is_err { status_text } else { format!("{status_text} · 经代理 {via}") };
-            let note_w = (w - 158.0).max(120.0);
+            let verify = is_err && is_auth_error(&status["error"]);
+            reauth.push(verify);
+            let note_w = (w - if verify { 184.0 } else { 158.0 }).max(120.0);
             let p = fonts.build_paragraph(&note, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).max_lines(2), note_w);
             let h = (p.height() + 34.0).max(54.0);
             row_heights.push(h);
@@ -1982,13 +1999,14 @@ impl SettingsPanel {
             canvas.draw_line((icon.left + 1.2, icon.top + 2.0), (icon.center_x(), icon.top + 6.4), &outline);
             canvas.draw_line((icon.center_x(), icon.top + 6.4), (icon.right - 1.2, icon.top + 2.0), &outline);
 
-            let text_w = (w - 158.0).max(120.0);
+            let text_w = (w - if reauth[i] { 184.0 } else { 158.0 }).max(120.0);
             fonts.draw_text(canvas, &account.address, x + 42.0, row_y + 8.0, text_w, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
             let ink = if row_errors[i] { TextInk::Accent(AccentRole::Red) } else { TextInk::Role(TextRole::Secondary) };
             fonts.draw_text(canvas, &row_notes[i], x + 42.0, row_y + 27.0, text_w,
                 &design_ctx.text(TextScale::Caption, ink).max_lines(2));
 
-            self.mail_button(canvas, assets, Rect::from_xywh(x + w - 106.0, row_y + (h - 26.0) * 0.5, 44.0, 26.0), "编辑", Action::Edit(account.id.clone()), false);
+            let (button, bw) = if reauth[i] { ("重新验证", 70.0) } else { ("编辑", 44.0) };
+            self.mail_button(canvas, assets, Rect::from_xywh(x + w - 62.0 - bw, row_y + (h - 26.0) * 0.5, bw, 26.0), button, Action::Edit(account.id.clone()), false);
             let switch = Rect::from_xywh(x + w - 52.0, row_y + (h - 24.0) * 0.5, 40.0, 24.0);
             let sw_act = SettingsAction::Mail(Action::Switch(account.id.clone(), !account.on));
             let key = format!("mail.{}", account.id);
@@ -2846,6 +2864,16 @@ mod mail_view_tests {
         panel.scroll_y[MAIL_TAB] = 16.0;
         click(&mut panel, &mut app, Action::Accounts);
         assert_eq!(panel.scroll_y[MAIL_TAB], 16.0);
+    }
+
+    #[test]
+    fn account_row_shows_one_actionable_line_and_keeps_full_form_help() {
+        let err = json!({"kind":"auth"});
+        let label = account_error(&err, "imap.qq.com", true);
+        assert!(label.contains("授权码") && label.chars().count() <= 18);
+        assert!(error_guidance(&err, "imap.qq.com", true).contains("IMAP"));
+        let timeout = json!({"kind":"timeout"});
+        assert_ne!(account_error(&timeout, "imap.qq.com", false), label);
     }
 
     #[test]

@@ -158,6 +158,7 @@ pub struct LiveSources {
     next_timer_run: u64,
 
     weather_at: String,
+    weather_enabled: bool,
     weather_rx: Option<Receiver<Result<WeatherState, WeatherError>>>,
     last_music_poll: Instant,
     last_device_poll: Instant,
@@ -211,13 +212,13 @@ impl LiveSources {
             timer_seconds_left: [0.0; 2],
             next_timer_run: 1,
             weather_at: at,
+            weather_enabled: false,
             weather_rx: None,
             last_music_poll: Instant::now() - Duration::from_secs(10),
             last_device_poll: Instant::now() - Duration::from_secs(10),
             last_weather_poll: Instant::now() - Duration::from_secs(700),
         };
         me.load_pet_avatar(pet_id);
-        me.spawn_weather_fetch();
         me
     }
 
@@ -283,7 +284,7 @@ impl LiveSources {
             }
         }
         let refresh_secs = if self.weather.error.is_some() { 30 } else { 600 };
-        if self.weather_rx.is_none() && self.last_weather_poll.elapsed() >= Duration::from_secs(refresh_secs) {
+        if self.weather_enabled && self.weather_rx.is_none() && self.last_weather_poll.elapsed() >= Duration::from_secs(refresh_secs) {
             self.spawn_weather_fetch();
         }
 
@@ -399,6 +400,14 @@ impl LiveSources {
         self.weather_rx.is_some()
     }
 
+    pub fn set_weather_enabled(&mut self, enabled: bool) {
+        if self.weather_enabled == enabled { return; }
+        self.weather_enabled = enabled;
+        // A late reply from an earlier session must never replace the new forecast.
+        self.weather_rx = None;
+        if enabled { self.spawn_weather_fetch(); }
+    }
+
     pub fn refresh_weather(&mut self) {
         if !self.weather_loading() { self.spawn_weather_fetch(); }
     }
@@ -413,6 +422,7 @@ impl LiveSources {
     }
 
     fn spawn_weather_fetch(&mut self) {
+        if !self.weather_enabled { return; }
         self.last_weather_poll = Instant::now();
         let city = self.weather.city.clone();
         let at = self.weather_at.clone();
@@ -685,6 +695,23 @@ pub(crate) fn wmo_code_zh(code: i64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_preview_does_not_start_or_retry_weather() {
+        let paths = crate::config::DataPaths::discover();
+        let mut live = LiveSources::new(&paths, false, "", "A", "invalid");
+        assert!(!live.weather_loading());
+        live.configure_weather("B", "invalid");
+        live.refresh_weather();
+        assert!(!live.weather_loading());
+        live.set_weather_enabled(true);
+        assert!(live.weather_loading());
+        live.set_weather_enabled(false);
+        assert!(!live.weather_loading());
+        live.last_weather_poll = Instant::now() - Duration::from_secs(700);
+        live.tick(0.016);
+        assert!(!live.weather_loading());
+    }
     use serde_json::json;
 
     #[test]

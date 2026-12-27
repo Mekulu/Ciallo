@@ -914,6 +914,11 @@ impl IslandView {
         self.side_seats.iter().find(|seat| seat.id == id).map(|seat| seat.painted)
     }
 
+    pub(super) fn side_is_interactive(&self, id: &str) -> bool {
+        self.side_rect(id).is_some_and(|rect|
+            matches!(self.hit_test_buttons(rect.center_x(), rect.center_y()), Some(ClickTarget::SideActivity(key)) if key == id))
+    }
+
     pub fn viewing(&self, mode: IslandMode) -> bool {
         self.mode == mode || (self.mode == IslandMode::Drawer && self.drawer_detail.as_ref().is_some_and(|d| Self::activity_mode(d.item.kind) == mode)) || (self.side_focus.as_ref().is_some_and(|flight| flight.returning) && self.prev_mode == mode)
     }
@@ -1530,9 +1535,9 @@ impl IslandView {
         let height = if let Some(key) = &self.board_account {
             cards.iter().find(|card| &card.key() == key).map(crate::account_quota_view::detail_height).unwrap_or(210.0)
         } else {
-            self.quota_page_count = cards.len().div_ceil(3);
+            self.quota_page_count = cards.len().div_ceil(crate::account_quota_view::PAGE_SIZE);
             self.quota_page = self.quota_page.min(self.quota_page_count.saturating_sub(1));
-            crate::account_quota_view::rail_height(&cards, self.quota_page_count > 1) + 76.0
+            crate::account_quota_view::rail_height(&cards, self.quota_page_count > 1) + 80.0
         }.min(490.0);
         let cached = if self.board_account.is_some() { &mut self.board_account_height } else { &mut self.quota_height };
         if (height - *cached).abs() > 0.5 {
@@ -2372,8 +2377,8 @@ impl IslandView {
         }
         match event {
             InputEvent::ClipboardChanged => {
-                if let Some(text) = clipboard.on_system_clipboard_update() {
-                    if store.cfg.clipboard_links { links.on_copied_text(&text); }
+                if let Some(text) = clipboard.on_system_clipboard_update(store.cfg.clipboard_links) {
+                    links.on_copied_text(&text);
                 }
             }
             InputEvent::RecordKey { .. } => {}
@@ -3756,7 +3761,8 @@ impl IslandView {
             false
         };
         let weather_motion = self.tick_weather_animation(dt, live.weather.loaded,
-            store.cfg.capsule.mode_of("plugin:weather") != "off", store.cfg.hide_in_fullscreen && mon.is_fullscreen);
+            store.plugin_on("weather") && store.cfg.capsule.mode_of("plugin:weather") != "off",
+            store.cfg.hide_in_fullscreen && mon.is_fullscreen);
         ask_changed || translation_changed || menu_changed || liquid_mode_changed || settings_controls || workspace_controls || clip_search_motion || clip_clear_motion || seek_controls || clear_hold_changed || toast_changed || mail_changed || weather_changed || drop_changed || token_changed || stats_motion || today_motion || motion_before || motion_requested || peek_changed || effects_changed || side_motion_changed || notice_changed || returned || mode_before != self.mode
             || workspace_entry_changed
             || weather_motion || music_motion || compact_music_motion || greeting_changed || general_changed || todo_motion
@@ -7959,6 +7965,7 @@ mod transition_tests {
         let paths = || crate::config::DataPaths::for_program(dir.clone(), Some(dir.join("profile")));
         let mut store = ConfigStore::load_from(paths());
         for plugin in store.cfg.plugins.values_mut() { plugin.on = false; }
+        store.cfg.plugins.entry("weather".into()).or_default().on = true;
         store.cfg.capsule.set_mode("widget:tokens", "open");
         store.cfg.capsule.set_mode("plugin:weather", "open");
         let mut app = crate::AppHost::with_store(false, store);

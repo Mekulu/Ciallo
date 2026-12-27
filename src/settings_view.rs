@@ -471,6 +471,7 @@ pub enum SettingsAction {
     // 插件
     TogglePlugin(String),
     OpenUserPlugins,
+    OpenConfigFolder,
     RefreshUserPlugins,
     OpenPluginSettings(&'static str),
     ClosePluginSettings,
@@ -1371,7 +1372,7 @@ impl SettingsPanel {
             }
             SettingsAction::SetTaskletWidth(w) => {
                 store.cfg.tasklet_width = w as f32;
-                let idx = if w <= 390 { 0 } else if w <= 480 { 1 } else { 2 };
+                let (_, idx) = tasklet_width_options(w);
                 self.nudge_seg("tasklet_width", idx);
                 store.save();
             }
@@ -1598,8 +1599,17 @@ impl SettingsPanel {
             SettingsAction::TogglePlugin(id) => {
                 let next = !store.plugin_on(&id);
                 store.set_plugin_on(&id, next);
+                if id == "weather" { live.set_weather_enabled(next); }
+                if id == "device-battery" { live.configure_devices(next); }
                 let key = format!("plugin.{id}");
                 self.nudge_switch(&key, next);
+            }
+            SettingsAction::OpenConfigFolder => {
+                if let Some(dir) = store.paths.native_config.parent() {
+                    if std::fs::create_dir_all(dir).is_ok() {
+                        crate::jump_native::shell_open(&dir.to_string_lossy(), None);
+                    }
+                }
             }
             SettingsAction::OpenUserPlugins => {
                 let directory = &live.user_plugins.directory;
@@ -2409,19 +2419,26 @@ impl SettingsPanel {
 
         let info_h = 104.0;
         theme::draw_surface(canvas, Rect::from_xywh(x, y, w, info_h), 18.0, SurfaceRole::GroupCard);
-        let mirror_desc = if store.paths.legacy_multi_data.is_some() {
-            format!("实时数据已连接（{}）· 配置保存于 native-data/config.json", quota.updated_label)
+        let heading = if store.paths.legacy_multi_data.is_some() {
+            format!("Ciallo  ·  实时数据已连接（{}）", quota.updated_label)
         } else {
-            "本地配置保存于 native-data/config.json".into()
+            "Ciallo".into()
         };
-        fonts.draw_text(canvas, "Ciallo", x + 14.0, y + 14.0, w - 28.0, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-        fonts.draw_text(canvas, &mirror_desc, x + 14.0, y + 36.0, w - 28.0, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).max_lines(2));
+        let mirror_desc = format!("配置文件  {}", store.paths.native_config.display());
+        fonts.draw_text(canvas, &heading, x + 14.0, y + 10.0, w - 28.0, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
+        fonts.draw_text(canvas, &mirror_desc, x + 14.0, y + 31.0, w - 28.0, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).max_lines(2));
 
         let btn_reload = Rect::from_xywh(x + 14.0, y + 66.0, 122.0, 26.0);
         self.draw_liquid_btn(canvas, btn_reload, 13.0, ButtonStyle::themed(ButtonRole::Glass), &SettingsAction::ReloadQuota, |c, r| {
             fonts.draw_text_centered_y(c, "刷新额度快照", r.left, r.center_y(), r.width(), &design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)).align(TextAlign::Center));
         });
         self.push_viewport_btn(btn_reload, SettingsAction::ReloadQuota);
+
+        let folder = Rect::from_xywh(btn_reload.right + 8.0, btn_reload.top, 108.0, 26.0);
+        self.draw_liquid_btn(canvas, folder, 13.0, ButtonStyle::themed(ButtonRole::Glass), &SettingsAction::OpenConfigFolder, |c, r| {
+            fonts.draw_text_centered_y(c, "打开配置目录", r.left, r.center_y(), r.width(), &design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)).align(TextAlign::Center));
+        });
+        self.push_viewport_btn(folder, SettingsAction::OpenConfigFolder);
 
         let btn_quit = Rect::from_xywh(x + w - 104.0, y + 66.0, 90.0, 26.0);
         let style = ButtonStyle::themed(ButtonRole::Accent(AccentRole::Red));
@@ -3121,7 +3138,7 @@ impl SettingsPanel {
                 draw_plugin_icon(canvas, PluginIconKind::Monitor, px + 8.0, cap.center_y(), 13.0, theme::accent(AccentRole::Cyan));
                 px += 20.0;
             }
-            if store.cfg.tasklet_capsule.mode_of("plugin:weather") != "off" && px + 18.0 < cap.right - 16.0 {
+            if store.plugin_on("weather") && store.cfg.tasklet_capsule.mode_of("plugin:weather") != "off" && px + 18.0 < cap.right - 16.0 {
                 mp.set_color(theme::accent(AccentRole::Orange));
                 canvas.draw_circle((px + 5.0, cap.center_y()), 3.0, &mp);
                 px += 16.0;
@@ -3186,10 +3203,11 @@ impl SettingsPanel {
         canvas.draw_line((x + 14.0, y), (x + w - 14.0, y), &sep);
         fonts.draw_text(canvas, "胶囊最大宽度", x + 14.0, y + 11.0, 220.0, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
         fonts.draw_text(canvas, "空间不足时自动折叠次要监控项，保留计时与额度", x + 14.0, y + 31.0, 270.0, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
-        let tw_vals: [u32; 3] = [360, 440, 530];
-        let tw_opts = ["360", "440", "530"];
-        let tw_sel = if store.cfg.tasklet_width <= 390.0 { 0 } else if store.cfg.tasklet_width <= 480.0 { 1 } else { 2 };
-        let seg_tw = Rect::from_xywh(x + w - 186.0, y + 14.0, 172.0, 28.0);
+        let (tw_vals, tw_sel) = tasklet_width_options(store.cfg.tasklet_width.round() as u32);
+        let tw_labels: Vec<_> = tw_vals.iter().map(u32::to_string).collect();
+        let tw_opts: Vec<_> = tw_labels.iter().map(String::as_str).collect();
+        let tw_width = 46.0 * tw_vals.len() as f32;
+        let seg_tw = Rect::from_xywh(x + w - 14.0 - tw_width, y + 14.0, tw_width, 28.0);
         let tw_hov = tw_vals.iter().position(|v| self.hovered == Some(SettingsAction::SetTaskletWidth(*v)));
         let tw_rects = self.draw_seg_control(canvas, assets, "tasklet_width", seg_tw, &tw_opts, tw_sel, tw_hov);
         for (i, r) in tw_rects.into_iter().enumerate() {
@@ -3922,14 +3940,8 @@ impl SettingsPanel {
         let (knob_p, bg_p) = self.switch_state(&key, on);
 
         let tint = semantic::tint_pair(design_ctx, accent);
-        let off = theme::surface_style(if hov { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard });
-        let face = off.mix(theme::surface_style(SurfaceRole::SelectedCard), bg_p);
+        let face = theme::surface_style(if hov { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard });
         theme::draw_styled_surface(canvas, rect, 16.0, face);
-        draw_swatch(canvas, rect, 16.0, theme::opacity(tint.bg_tint, bg_p));
-        let mut border = Paint::default();
-        border.set_anti_alias(true).set_style(Style::Stroke).set_stroke_width(face.width)
-            .set_color(theme::opacity(tint.border, bg_p));
-        canvas.draw_round_rect(rect.with_inset((face.width * 0.5, face.width * 0.5)), 15.5, 15.5, &border);
 
         // 图标圆角徽章盒
         let icon_box_sz = if featured { 36.0 } else { 32.0 };
@@ -4152,10 +4164,11 @@ impl SettingsPanel {
         y += 24.0;
 
         // 1. 首行全宽主卡：Agent 额度（支持一键跳入 Agent 配置）
-        let quota_badge = if !quota.agents.is_empty() {
-            format!("{} 账号 · {}", quota.agents.len(), quota.updated_label)
+        let accounts: usize = quota.agents.iter().map(|agent| agent.accounts.len()).sum();
+        let quota_badge = if accounts > 0 {
+            format!("{accounts} 个账号 · {}", quota.updated_label)
         } else {
-            "等待快照".into()
+            "等待读取额度".into()
         };
         let hero_rect = Rect::from_xywh(x, y, w, 66.0);
         self.draw_plugin_bento_card(
@@ -4751,9 +4764,33 @@ fn choose_music_tint(current: Color) -> Option<Color> {
     })
 }
 
+fn tasklet_width_options(current: u32) -> (Vec<u32>, usize) {
+    let mut values = vec![360, 440, 460, 530];
+    let index = values.binary_search(&current).unwrap_or_else(|index| {
+        values.insert(index, current);
+        index
+    });
+    (values, index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taskbar_width_control_can_keep_current_non_preset_width() {
+        let mut store = ConfigStore::load();
+        let assets = AssetLibrary::load();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((604, 446)).unwrap();
+        for width in [460, 420, 440] {
+            store.cfg.tasklet_width = width as f32;
+            let mut panel = SettingsPanel::new();
+            panel.viewport_rect = Rect::from_wh(554.0, 440.0);
+            panel.collect_hits = true;
+            panel.draw_look_tasklet_subtab(surface.canvas(), &assets, 0.0, 0.0, 554.0, &store, &QuotaStore::new(None));
+            assert_eq!(panel.buttons.iter().filter(|b| b.action == SettingsAction::SetTaskletWidth(width)).count(), 1);
+        }
+    }
 
     #[test]
     fn switching_to_device_flow_after_failure_keeps_the_existing_account_id() {

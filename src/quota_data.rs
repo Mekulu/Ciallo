@@ -73,6 +73,7 @@ pub struct QuotaStore {
     pub switch_feedback: String,
     pub price_refresh_status: String,
     token_config: Option<(PathBuf, crate::config::AppConfig)>,
+    display_files: crate::token_prefs::DisplayFiles,
     exchange_refresh: Option<Instant>,
     price_refresh: Option<Instant>,
     price_refresh_in_flight: Option<std::sync::mpsc::Receiver<bool>>,
@@ -103,6 +104,7 @@ impl QuotaStore {
             switch_feedback: String::new(),
             price_refresh_status: String::new(),
             token_config: None,
+            display_files: Default::default(),
             exchange_refresh: None,
             price_refresh: None,
             price_refresh_in_flight: None,
@@ -126,6 +128,14 @@ impl QuotaStore {
     pub fn configure_tokens(&mut self, store: &crate::config::ConfigStore) {
         let cfg = &store.cfg;
         let native = &store.paths.native_dir;
+        if self.token_config.as_ref().is_some_and(|(dir, old)| dir == native
+            && old.token_currency == cfg.token_currency && old.token_rates == cfg.token_rates
+            && old.token_archive == cfg.token_archive && old.token_rate == cfg.token_rate
+            && old.token_subscriptions == cfg.token_subscriptions && old.token_prices == cfg.token_prices)
+            && (self.companion.is_none() || !self.usage_settings.is_null()) {
+            return;
+        }
+        self.display_files = crate::token_prefs::DisplayFiles::inspect(native, self.legacy_dir.as_deref());
         self.token_display = crate::token_prefs::read_display(cfg, native, self.legacy_dir.as_deref());
         self.token_config = Some((native.clone(), cfg.clone()));
         if self.companion.is_some() {
@@ -192,9 +202,7 @@ impl QuotaStore {
             self.price_refresh_in_flight = None;
             if updated {
                 self.price_refresh_status = "模型价目已更新".into();
-                if let Some((path, cfg)) = &self.token_config {
-                    self.token_display = crate::token_prefs::read_display(cfg, path, self.legacy_dir.as_deref());
-                }
+                self.refresh_display(true);
                 self.poll_usage();
             } else if self.price_refresh_status == "正在更新模型价目…" {
                 self.price_refresh_status = "更新失败，保留当前价目".into();
@@ -209,12 +217,21 @@ impl QuotaStore {
         }
     }
 
+    fn refresh_display(&mut self, force: bool) {
+        let Some((path, cfg)) = &self.token_config else { return; };
+        let files = crate::token_prefs::DisplayFiles::inspect(path, self.legacy_dir.as_deref());
+        if force || files != self.display_files {
+            self.token_display = crate::token_prefs::read_display(cfg, path, self.legacy_dir.as_deref());
+            self.display_files = files;
+        }
+    }
+
     pub fn poll_now(&mut self) {
         if self.preview_snapshot { return; }
         self.last_poll = Instant::now();
+        self.refresh_display(false);
         let mut trigger_price: Option<PathBuf> = None;
         if let Some((path, cfg)) = &self.token_config {
-            self.token_display = crate::token_prefs::read_display(cfg, path, self.legacy_dir.as_deref());
             if self.companion.is_some() && cfg.token_currency != "USD"
                 && self.exchange_refresh.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600))
             {
@@ -670,6 +687,32 @@ fn same_account_limits(accounts: &[AgentAccountQuota]) -> (Option<f32>, Option<f
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unrelated_settings_click_keeps_snapshot_until_poll_but_currency_is_immediate() {
+        let base = std::env::temp_dir().join(format!("ciallo-rate-cache-{}", std::process::id()));
+        let mut store = crate::config::ConfigStore::load_from(crate::config::DataPaths::for_program(base.clone(), None));
+        let dir = &store.paths.native_dir;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("token-rates.json");
+        let mut quota = QuotaStore::new(None);
+        store.cfg.token_rates.clear();
+        store.cfg.token_currency = "CNY".into();
+        std::fs::write(&path, br#"{"rates":{"CNY":7}}"#).unwrap();
+        quota.configure_tokens(&store);
+        assert_eq!(quota.token_display["rate"], 7);
+        std::fs::write(&path, br#"{"rates":{"CNY":8.25}}"#).unwrap();
+        store.cfg.tasklet_width = 440.0;
+        quota.configure_tokens(&store);
+        assert_eq!(quota.token_display["rate"], 7);
+        quota.poll_now();
+        assert_eq!(quota.token_display["rate"], 8.25);
+        store.cfg.token_currency = "USD".into();
+        quota.configure_tokens(&store);
+        assert_eq!(quota.token_display["currency"], "USD");
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn tracked_api_balances_without_emails_stay_distinct_and_visible() {

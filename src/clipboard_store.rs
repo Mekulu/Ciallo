@@ -4,12 +4,15 @@ use skia_safe::{images, AlphaType, ColorType, Data, EncodedImageFormat, Image, I
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::{mpsc, OnceLock};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
+#[cfg(not(test))]
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -33,6 +36,19 @@ const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 const BI_RGB_U32: u32 = 0;
 const BI_BITFIELDS_U32: u32 = 3;
+const MAX_TEXT_UNITS: usize = 1_048_576;
+const MAX_FILES: u32 = 4096;
+
+#[cfg(test)]
+mod test_clipboard;
+#[cfg(test)]
+use test_clipboard::{
+    open as OpenClipboard, close as CloseClipboard, empty as EmptyClipboard, get as GetClipboardData,
+    available as IsClipboardFormatAvailable, register as RegisterClipboardFormatW, put as SetClipboardData,
+};
+
+mod history_io;
+use history_io::{HistoryIo, PreparedImage};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +109,9 @@ pub struct ClipboardStore {
     last_external_fg: Option<HWND>,
     own_hwnds: Vec<HWND>,
     image_cache: RefCell<HashMap<String, Option<Image>>>,
+    io: OnceLock<HistoryIo>,
+    pending_images: VecDeque<mpsc::Receiver<Option<PreparedImage>>>,
+    last_capture_ms: u64,
 }
 
 impl ClipboardStore {
@@ -129,6 +148,9 @@ impl ClipboardStore {
             last_external_fg: None,
             own_hwnds: Vec::new(),
             image_cache: RefCell::new(HashMap::new()),
+            io: OnceLock::new(),
+            pending_images: VecDeque::new(),
+            last_capture_ms: 0,
         }
     }
 
@@ -201,22 +223,24 @@ impl ClipboardStore {
         }
     }
 
+    fn io(&self) -> &HistoryIo {
+        self.io.get_or_init(|| HistoryIo::start(self.native_path.clone(), self.images_dir.clone()))
+    }
+
     pub fn save(&self) {
-        if let Some(p) = self.native_path.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        let model = ClipboardFileModel {
+        self.io().save(ClipboardFileModel {
             enabled: self.enabled,
             limit: self.limit,
             items: self.items.clone(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&model) {
-            let _ = std::fs::write(&self.native_path, bytes);
-        }
+        });
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
-        let mut changed = false;
+        let mut changed = self.finish_images(false);
+        if self.io.get().is_some_and(HistoryIo::write_failed) {
+            self.set_status("历史记录保存失败，请检查可用空间");
+            changed = true;
+        }
         if self.status_ttl > 0.0 {
             self.status_ttl = (self.status_ttl - dt).max(0.0);
             if self.status_ttl <= 0.0 {
@@ -262,90 +286,79 @@ impl ClipboardStore {
 
     /// 响应系统 WM_CLIPBOARDUPDATE，读取当前系统剪贴板文本、图片或文件并写入历史。
     /// 返回本次真正新复制的纯文本（供 LinkActivityStore 同步识别网页链接，自身复制返回 None）。
-    pub fn on_system_clipboard_update(&mut self) -> Option<String> {
-        let payload = read_system_clipboard_payload()?;
-        let sig = match &payload {
-            SystemClip::Files { preview, files, .. } => make_signature("files", preview, files),
-            SystemClip::Text { text, .. } => make_signature("text", text, &[]),
-            SystemClip::Image { png, .. } => make_image_signature(png),
+    pub fn on_system_clipboard_update(&mut self, links: bool) -> Option<String> {
+        if !self.enabled && !links { return None; }
+        let payload = read_system_clipboard_payload(self.enabled, links)?;
+        self.record(payload).filter(|_| links)
+    }
+
+    fn record(&mut self, payload: SystemClip) -> Option<String> {
+        let ignored = self.ignore_next_sig.take();
+        let at = now_ms().max(self.last_capture_ms.saturating_add(1));
+        self.last_capture_ms = at;
+        let (kind, text, files, bytes) = match payload {
+            SystemClip::Skipped(message) => {
+                if self.enabled { self.set_status(message); }
+                return None;
+            }
+            SystemClip::Image { bytes, dib } => {
+                if !self.enabled { return None; }
+                self.finish_images(false);
+                if self.pending_images.len() >= 2 {
+                    self.set_status("图片处理中，已跳过本次记录");
+                } else {
+                    let pending = self.io().image(bytes, dib, at, ignored);
+                    self.pending_images.push_back(pending);
+                }
+                return None;
+            }
+            SystemClip::Files { preview, files, bytes } => ("files", preview, files, bytes),
+            SystemClip::Text { text, bytes } => ("text", text, Vec::new(), bytes),
         };
-        if self.ignore_next_sig.as_deref() == Some(sig.as_str()) {
-            self.ignore_next_sig = None;
-            return None;
+        let id = make_signature(kind, &text, &files);
+        if ignored.as_ref() == Some(&id) { return None; }
+        let link = (kind == "text").then(|| text.clone());
+        if self.enabled {
+            self.insert_record(ClipboardItem {
+                id, kind: kind.into(), text, files, bytes, image_path: String::new(),
+                image_width: 0, image_height: 0, created_at: at, last_copied_at: at,
+            });
         }
-        let link_candidate = match &payload {
-            SystemClip::Text { text, .. } => Some(text.clone()),
-            _ => None,
-        };
-        if !self.enabled {
-            return link_candidate;
-        }
-        let now = now_ms();
-        if let Some(pos) = self.items.iter().position(|it| it.id == sig) {
-            let mut existing = self.items.remove(pos);
-            existing.last_copied_at = now;
-            self.items.insert(0, existing);
-        } else {
-            let item = match payload {
-                SystemClip::Files {
-                    preview,
-                    files,
-                    bytes,
-                } => ClipboardItem {
-                    id: sig,
-                    kind: "files".to_string(),
-                    text: preview,
-                    files,
-                    image_path: String::new(),
-                    image_width: 0,
-                    image_height: 0,
-                    created_at: now,
-                    last_copied_at: now,
-                    bytes,
-                },
-                SystemClip::Text { text, bytes } => ClipboardItem {
-                    id: sig,
-                    kind: "text".to_string(),
-                    text,
-                    files: Vec::new(),
-                    image_path: String::new(),
-                    image_width: 0,
-                    image_height: 0,
-                    created_at: now,
-                    last_copied_at: now,
-                    bytes,
-                },
-                SystemClip::Image { png, width, height } => {
-                    let _ = std::fs::create_dir_all(&self.images_dir);
-                    let img_path = self.images_dir.join(format!("{sig}.png"));
-                    if std::fs::write(&img_path, &png).is_err() {
-                        return None;
-                    }
-                    let bytes = png.len();
-                    if let Some(decoded) = Image::from_encoded(Data::new_copy(&png)) {
-                        self.image_cache
-                            .borrow_mut()
-                            .insert(sig.clone(), Some(decoded));
-                    }
-                    ClipboardItem {
-                        id: sig,
-                        kind: "image".to_string(),
-                        text: format!("图片 · {} × {}", width, height),
-                        files: Vec::new(),
-                        image_path: img_path.to_string_lossy().into_owned(),
-                        image_width: width,
-                        image_height: height,
-                        created_at: now,
-                        last_copied_at: now,
-                        bytes,
-                    }
+        link
+    }
+
+    fn finish_images(&mut self, wait: bool) -> bool {
+        let mut changed = false;
+        while let Some(job) = self.pending_images.front() {
+            let image = if wait {
+                job.recv().ok().flatten()
+            } else {
+                match job.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    result => result.ok().flatten(),
                 }
             };
-            self.items.insert(0, item);
+            self.pending_images.pop_front();
+            if image.as_ref().is_some_and(|img| img.ignored) { continue; }
+            if let Some(item) = image.and_then(PreparedImage::publish) {
+                self.insert_record(item);
+            } else {
+                self.set_status("无法保存这张图片，已跳过记录");
+            }
+            changed = true;
         }
+        changed
+    }
+
+    fn insert_record(&mut self, mut item: ClipboardItem) {
+        if let Some(pos) = self.items.iter().position(|old| old.id == item.id) {
+            item.created_at = self.items.remove(pos).created_at;
+        }
+        // Late image conversion must not jump ahead of a newer text or file copy.
+        let pos = self.items.partition_point(|old| old.last_copied_at > item.last_copied_at);
+        self.items.insert(pos, item);
         self.prune_overflow();
         self.save();
-        link_candidate
     }
 
     fn prune_overflow(&mut self) {
@@ -478,6 +491,7 @@ impl ClipboardStore {
     }
 
     pub fn clear(&mut self) {
+        self.pending_images.clear();
         if self.items.is_empty() {
             return;
         }
@@ -509,6 +523,12 @@ impl ClipboardStore {
             return format!("{} 小时前", diff / 3600);
         }
         format!("{} 天前", (diff / 86400).max(1))
+    }
+}
+
+impl Drop for ClipboardStore {
+    fn drop(&mut self) {
+        self.finish_images(true);
     }
 }
 
@@ -544,51 +564,49 @@ enum SystemClip {
         text: String,
         bytes: usize,
     },
-    Image {
-        png: Vec<u8>,
-        width: u32,
-        height: u32,
-    },
+    Image { bytes: Vec<u8>, dib: bool },
+    Skipped(&'static str),
 }
 
 fn png_clipboard_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
 }
 
-fn read_system_clipboard_payload() -> Option<SystemClip> {
+fn should_capture(record: bool, links: bool, private: bool) -> bool {
+    (record || links) && !private
+}
+
+// This format belongs only to this clipboard write. Copying the same digits
+// later from another app should still be recorded as an ordinary user action.
+fn private_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("Ciallo.SkipHistory")) }
+}
+
+fn read_system_clipboard_payload(record: bool, links: bool) -> Option<SystemClip> {
     let png_fmt = png_clipboard_format();
+    let marker = private_format();
     unsafe {
-        if !open_clipboard_retry() {
-            return None;
-        }
-        let result = if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
-            read_hdrop_locked().map(|(preview, files, bytes)| SystemClip::Files {
-                preview,
-                files,
-                bytes,
-            })
-        } else if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
-            read_unicode_text_locked().map(|(text, bytes)| SystemClip::Text { text, bytes })
-        } else if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
-            read_hglobal_bytes(png_fmt).and_then(|png| {
-                let img = Image::from_encoded(Data::new_copy(&png))?;
-                Some(SystemClip::Image {
-                    png,
-                    width: img.width().max(1) as u32,
-                    height: img.height().max(1) as u32,
-                })
-            })
-        } else if IsClipboardFormatAvailable(CF_DIBV5).is_ok() {
-            read_hglobal_bytes(CF_DIBV5)
-                .and_then(|dib| decode_dib_to_png(&dib))
-                .map(|(png, width, height)| SystemClip::Image { png, width, height })
-        } else if IsClipboardFormatAvailable(CF_DIB).is_ok() {
-            read_hglobal_bytes(CF_DIB)
-                .and_then(|dib| decode_dib_to_png(&dib))
-                .map(|(png, width, height)| SystemClip::Image { png, width, height })
-        } else {
+        if !open_clipboard_retry() { return None; }
+        let private = marker != 0 && IsClipboardFormatAvailable(marker).is_ok();
+        let result = if !should_capture(record, links, private) {
             None
-        };
+        } else if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
+            record.then(|| read_hdrop_locked().map(|(preview, files, bytes)|
+                SystemClip::Files { preview, files, bytes })
+                .unwrap_or(SystemClip::Skipped("文件列表过大或读取不完整，已跳过记录")))
+        } else if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
+            match read_unicode_text_locked() {
+                Some((text, bytes)) if !text.trim().is_empty() => Some(SystemClip::Text { text, bytes }),
+                Some(_) => None,
+                None => Some(SystemClip::Skipped("文本过长或读取不完整，已跳过记录")),
+            }
+        } else if record {
+            [png_fmt, CF_DIBV5, CF_DIB].into_iter()
+                .find(|&format| format != 0 && IsClipboardFormatAvailable(format).is_ok())
+                .map(|format| read_hglobal_bytes(format)
+                    .map(|bytes| SystemClip::Image { bytes, dib: format != png_fmt })
+                    .unwrap_or(SystemClip::Skipped("图片过大或读取失败，已跳过记录")))
+        } else { None };
         let _ = CloseClipboard();
         result
     }
@@ -596,56 +614,45 @@ fn read_system_clipboard_payload() -> Option<SystemClip> {
 
 unsafe fn read_hdrop_locked() -> Option<(String, Vec<String>, usize)> {
     let h = GetClipboardData(CF_HDROP).ok()?;
-    let hdrop = HDROP(h.0);
+    read_file_drop(HDROP(h.0))
+}
+
+unsafe fn read_file_drop(hdrop: HDROP) -> Option<(String, Vec<String>, usize)> {
     let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
-    let mut files = Vec::new();
-    for i in 0..count.min(32) {
-        let len = DragQueryFileW(hdrop, i, None);
-        if len > 0 {
-            let mut buf = vec![0u16; (len + 1) as usize];
-            DragQueryFileW(hdrop, i, Some(&mut buf));
-            let path = String::from_utf16_lossy(&buf[..len as usize]);
-            if !path.is_empty() {
-                files.push(path);
-            }
-        }
+    if count == 0 || count > MAX_FILES { return None; }
+    let mut files = Vec::with_capacity(count as usize);
+    let mut units = 0usize;
+    for i in 0..count {
+        let len = DragQueryFileW(hdrop, i, None) as usize;
+        units = units.checked_add(len)?;
+        if len == 0 || units > MAX_TEXT_UNITS { return None; }
+        let mut buf = vec![0u16; len + 1];
+        if DragQueryFileW(hdrop, i, Some(&mut buf)) as usize != len { return None; }
+        files.push(String::from_utf16(&buf[..len]).ok()?);
     }
-    if files.is_empty() {
-        return None;
-    }
-    let preview = files
-        .iter()
-        .map(|p| {
-            Path::new(p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.clone())
-        })
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let bytes = preview.len();
+    let mut preview = files.iter().take(32)
+        .map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p))
+        .collect::<Vec<_>>().join(" · ");
+    if files.len() > 32 { preview = format!("共 {count} 个文件 · {preview}…"); }
+    let bytes = files.iter().map(String::len).sum();
     Some((preview, files, bytes))
 }
 
 unsafe fn read_unicode_text_locked() -> Option<(String, usize)> {
-    let h = GetClipboardData(CF_UNICODETEXT).ok()?;
-    let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
-    if ptr.is_null() {
-        return None;
-    }
-    let mut len = 0usize;
-    while *ptr.add(len) != 0 && len < 262_144 {
-        len += 1;
-    }
-    let slice = std::slice::from_raw_parts(ptr, len);
-    let text = String::from_utf16_lossy(slice);
-    let _ = GlobalUnlock(HGLOBAL(h.0));
-    if text.trim().is_empty() {
-        None
-    } else {
-        let bytes = text.len();
-        Some((text, bytes))
-    }
+    read_unicode_data(GetClipboardData(CF_UNICODETEXT).ok()?)
+}
+
+unsafe fn read_unicode_data(h: HANDLE) -> Option<(String, usize)> {
+    let mem = HGLOBAL(h.0);
+    let size = GlobalSize(mem) / std::mem::size_of::<u16>();
+    let ptr = GlobalLock(mem) as *const u16;
+    if ptr.is_null() { return None; }
+    // Require a terminator within the actual allocation and the capture budget.
+    let slice = std::slice::from_raw_parts(ptr, size.min(MAX_TEXT_UNITS + 1));
+    let result = slice.iter().position(|&unit| unit == 0)
+        .and_then(|len| String::from_utf16(&slice[..len]).ok());
+    let _ = GlobalUnlock(mem);
+    result.map(|text| { let bytes = text.len(); (text, bytes) })
 }
 
 unsafe fn read_hglobal_bytes(format: u32) -> Option<Vec<u8>> {
@@ -810,7 +817,8 @@ pub(crate) fn read_system_clipboard() -> Option<(String, String, Vec<String>, us
         let result = if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
             read_hdrop_locked().map(|(preview, files, bytes)| ("files".to_string(), preview, files, bytes))
         } else if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
-            read_unicode_text_locked().map(|(text, bytes)| ("text".to_string(), text, Vec::new(), bytes))
+            read_unicode_text_locked().filter(|(text, _)| !text.trim().is_empty())
+                .map(|(text, bytes)| ("text".to_string(), text, Vec::new(), bytes))
         } else {
             None
         };
@@ -880,11 +888,14 @@ unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
     };
     let ptr = GlobalLock(hmem) as *mut u8;
     if ptr.is_null() {
+        let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
         return false;
     }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
     let _ = GlobalUnlock(hmem);
-    SetClipboardData(format, Some(HANDLE(hmem.0))).is_ok()
+    let ok = SetClipboardData(format, Some(HANDLE(hmem.0))).is_ok();
+    if !ok { let _ = windows::Win32::Foundation::GlobalFree(Some(hmem)); }
+    ok
 }
 
 unsafe fn open_clipboard_retry() -> bool {
@@ -900,25 +911,23 @@ unsafe fn open_clipboard_retry() -> bool {
 }
 
 pub fn write_text_to_clipboard(text: &str) -> bool {
+    write_clipboard_text(text, false)
+}
+
+pub(crate) fn write_private_text_to_clipboard(text: &str) -> bool {
+    write_clipboard_text(text, true)
+}
+
+fn write_clipboard_text(text: &str, private: bool) -> bool {
     let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let byte_len = utf16.len() * 2;
+    let marker = if private { private_format() } else { 0 };
+    if private && marker == 0 { return false; }
     unsafe {
-        if !open_clipboard_retry() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
-            let _ = CloseClipboard();
-            return false;
-        };
-        let ptr = GlobalLock(hmem) as *mut u16;
-        if ptr.is_null() {
-            let _ = CloseClipboard();
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
-        let _ = GlobalUnlock(hmem);
-        let ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok();
+        if !open_clipboard_retry() { return false; }
+        let bytes = std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2);
+        let ok = EmptyClipboard().is_ok()
+            && (!private || set_clipboard_bytes(marker, &[1]))
+            && set_clipboard_bytes(CF_UNICODETEXT, bytes);
         let _ = CloseClipboard();
         ok
     }
@@ -997,6 +1006,122 @@ fn send_ctrl_v() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_copy_is_excluded_only_for_the_marked_clipboard_write() {
+        let dir = std::env::temp_dir().join(format!("ciallo-code-{}-{}", std::process::id(), now_ms()));
+        let mut history = ClipboardStore::load(&dir, None);
+        assert!(write_private_text_to_clipboard("123456"));
+        assert_eq!(read_system_clipboard().unwrap().1, "123456");
+        assert!(history.on_system_clipboard_update(true).is_none());
+        assert!(history.items.is_empty());
+        assert!(write_text_to_clipboard("123456"));
+        assert_eq!(history.on_system_clipboard_update(true).as_deref(), Some("123456"));
+        assert_eq!(history.items.len(), 1);
+        drop(history);
+        let _ = std::fs::remove_file(dir.join("clipboard-history.json"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn file_history_round_trips_the_full_drop_and_skips_an_oversized_selection() {
+        let dir = std::env::temp_dir().join(format!("ciallo-files-{}-{}", std::process::id(), now_ms()));
+        let mut history = ClipboardStore::load(&dir, None);
+        let files: Vec<_> = (0..48).map(|n| format!(r"C:\目录\{n}.txt")).collect();
+        assert!(write_files_to_clipboard(&files));
+        history.on_system_clipboard_update(false);
+        let item = history.items[0].id.clone();
+        assert!(write_text_to_clipboard("另一条"));
+        assert!(history.copy_by_id(&item));
+        assert_eq!(read_system_clipboard().unwrap().2, files);
+        let too_many = vec![files[0].clone(); 4097];
+        assert!(write_files_to_clipboard(&too_many));
+        history.on_system_clipboard_update(false);
+        assert_eq!(history.items.len(), 1);
+        assert!(history.status_msg.contains("跳过"));
+        drop(history);
+        let _ = std::fs::remove_file(dir.join("clipboard-history.json"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn private_events_never_feed_history_or_link_recognition() {
+        for history in [false, true] {
+            for links in [false, true] {
+                assert!(!should_capture(history, links, true));
+                assert_eq!(should_capture(history, links, false), history || links);
+            }
+        }
+    }
+
+    #[test]
+    fn image_recording_is_deferred_preserves_order_and_cannot_undo_clear() {
+        let dir = std::env::temp_dir().join(format!("ciallo-clip-{}-{}", std::process::id(), now_ms()));
+        let mut surface = skia_safe::surfaces::raster_n32_premul((4, 3)).unwrap();
+        let png = surface.image_snapshot().encode(None, EncodedImageFormat::PNG, None).unwrap();
+        let image = || SystemClip::Image { bytes: png.as_bytes().to_vec(), dib: false };
+        let mut store = ClipboardStore::load(&dir, None);
+        store.record(image());
+        assert!(store.items.is_empty(), "image encoding/storage ran inline");
+        store.record(SystemClip::Text { text: "新内容".into(), bytes: 9 });
+        drop(store);
+        let mut saved = ClipboardStore::load(&dir, None);
+        assert_eq!(saved.items.len(), 2);
+        assert_eq!(saved.items[0].text, "新内容");
+        assert_eq!(saved.items[1].kind, "image");
+        assert!(Path::new(&saved.items[1].image_path).exists());
+        saved.record(image());
+        saved.clear();
+        drop(saved);
+        assert!(ClipboardStore::load(&dir, None).items.is_empty());
+        assert_eq!(std::fs::read_dir(dir.join("clipboard-images")).unwrap().count(), 0);
+        let _ = std::fs::remove_file(dir.join("clipboard-history.json"));
+        let _ = std::fs::remove_dir(dir.join("clipboard-images"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    // Exercise the same Win32 payloads as the clipboard without replacing the user's clipboard.
+    unsafe fn with_payload(wide: &[u16], files: bool, check: impl FnOnce(HGLOBAL)) {
+        let offset = if files { std::mem::size_of::<DROPFILES>() } else { 0 };
+        let mem = GlobalAlloc(GMEM_MOVEABLE, offset + std::mem::size_of_val(wide)).unwrap();
+        let ptr = GlobalLock(mem) as *mut u8;
+        assert!(!ptr.is_null());
+        if files {
+            std::ptr::write(ptr.cast::<DROPFILES>(), DROPFILES {
+                pFiles: offset as u32, pt: POINT::default(), fNC: BOOL(0), fWide: BOOL(1),
+            });
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.add(offset).cast(), wide.len());
+        let _ = GlobalUnlock(mem);
+        check(mem);
+        let _ = windows::Win32::Foundation::GlobalFree(Some(mem));
+    }
+
+    #[test]
+    fn file_history_keeps_all_paths_beyond_the_preview() {
+        for n in [32, 33, 48] {
+            let paths: Vec<_> = (0..n).map(|i| format!(r"C:\文档\{i}.txt")).collect();
+            let wide: Vec<_> = paths.join("\0").encode_utf16().chain([0, 0]).collect();
+            unsafe { with_payload(&wide, true, |mem| {
+                let (_, saved, _) = read_file_drop(HDROP(mem.0)).unwrap();
+                assert_eq!(saved.len(), n);
+                assert_eq!(saved, paths);
+            }); }
+        }
+    }
+
+    #[test]
+    fn text_history_never_cuts_a_surrogate_or_replays_a_partial_record() {
+        let text = "甲".repeat(262_143) + "🌙尾";
+        let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+        unsafe { with_payload(&wide, false, |mem| {
+            let (saved, _) = read_unicode_data(HANDLE(mem.0)).unwrap();
+            assert_eq!(saved.chars().last(), Some('尾'));
+            assert_eq!(saved, text);
+        }); }
+        let huge: Vec<_> = std::iter::repeat_n(65u16, 1_048_577).chain([0]).collect();
+        unsafe { with_payload(&huge, false, |mem| assert!(read_unicode_data(HANDLE(mem.0)).is_none())); }
+    }
 
     #[test]
     fn decode_dib_handles_24bpp_and_32bpp_zero_alpha_screenshots() {

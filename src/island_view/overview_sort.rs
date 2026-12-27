@@ -51,9 +51,9 @@ impl Row {
             Focus | Timer => timers::visible(store, self == Focus),
             Tokens => cfg.capsule.mode_of("widget:tokens") != "off",
             Monitor => cfg.monitor_overview_visible(),
-            Weather => cfg.capsule.mode_of("plugin:weather") != "off",
+            Weather => cfg.plugin_on("weather") && cfg.capsule.mode_of("plugin:weather") != "off",
             Todo => cfg.todo_overview_visible(),
-            Devices => cfg.capsule.mode_of("plugin:device-battery") != "off",
+            Devices => cfg.plugin_on("device-battery") && cfg.capsule.mode_of("plugin:device-battery") != "off",
             Mail => cfg.capsule.mode_of("widget:inbox") != "off",
         }
     }
@@ -319,6 +319,21 @@ pub(super) fn draw_lift(canvas: &Canvas, rect: Rect, lift: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_readers_leave_placement_intact_and_have_no_hit_row() {
+        let mut store = ConfigStore::load();
+        for (id, row) in [("weather", Weather), ("device-battery", Devices)] {
+            let key = format!("plugin:{id}");
+            store.cfg.capsule.set_mode(&key, "pin");
+            store.cfg.plugins.entry(id.into()).or_default().on = false;
+            assert!(!row.visible(&store, false), "{id} is disabled");
+            store.cfg.plugins.get_mut(id).unwrap().on = true;
+            assert!(row.visible(&store, false));
+            store.cfg.capsule.set_mode(&key, "off");
+            assert!(!row.visible(&store, false));
+        }
+    }
 
     #[test]
     fn translation_is_not_an_overview_row_even_with_old_preferences() {

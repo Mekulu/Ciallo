@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::clipboard_store::write_text_to_clipboard;
+use crate::clipboard_store::write_private_text_to_clipboard;
 use crate::mail::{MailEngine, MailTask};
 pub(crate) use crate::mail::MailEntry;
 
@@ -91,7 +91,7 @@ impl MailStore {
     }
 
     pub fn copy_code(&mut self, code: &str) -> bool {
-        let ok = write_text_to_clipboard(code);
+        let ok = write_private_text_to_clipboard(code);
         if ok {
             self.copy_feedback = format!("已复制验证码 {code}");
             self.copy_feedback_ttl = 2.2;

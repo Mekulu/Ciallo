@@ -197,6 +197,7 @@ impl AppHost {
         let mut live = LiveSources::new(&store.paths, start_http, &store.cfg.pet, w_city, w_at);
         live.configure_music(music_source::MusicPrefs::from_config(&store));
         live.configure_devices(start_http && store.plugin_on("device-battery"));
+        live.set_weather_enabled(start_http && store.plugin_on("weather"));
         let messenger = start_http.then(|| messenger::start(store.cfg.qq_notifications));
         if start_http { sources.start_feedback(); }
 

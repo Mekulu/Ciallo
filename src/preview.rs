@@ -23,7 +23,12 @@ pub(super) fn export_drawer(app: &mut AppHost, out: &Path) -> io::Result<()> {
     app.store.cfg.plugins.entry("countdown".into()).or_default().on = true;
     app.live.start_countdown(45, "厨房倒计时");
     app.downloads.seed_preview_sample();
-    group_steps(app, 2);
+    // Layout precedes hit registration during the entry animation.
+    for _ in 0..60 {
+        group_steps(app, 1);
+        if app.island.side_is_interactive("activity:timer") { break; }
+    }
+    require(app.island.side_is_interactive("activity:timer"), "timer seat accepts input")?;
     let timer = app.island.side_rect("activity:timer").ok_or_else(|| io::Error::other("timer seat"))?;
     app.on_island_input(InputEvent::RightClick(timer.center_x(), timer.center_y()));
     group_steps(app, 27);
@@ -134,7 +139,11 @@ pub(super) fn export_archipelago(app: &mut AppHost, out: &Path) -> io::Result<()
     require(app.island.mode == IslandMode::FocusTimer, "timer detail opened from its seat")?;
     require(!app.island.has_side_actions(), "other seats must release their actions as the card opens")?;
     group_steps(app, 30);
-    require(!app.island_hits().iter().any(|hit| hit.contains(download.center_x(), download.center_y())), "departed seats must release native hit testing")?;
+    let main = app.island.notification_preview_bounds();
+    // At compact widths the new detail card covers the former download seat.
+    require(!app.island.has_side_actions() && !app.island_hits().iter().any(|hit|
+        hit.contains(download.center_x(), download.center_y()) && !hit.contains(main.center_x(), main.center_y())),
+        "departed seats must release native hit testing")?;
     show_group(app, out, "04-timer.png", 160.0)?;
     app.tick(27.0, &[]);
     app.tick(7.0, &[]);
@@ -851,6 +860,7 @@ pub(super) fn export_token_monitor(app: &mut AppHost, out: &Path) -> io::Result<
     }
     group_steps(app, 36);
     let account = app.island.monitor_preview_hit("account").ok_or_else(|| io::Error::other("account card"))?;
+    require(account.width() > account.height() * 3.0, "quota accounts use full-width rows")?;
     let preview_pane = |canvas: &Canvas, app: &mut AppHost, index: usize| {
         canvas.save();
         canvas.translate(((680.0 - ISLAND_CANVAS_W) * 0.5 + index as f32 * 680.0, 7.0));
@@ -877,6 +887,7 @@ pub(super) fn export_token_monitor(app: &mut AppHost, out: &Path) -> io::Result<
     app.store.cfg.set_shell_material(original_material);
     app.store.cfg.liquid_shell = original_glass;
     let back = app.island.monitor_preview_hit("back").ok_or_else(|| io::Error::other("account detail back"))?;
+    require(app.island.monitor_preview_hit("account").is_none(), "account detail replaces the list page")?;
     app.on_island_input(InputEvent::MouseMove(back.center_x() + 174.0, back.center_y() + 75.0));
     group_steps(app, 3);
     show_workspace(app, out, "02-account-tooltip.png")?;
@@ -887,6 +898,8 @@ pub(super) fn export_token_monitor(app: &mut AppHost, out: &Path) -> io::Result<
     click_group(app, back);
     group_steps(app, 38);
     let rank_tab = app.island.monitor_preview_hit("ranking").ok_or_else(|| io::Error::other("usage mode"))?;
+    require(app.island.monitor_preview_hit("account").is_some() && app.island.monitor_preview_hit("back").is_none(),
+        "back restores the quota list without an inline detail")?;
     click_group(app, rank_tab);
     group_steps(app, 38);
     let rank = app.island.monitor_preview_hit("rank").ok_or_else(|| io::Error::other("ranking row"))?;
@@ -1377,6 +1390,7 @@ pub(super) fn export_weather_location(app: &mut AppHost, out: &Path) -> io::Resu
     app.island.snap_mode(IslandMode::Settings, width);
     app.island.settings.select_tab(PLUGINS_TAB);
     app.island.settings.open_plugin_detail_for_preview(Some("weather"));
+    app.live.set_weather_enabled(true);
     app.live.wait_initial_weather(11_000);
     group_steps(app, 2);
     show_group(app, out, "01-weather-location.png", 470.0)?;
