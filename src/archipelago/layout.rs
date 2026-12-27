@@ -95,7 +95,11 @@ pub fn expand_peek(seats: &mut [Seat], item: &ActivityItem, value: f32, bounds: 
     let scale = if todo { TextScale::Body } else { TextScale::Heading };
     let label = if item.kind.compact_notice() { &item.summary } else { &item.title };
     let title_width = fonts.measure_width(label, &design_ctx.text(scale, TextInk::Role(TextRole::Primary)));
-    let min_width: f32 = if item.kind == ActivityKind::DeviceCharging { 150.0 } else { 92.0 };
+    let min_width: f32 = if item.kind == ActivityKind::DeviceCharging { 150.0 }
+        else if item.kind == ActivityKind::Download {
+            (fonts.measure_width(&item.details, &design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary))) + 62.0)
+                .clamp(156.0, 320.0)
+        } else { 92.0 };
     let title_pad = if todo { 36.0 + TODO_LABEL_END } else { 55.0 + agent_stack_width(item) };
     let wanted = (title_width.ceil() + title_pad + 3.0).max(seat.compact.width()).clamp(min_width, 320.0);
     let width = wanted.min(available).max(seat.compact.width());

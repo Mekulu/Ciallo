@@ -2,7 +2,7 @@ use crate::motion::Spring;
 use std::collections::VecDeque;
 
 pub(super) const ROW_STEP: f32 = 25.0;
-const DAY: u32 = 24 * 3600;
+use crate::config::timer::MAX_SECONDS as DAY;
 const FLICK_WINDOW: f32 = 0.10;
 const FLICK_THRESHOLD: f32 = 11.0; // rows per second
 const MAX_COAST_ROWS: f32 = 18.0;

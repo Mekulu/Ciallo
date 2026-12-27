@@ -164,7 +164,8 @@ impl IslandView {
         use ClickTarget as C;
         use OverviewSubView as V;
         let sub = match target {
-            Some(C::OverviewTimerRow(pomo)) => return Self::timer_menu_rows(*pomo, live, true),
+            Some(C::OverviewTimerRow(pomo) | C::Timer(pomo, _)) if self.overview_sub == V::Main =>
+                return Self::timer_menu_rows(*pomo, live, true),
             Some(C::OverviewMusicRow) => &V::Music,
             Some(C::OverviewTokenRow) => &V::TodayTokens,
             Some(C::OverviewWeatherRow) => &V::Weather,
@@ -260,6 +261,14 @@ impl IslandView {
         if open { rows.push(MenuRow::click("打开计时详情", ClickTarget::OverviewTimerRow(pomo))); }
         rows.push(MenuRow::click(label, ClickTarget::Timer(pomo, action)));
         if let Some(t) = t {
+            if t.can_skip_break() {
+                rows.push(MenuRow::click("跳过休息，开始下一轮", ClickTarget::Timer(true, timers::Action::SkipBreak(t.run))));
+            }
+            for (seconds, label) in [(60, "加 1 分钟"), (300, "加 5 分钟")] {
+                if t.can_extend(seconds) {
+                    rows.push(MenuRow::click(label, ClickTarget::Timer(false, timers::Action::Extend(t.run, seconds))));
+                }
+            }
             rows.push(MenuRow::click(if t.finished { "完成" } else { "结束计时" }, ClickTarget::Timer(pomo, timers::Action::End(t.run))));
         }
         rows.push(MenuRow::click("计时设置", ClickTarget::TimerSettings(pomo)));
@@ -302,13 +311,15 @@ impl IslandView {
                     }
                 }
                 if task.path.is_some() { rows.push(MenuRow::click("在文件夹中显示", C::DownloadTaskReveal(source.clone(), id.clone()))); }
-                rows.push(MenuRow::click("打开下载来源", C::DownloadOpenManager(source.clone())));
-                if rows.len() < 3 { push_copy(&mut rows, "复制下载名称", &task.name); }
+                if !task.file_op() { rows.push(MenuRow::click("打开下载来源", C::DownloadOpenManager(source.clone()))); }
+                if rows.len() < 3 { push_copy(&mut rows, if task.file_op() { "复制项目名称" } else { "复制下载名称" }, &task.name); }
                 return rows;
             }
         }
         if self.download_filter != "all" {
-            rows.push(MenuRow::click("打开下载来源", C::DownloadOpenManager(self.download_filter.clone())));
+            if !matches!(self.download_filter.as_str(), "shell" | "web") {
+                rows.push(MenuRow::click("打开下载来源", C::DownloadOpenManager(self.download_filter.clone())));
+            }
             rows.push(MenuRow::click("查看全部来源", C::DownloadFilter("all".into())));
         } else {
             for source in ["edge", "chrome", "quark", "steam"] {
@@ -318,7 +329,7 @@ impl IslandView {
                 }
             }
         }
-        if rows.len() < 2 { rows.push(PanelCommand::CloseDownload.row("收起下载列表")); }
+        if rows.len() < 2 { rows.push(PanelCommand::CloseDownload.row("收起任务列表")); }
         rows
     }
 }

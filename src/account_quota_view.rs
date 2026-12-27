@@ -176,10 +176,61 @@ fn subscription<'a>(card: &AccountCard<'_>, quota: &'a QuotaStore) -> &'a Value 
     })).unwrap_or(&Value::Null)
 }
 
-fn ratio(month: &Value, subscription: &Value) -> String {
-    let Some(fee) = subscription["usd"].as_f64().filter(|&n| n > 0.0) else { return "—".into(); };
-    let Some(cost) = month["costUsd"].as_f64().filter(|_| month["unpricedTokens"].as_u64() == Some(0)) else { return "—".into(); };
-    format!("{:.1}×", cost / fee)
+#[derive(Clone, Copy)]
+pub(crate) enum Payback {
+    Multiple(f64),
+    MissingFee,
+    Free,
+    MissingPrice,
+    NoData,
+}
+
+impl Payback {
+    pub(crate) fn text(self) -> String {
+        match self {
+            Self::Multiple(n) => format!("{n:.1}×"),
+            Self::MissingFee => "未设月费".into(),
+            Self::Free => "月费为零".into(),
+            Self::MissingPrice => "缺少单价".into(),
+            Self::NoData => "暂无数据".into(),
+        }
+    }
+
+    pub(crate) fn ink(self) -> TextInk {
+        match self {
+            Self::Multiple(_) => TextInk::Accent(AccentRole::Mint),
+            Self::MissingPrice => TextInk::Accent(AccentRole::Orange),
+            _ => TextInk::Role(TextRole::Secondary),
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Multiple(_) => "本月估算费用 ÷ 订阅月费",
+            Self::MissingFee | Self::Free => "设置 → Agent → Token 统计 → 高级用量设置 → 订阅月费",
+            Self::MissingPrice => "设置 → Agent → Token 统计 → 高级用量设置 → 模型单价",
+            Self::NoData => "暂无可归属到此账号的本月费用",
+        }
+    }
+}
+
+fn ratio(month: &Value, subscription: &Value) -> Payback {
+    let Some(fee) = subscription["usd"].as_f64() else { return Payback::MissingFee; };
+    if fee <= 0.0 { return Payback::Free; }
+    match month["unpricedTokens"].as_u64() {
+        Some(0) => {}
+        Some(_) => return Payback::MissingPrice,
+        None => return Payback::NoData,
+    }
+    match month["costUsd"].as_f64().map(|cost| cost / fee) {
+        Some(n) if n.is_finite() && n >= 0.0 => Payback::Multiple(n),
+        _ => Payback::NoData,
+    }
+}
+
+pub(crate) fn account_payback(agent: &AgentQuotaRecord, account: &AgentAccountQuota, quota: &QuotaStore) -> Payback {
+    let card = AccountCard { id: &agent.id, name: &agent.name, tone: agent.color, account: Some(account) };
+    ratio(account_month(&card, quota), subscription(&card, quota))
 }
 
 // Use the same model group for both readings, even if the provider sends weeks first.
@@ -266,6 +317,9 @@ pub fn draw_rail(
         crate::primitives::draw_icon_chevron_right(canvas, rect.right - 15.0, rect.center_y(), 11.0, theme::text(arrow));
         let metrics = Rect::new(split, rect.top + 13.0, rect.right - 32.0, rect.bottom - 13.0);
         if let Some(account) = card.account {
+            let fee = subscription(card, quota);
+            let month = account_month(card, quota);
+            let payback = ratio(month, fee);
             let plan = crate::quota_data::display_plan(&account.plan).replace('_', " ");
             let plan_x = x + 32.0 + name_w;
             let plan_style = ctx.text(TextScale::SmallReading, TextInk::Color(tint.fg)).align(TextAlign::Center);
@@ -277,13 +331,12 @@ pub fn draw_rail(
                 style.color = ink;
                 fonts.draw_text_centered_y(canvas, &plan, plan_x + 4.0, logo.1, plan_w - 8.0, &style);
                 if let Some(point) = pointer.filter(|p| plan_rect.contains(skia_safe::Point::from(*p))) {
-                    let fee = subscription(card, quota);
-                    let month = account_month(card, quota);
                     tooltip = Some(Tooltip { point, lines: vec![
                         format!("月费 {}", fee["usd"].as_f64().map(|usd| token::money(usd, 0, 0, &quota.token_display).trim_start_matches("≈ ").to_owned()).unwrap_or_else(|| "—".into())),
                         format!("续费 {}", fee["renewDay"].as_u64().map(|day| format!("每月 {day} 日")).unwrap_or_else(|| "—".into())),
                         format!("本月估算 {}", token::value_money(month, &quota.token_display)),
-                        format!("回本倍数 {}", ratio(month, fee)),
+                        format!("回本倍数 {}", payback.text()),
+                        payback.hint().into(),
                     ] });
                 }
             }
@@ -320,6 +373,14 @@ pub fn draw_rail(
                 draw_surface(canvas, Rect::from_xywh(x, baseline - 2.5, 5.0, 5.0), 2.5, ctx.accent_color(accent), 0.0);
             }
             fonts.draw_text_centered_y(canvas, &status, status_x, baseline, status_w, &status_style);
+            if let Payback::Multiple(_) = payback {
+                let value = format!("回本 {}", payback.text());
+                let spec = ctx.text(TextScale::Caption, payback.ink()).align(TextAlign::Right);
+                let width = fonts.measure_width(&value, &spec).ceil() + 2.0;
+                if fonts.measure_width(&status, &status_style) + 8.0 + width <= status_w {
+                    fonts.draw_text_centered_y(canvas, &value, status_x + status_w - width, baseline, width, &spec);
+                }
+            }
             if let Some(id) = switch {
                 let button = Rect::from_xywh(x + left_w - 44.0, rect.bottom - 30.0, 44.0, 22.0);
                 draw_switch(canvas, button, id);
@@ -461,28 +522,44 @@ pub fn render_detail(
     fonts.draw_text_centered_y(canvas, &title, title_left, back.center_y(), title_right - title_left, &design_ctx.text(TextScale::Title, TextInk::Role(TextRole::Primary)));
 
     let mut header = body.top + 38.0;
-    if !month.is_null() || !fee.is_null() {
-        let label_x = title_left;
-        let label_spec = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
-        fonts.draw_text(canvas, "本月估算", label_x, body.top + 31.0, 54.0, &label_spec);
+    let mut tooltip = None;
+    let label_spec = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
+    let mut ratio_x = title_left;
+    let mut ratio_right = body.right;
+    let show_estimate = !month.is_null() || !fee.is_null();
+    if show_estimate {
+        fonts.draw_text(canvas, "本月估算", title_left, body.top + 31.0, 54.0, &label_spec);
         let cost = token::value_money(month, &quota.token_display);
         let cost_spec = design_ctx.text(TextScale::Reading, TextInk::Accent(AccentRole::Orange));
-        fonts.draw_text(canvas, &cost, label_x + 55.0, body.top + 31.0, 112.0, &cost_spec);
-        let speed_left = body.right - 143.0;
-        let cost_w = fonts.measure_width(&cost, &cost_spec).min(112.0);
-        if fee["usd"].as_f64().is_some_and(|n| n > 0.0) {
-            let x = label_x + 67.0 + cost_w;
-            let avail = speed_left - x - 6.0;
-            if avail >= 76.0 {
-                fonts.draw_text(canvas, "回本倍数", x, body.top + 31.0, 53.0, &label_spec);
-                let val_w = (avail - 54.0).clamp(22.0, 60.0);
-                fonts.draw_text(canvas, &ratio(month, fee), x + 54.0, body.top + 31.0, val_w, &design_ctx.text(TextScale::Reading, TextInk::Accent(AccentRole::Mint)));
-            }
-        }
-        fonts.draw_text(canvas, &format!("本月均速  {}", token::speed(month)), speed_left, body.top + 31.0, 143.0,
+        fonts.draw_text(canvas, &cost, title_left + 55.0, body.top + 31.0, 112.0, &cost_spec);
+        let speed = format!("本月均速  {}", token::speed(month));
+        fonts.draw_text(canvas, &speed, body.right - 143.0, body.top + 31.0, 143.0,
             &label_spec.align(TextAlign::Right));
-        header += 16.0;
+        ratio_x += 67.0 + fonts.measure_width(&cost, &cost_spec).ceil().min(112.0);
+        ratio_right -= fonts.measure_width(&speed, &label_spec).ceil().min(143.0) + 10.0;
     }
+    if card.account.is_some() {
+        let payback = ratio(month, fee);
+        let value = payback.text();
+        let scale = if matches!(payback, Payback::Multiple(_)) { TextScale::Reading } else { TextScale::Caption };
+        let spec = design_ctx.text(scale, payback.ink());
+        let label_w = fonts.measure_width("回本倍数", &label_spec).ceil() + 7.0;
+        let value_w = fonts.measure_width(&value, &spec).ceil() + 3.0;
+        let mut y = body.top + 31.0;
+        if show_estimate && ratio_x + label_w + value_w > ratio_right {
+            // Keep the full reading on narrow cards, including long currency amounts.
+            ratio_x = title_left;
+            y += 18.0;
+            header += 18.0;
+        }
+        fonts.draw_text(canvas, "回本倍数", ratio_x, y, label_w, &label_spec);
+        fonts.draw_text(canvas, &value, ratio_x + label_w, y, value_w, &spec);
+        let hit = Rect::from_xywh(ratio_x, y - 1.0, label_w + value_w, 18.0);
+        if let Some(point) = mouse.filter(|p| hit.contains(skia_safe::Point::from(*p))) {
+            tooltip = Some(Tooltip { point, lines: vec![payback.hint().into()] });
+        }
+    }
+    if show_estimate || card.account.is_some() { header += 16.0; }
     let windows = card.windows().collect::<Vec<_>>();
     let days = series["days"].as_array();
     let chart_top = windows.len().div_ceil(2) as f32 * 73.0 + 4.0;
@@ -494,7 +571,6 @@ pub fn render_detail(
     let mut line = Paint::default();
     line.set_color(separator);
     let col = body.width() * 0.5;
-    let mut tooltip = None;
     canvas.save();
     canvas.clip_rect(viewport, ClipOp::Intersect, false);
     let now = crate::agent_hub::now_ms() as f64 / 1000.0;
@@ -573,6 +649,69 @@ pub fn render_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monthly_payback_requires_a_paid_subscription_and_complete_prices() {
+        use serde_json::json;
+        let month = json!({"costUsd":48.60, "unpricedTokens":0});
+        let fee = json!({"usd":20});
+        assert_eq!(ratio(&month, &fee).text(), "2.4×");
+        assert_eq!(ratio(&json!({"costUsd":0,"unpricedTokens":0}), &fee).text(), "0.0×");
+        assert_eq!(ratio(&month, &Value::Null).text(), "未设月费");
+        assert_eq!(ratio(&month, &json!({"usd":0})).text(), "月费为零");
+        assert_eq!(ratio(&json!({"costUsd":48.6,"unpricedTokens":1}), &fee).text(), "缺少单价");
+        assert_eq!(ratio(&json!({"costUsd":48.6}), &fee).text(), "暂无数据");
+        assert_eq!(ratio(&Value::Null, &fee).text(), "暂无数据");
+    }
+
+    #[test]
+    fn payback_matches_subscription_and_usage_to_the_same_account() {
+        use serde_json::json;
+        let mut quota = QuotaStore::new(None);
+        quota.seed_monitor_preview();
+        quota.token_display = json!({"subscriptions":{
+            "claude:old":{"usd":10,"usageKey":"preview-codex"},
+            "codex:old":{"usd":20,"usageKey":"preview-codex"}
+        }});
+        quota.usage.statistics = json!({"month":{
+            "accounts":{"codex:preview-codex":{"costUsd":48.6,"unpricedTokens":0}},
+            "agents":{"codex":{"costUsd":500.0,"unpricedTokens":0}}
+        }}).into();
+        let agent = &quota.agents[0];
+        assert_eq!(account_payback(agent, &agent.accounts[0], &quota).text(), "2.4×");
+        assert_eq!(account_payback(agent, &agent.accounts[1], &quota).text(), "未设月费");
+        let id = format!("codex:{}", agent.accounts[1].id);
+        quota.token_display["subscriptions"][&id] = json!({"usd":20});
+        let agent = &quota.agents[0];
+        assert_eq!(account_payback(agent, &agent.accounts[1], &quota).text(), "暂无数据");
+    }
+
+    #[test]
+    fn account_detail_paints_payback_even_without_a_fee_or_room_on_the_first_line() {
+        let assets = AssetLibrary::load();
+        let mut quota = QuotaStore::new(None);
+        quota.seed_monitor_preview();
+        let render = |quota: &QuotaStore, width: i32, value_x: std::ops::Range<i32>| {
+            let agent = &quota.agents[0];
+            let card = AccountCard { id: &agent.id, name: &agent.name, tone: agent.color, account: Some(&agent.accounts[0]) };
+            let mut surface = skia_safe::surfaces::raster_n32_premul((width, 320)).unwrap();
+            surface.canvas().clear(Color::TRANSPARENT);
+            let body = Rect::from_wh(width as f32, 320.0);
+            let layout = render_detail(surface.canvas(), &assets, body, &card, quota, 0.0, None);
+            let bottom = layout.viewport.top as i32;
+            let pixels = surface.peek_pixels().unwrap();
+            // The account title is above this band, and the quota windows are below it.
+            assert!((bottom - 22..bottom).any(|y| value_x.clone().any(|x| pixels.get_color((x, y)).a() > 0)));
+            bottom
+        };
+        let single_line = render(&quota, 505, 114..171);
+        quota.token_display = serde_json::json!({"subscriptions":{"codex:old":{"usd":20,"usageKey":"preview-codex"}}});
+        quota.usage.statistics = serde_json::json!({"month":{"accounts":{"codex:preview-codex":{
+            "costUsd":48.60,"unpricedTokens":0,"avgTps":2900
+        }}}}).into();
+        assert_eq!(render(&quota, 505, 233..301), single_line);
+        assert!(render(&quota, 320, 114..171) > single_line);
+    }
 
     #[test]
     fn cache_hit_names_the_actual_period_and_hides_missing_data() {

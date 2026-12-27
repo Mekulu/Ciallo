@@ -476,6 +476,7 @@ pub struct IslandView {
     timer_active: [bool; 2],
     countdown_art: crate::ui::CountdownArtwork,
     timer_drafts: [Option<u32>; 2],
+    timer_defaults: [u32; 2],
     timer_wheel: timer_wheel::TimerWheel,
     timer_detail: timers::TimerDetailMotion,
     next_timer_run: Option<(bool, u64)>,
@@ -676,6 +677,7 @@ impl IslandView {
             timer_active: [false; 2],
             countdown_art: Default::default(),
             timer_drafts: [None; 2],
+            timer_defaults: [0; 2],
             timer_wheel: Default::default(),
             timer_detail: Default::default(),
             next_timer_run: None,
@@ -975,6 +977,10 @@ impl IslandView {
     }
 
     fn open_side(&mut self, item: ActivityItem, mut seat: Seat, store: &ConfigStore, from_main: bool) {
+        if item.kind == ActivityKind::Download {
+            self.download_scroll = 0.0;
+            self.download_filter = "all".into();
+        }
         // A click can land before a neighboring island has finished growing.
         if !from_main {
             if let Some((_, arrival)) = self.side_arrivals.get(&seat.id).filter(|(epoch, _)| *epoch == seat.epoch) {
@@ -1747,7 +1753,7 @@ impl IslandView {
                     }
                     if let Some(banner) = engine.active_banner.take() {
                         if let Some(item) = engine.get(&banner.id).filter(|item| item.epoch == banner.epoch).cloned() {
-                            if item.presentation == Presentation::Brief {
+                            if item.presentation == Presentation::Brief && item.kind != ActivityKind::Download {
                                 engine.remove(&item.id);
                             } else {
                                 let rect = self.main_shell_rect;
@@ -4323,6 +4329,15 @@ impl IslandView {
         canvas.draw_path(path, &paint);
     }
 
+    fn transfer_icon(canvas: &Canvas, op: &str, cx: f32, cy: f32, size: f32, color: Color) {
+        match op {
+            "复制" => crate::primitives::draw_icon_copy(canvas, cx, cy, size, color),
+            "删除" => crate::primitives::draw_icon_trash(canvas, cx, cy, size, color),
+            "移动" | "文件操作" | "任务" => draw_icon_folder_outline(canvas, cx, cy, size, color),
+            _ => draw_icon_download(canvas, cx, cy, size, color),
+        }
+    }
+
     fn draw_run_icon(&self, canvas: &Canvas, item: &ActivityItem, cx: f32, cy: f32, size: f32) {
         let track = UiCtx::current().color(ColorRole::ProgressTrack);
         let ink = crate::activity_engine::ActivityTone::display(item.accent);
@@ -4335,7 +4350,12 @@ impl IslandView {
             } else { draw_completion_check(canvas, cx, cy, size, check); }
         } else if item.kind == ActivityKind::Download {
             draw_progress_ring(canvas, cx, cy, size, 2.2, item.progress, ink, track);
-            draw_icon_download(canvas, cx, cy, size * 0.54, ink);
+            let op = if let NoticePayload::Transfer(op) = &item.payload { *op } else { "下载" };
+            if item.run_phase == Some(RunPhase::Paused) {
+                draw_icon_pause(canvas, cx, cy, size * 0.42, ink);
+            } else {
+                Self::transfer_icon(canvas, op, cx, cy, size * 0.54, ink);
+            }
         } else if item.id == timers::activity(true) {
             draw_progress_ring(canvas, cx, cy, size, 2.2, item.progress, ink, track);
             if item.run_phase == Some(RunPhase::Paused) { draw_icon_pause(canvas, cx, cy, size * 0.42, ink); }
@@ -4386,6 +4406,11 @@ impl IslandView {
         }
         let y = lerp(cy, rect.top + if lines == 1 { 41.0 } else { 59.0 }, peek);
         let summary = seats::summary(item);
+        if item.kind == ActivityKind::Download && peek > 0.45 && !item.details.is_empty() && !item.unavailable {
+            self.assets.fonts.draw_text_centered_y(canvas, &item.details, x, y, w,
+                &design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)));
+            return;
+        }
         if let Some((old, time)) = self.compact_effects.get(&item.id).and_then(|motion| motion.label.as_ref()) {
             let row = Rect::from_xywh(x, y - 10.0, w, 20.0);
             LabelSwap::paint(canvas, row, *time,
@@ -4475,11 +4500,11 @@ impl IslandView {
                 let restore = ClickTarget::SetActivityHidden(item.id.clone(), item.epoch, false);
                 let action = Rect::from_xywh(row.right - 83.0, row.top + 7.0, 72.0, 26.0);
                 if self.hovered.as_ref() == Some(&open) { theme::draw_surface(canvas, row, 10.0, SurfaceRole::HoverSurface); }
-                let title = if item.kind == ActivityKind::Download { "下载" } else { &item.title };
+                let title = &item.title;
                 let status = if item.unavailable { "来源暂不可用" } else { &item.summary };
                 let end = if hidden { action.left - 6.0 } else { row.right - 14.0 };
                 let first = (end - row.left) * 0.59;
-                let title_inset = if item.kind == ActivityKind::FocusTimer {
+                let title_inset = if matches!(item.kind, ActivityKind::FocusTimer | ActivityKind::Download) {
                     self.draw_run_icon(canvas, item, row.left + 18.0, row.center_y(), 20.0);
                     34.0
                 } else { 10.0 };
@@ -7174,15 +7199,8 @@ impl IslandView {
         let snap = downloads.snapshot();
         let pad = 16.0;
 
-        // 顶部来源筛选胶囊条（液态模式下自动启用流动放大玻璃滑块）
-        let filters = [
-            ("all", "全部"),
-            ("edge", "Edge"),
-            ("chrome", "Chrome"),
-            ("quark", "夸克"),
-            ("steam", "Steam"),
-        ];
-        let mut fx = rect.left + pad;
+        let filters = [("all", "全部"), ("web", "浏览器"), ("idm", "IDM"), ("shell", "文件")];
+        let mut fx = rect.left + pad + 2.0;
         let fy = rect.top + 14.0;
         let mut filter_rects = Vec::with_capacity(filters.len());
         for (_, label) in filters {
@@ -7190,16 +7208,17 @@ impl IslandView {
             filter_rects.push(Rect::from_xywh(fx, fy, tw, 26.0));
             fx += tw + 4.0;
         }
-        let sel_idx = filters.iter().position(|(k, _)| *k == self.download_filter).unwrap_or(0);
+        let sel_idx = filters.iter().position(|(k, _)| *k == self.download_filter);
         let bar_r = Rect::from_xywh(
             rect.left + pad - 2.0,
             fy - 2.0,
             (fx - 4.0) - (rect.left + pad) + 4.0,
             30.0,
         );
-        let pose = if interactive && self.liquid.enabled() {
+        theme::draw_surface(canvas, bar_r, 15.0, SurfaceRole::ControlWell);
+        let pose = if interactive && self.liquid.enabled() && sel_idx.is_some() {
             let boxes = filter_rects.iter().copied().map(control_geometry).collect();
-            self.liquid.tabs("download.filter", boxes, bar_r, sel_idx, true)
+            self.liquid.tabs("download.filter", boxes, bar_r, sel_idx.unwrap_or(0), true)
         } else {
             None
         };
@@ -7227,7 +7246,7 @@ impl IslandView {
         } else {
             for (i, (key, label)) in filters.iter().enumerate() {
                 let fr = filter_rects[i];
-                let active = i == sel_idx;
+                let active = Some(i) == sel_idx;
                 let tgt = ClickTarget::DownloadFilter((*key).into());
                 let hov = self.hovered == Some(tgt.clone());
                 if active || hov {
@@ -7249,7 +7268,7 @@ impl IslandView {
         }
 
         // 右上角打开对应管理器按钮
-        if self.download_filter != "all" {
+        if sel_idx.is_none() {
             let mgr_r = Rect::from_xywh(rect.right - pad - 68.0, fy, 68.0, 26.0);
             let tgt = ClickTarget::DownloadOpenManager(self.download_filter.clone());
             self.draw_frameless_btn(
@@ -7262,12 +7281,22 @@ impl IslandView {
             if interactive {
                 self.register_btn(mgr_r, 13.0, tgt);
             }
+        } else {
+            let count = snap.tasks.iter().filter(|task| task.active()).count();
+            let text = if count > 0 { format!("{count} 项进行中") } else { "最近任务".into() };
+            fonts.draw_text_centered_y(canvas, &text, fx + 4.0, fy + 13.0, (rect.right - fx - 26.0).max(1.0),
+                &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
         }
 
         let filtered: Vec<_> = snap
             .tasks
             .iter()
-            .filter(|t| self.download_filter == "all" || t.source == self.download_filter)
+            .filter(|t| match self.download_filter.as_str() {
+                "all" => true,
+                "web" => matches!(t.source.as_str(), "edge" | "chrome" | "browser" | "firefox"),
+                "shell" => t.file_op(),
+                source => t.source == source,
+            })
             .collect();
 
         let top = fy + 38.0;
@@ -7279,7 +7308,7 @@ impl IslandView {
         if filtered.is_empty() {
             fonts.draw_text_centered_y(
                 canvas,
-                "暂无活跃下载任务",
+                "暂无相关任务",
                 rect.left + pad,
                 rect.center_y() + 12.0,
                 rect.width() - pad * 2.0,
@@ -7302,12 +7331,10 @@ impl IslandView {
                     self.register_context_row(hit, ClickTarget::DownloadTaskReveal(task.source.clone(), task.id.clone()));
                 }
             }
-            theme::draw_surface(canvas, row, 16.0, SurfaceRole::GroupCard);
+            theme::draw_surface(canvas, row, 18.0, SurfaceRole::GroupCard);
 
-            let pct = if task.total > 0 {
+            let pct = if task.state == "complete" { 1.0 } else if task.total > 0 {
                 (task.received as f32 / task.total as f32).clamp(0.0, 1.0)
-            } else if task.state == "complete" {
-                1.0
             } else {
                 0.0
             };
@@ -7315,10 +7342,17 @@ impl IslandView {
                 "complete" => theme::accent(AccentRole::Green),
                 "error" => theme::accent(AccentRole::Red),
                 "paused" => theme::accent(AccentRole::Orange),
-                _ => theme::accent(AccentRole::Cyan),
+                _ => theme::accent(AccentRole::Blue),
             };
 
             let src_tag = DownloadStore::source_label(&task.source);
+            let icon_x = row.left + 26.0;
+            let icon_y = row.center_y() - 3.0;
+            let circle = Rect::from_xywh(icon_x - 15.0, icon_y - 15.0, 30.0, 30.0);
+            draw_surface(canvas, circle, 15.0, theme::opacity(accent, 0.13), 0.0);
+            if task.state == "complete" { draw_icon_check(canvas, icon_x, icon_y, 15.0, accent); }
+            else if task.state == "paused" { draw_icon_pause(canvas, icon_x, icon_y, 13.0, accent); }
+            else { Self::transfer_icon(canvas, src_tag, icon_x, icon_y, 15.0, accent); }
             let mut right_cursor = row.right - 10.0;
 
             // 仅在扩展声明了能力时绘制真实控制按钮
@@ -7349,21 +7383,18 @@ impl IslandView {
                 right_cursor = br.left - 4.0;
             }
 
-            let name_w = (right_cursor - row.left - 14.0).max(120.0);
+            let name_w = (right_cursor - row.left - 55.0).max(1.0);
             fonts.draw_text(
                 canvas,
                 &task.name,
-                row.left + 12.0,
-                row.top + 10.0,
+                row.left + 51.0,
+                row.top + 8.0,
                 name_w,
                 &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)),
             );
 
-            let speed_txt = task
-                .bytes_per_second
-                .map(DownloadStore::format_speed)
-                .unwrap_or_default();
-            let size_txt = if task.total > 0 {
+            let speed_txt = task.speed_eta();
+            let size_txt = if task.total > 0 && task.state != "complete" {
                 format!(
                     "{} / {}",
                     DownloadStore::format_bytes(task.received),
@@ -7372,12 +7403,15 @@ impl IslandView {
             } else {
                 DownloadStore::format_bytes(task.received)
             };
-            let meta = if !speed_txt.is_empty() && task.state == "running" {
-                format!("{src_tag} · {size_txt} · {speed_txt}")
+            let meta = if task.unavailable {
+                format!("{src_tag} · 来源暂不可用")
+            } else if task.file_op() {
+                if speed_txt.is_empty() { format!("资源管理器 · {src_tag}") } else { format!("{src_tag} · {speed_txt}") }
+            } else if !speed_txt.is_empty() && task.state == "running" {
+                if task.total == 0 { format!("{src_tag} · {size_txt} · {speed_txt}") }
+                else { format!("{src_tag} · {speed_txt}") }
             } else if task.state == "complete" {
-                format!("{src_tag} · 已完成 · {size_txt}")
-            } else if task.state == "paused" {
-                format!("{src_tag} · 已暂停 · {size_txt}")
+                if task.received == 0 { src_tag.to_string() } else { format!("{src_tag} · {size_txt}") }
             } else if task.state == "error" {
                 format!("{src_tag} · {}", task.error.as_deref().unwrap_or("下载失败"))
             } else {
@@ -7386,21 +7420,31 @@ impl IslandView {
             fonts.draw_text(
                 canvas,
                 &meta,
-                row.left + 12.0,
-                row.top + 30.0,
-                row.width() - 68.0,
+                row.left + 51.0,
+                row.top + 29.0,
+                row.width() - 124.0,
                 &design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)),
             );
+            let status = match task.state.as_str() {
+                _ if task.unavailable => "离线".into(),
+                "complete" => "已完成".into(),
+                "error" => "失败".into(),
+                "cancelled" => "已取消".into(),
+                "stopped" => "已结束".into(),
+                "paused" => "已暂停".into(),
+                _ if task.total == 0 => "进行中".into(),
+                _ => format!("{}%", (pct * 100.0).floor() as u32),
+            };
             fonts.draw_text(
                 canvas,
-                &format!("{}%", (pct * 100.0).round() as u32),
-                row.right - 56.0,
+                &status,
+                row.right - 68.0,
                 row.top + 29.0,
-                44.0,
+                54.0,
                 &design_ctx.text(TextScale::SmallReading, TextInk::Color(accent)).align(TextAlign::Right),
             );
 
-            let track = Rect::from_xywh(row.left + 12.0, row.bottom - 11.0, row.width() - 24.0, 4.0);
+            let track = Rect::from_xywh(row.left + 51.0, row.bottom - 11.0, row.width() - 65.0, 4.0);
             theme::draw_surface(canvas, track, 2.0, SurfaceRole::Track);
             if pct > 0.005 {
                 draw_surface(

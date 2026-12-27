@@ -33,12 +33,13 @@ New-Item -ItemType Directory -Path $bundle | Out-Null
 Expand-Archive -LiteralPath $PythonZip -DestinationPath "$bundle/runtime"
 Copy-Item runtime/python313._pth "$bundle/runtime" -Force
 Copy-Item "$target/release/Ciallo.exe", 'reader_runtime.py','LICENSE','README.md','THIRD_PARTY_NOTICES.md','distribution/USER_PLUGINS.md' -Destination $bundle
-foreach ($name in 'device-battery','netease-lyrics','qqmusic-lyrics','codex-quota') {
+foreach ($name in 'device-battery','netease-lyrics','qqmusic-lyrics','codex-quota','download-activity') {
     $dest = Join-Path $bundle "builtin-plugins/$name"
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
     Get-ChildItem "builtin-plugins/$name" -File | Where-Object Extension -in '.py','.txt' | Copy-Item -Destination $dest
 }
 Copy-Item builtin-plugins/qqmusic-lyrics/reader "$bundle/builtin-plugins/qqmusic-lyrics/" -Recurse
+Copy-Item builtin-plugins/download-activity/browser-extension "$bundle/builtin-plugins/download-activity/" -Recurse
 Copy-Item "$target/release/bluetooth-battery-reader.exe" "$bundle/builtin-plugins/device-battery/"
 Copy-Item "$target/release/netease-lyrics-reader.exe" "$bundle/builtin-plugins/netease-lyrics/"
 New-Item -ItemType Directory -Path "$bundle/Licenses" | Out-Null

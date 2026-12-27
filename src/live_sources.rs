@@ -34,11 +34,17 @@ pub struct DeviceEntry {
     pub transport: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusRound {
+    pub number: u32,
+    pub minutes: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveTimer {
     pub run: u64,
     pub label: String,
-    pub is_pomodoro: bool,
+    pub(crate) focus: Option<FocusRound>,
     pub is_break: bool,
     pub total_s: f32,
     pub remaining_s: f32,
@@ -54,15 +60,48 @@ pub(crate) fn timer_readout(seconds: u32) -> String {
     }
 }
 
+pub(crate) fn timer_duration(s: u32) -> String {
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, sec) => format!("{sec} 秒"),
+        (0, min, 0) => format!("{min} 分钟"),
+        (0, min, sec) => format!("{min} 分 {sec} 秒"),
+        (h, 0, 0) => format!("{h} 小时"),
+        (h, min, 0) => format!("{h} 小时 {min} 分"),
+        _ => timer_readout(s),
+    }
+}
+
 impl ActiveTimer {
     pub fn time_text(&self) -> String { timer_readout(self.remaining_s as u32) }
 
     pub fn phase_label(&self) -> &'static str {
-        if self.finished { "已完成" }
-        else if self.paused { "已暂停" }
-        else if self.is_break { "休息中" }
-        else if self.is_pomodoro { "专注中" }
-        else { "计时中" }
+        match (self.finished, self.paused, self.is_break, self.focus.is_some()) {
+            (true, _, true, _) => "休息结束",
+            (true, _, _, true) => "专注完成",
+            (true, _, _, _) => "已结束",
+            (_, true, true, _) => "休息暂停",
+            (_, true, _, _) => "已暂停",
+            (_, _, true, _) => "休息中",
+            (_, _, _, true) => "专注中",
+            _ => "计时中",
+        }
+    }
+
+    pub(crate) fn can_skip_break(&self) -> bool {
+        self.focus.is_some() && ((self.finished && !self.is_break) || (self.is_break && !self.finished))
+    }
+
+    pub(crate) fn display_time(&self) -> String {
+        if self.finished { timer_readout(self.total_s as u32) } else { self.time_text() }
+    }
+
+    pub(crate) fn can_extend(&self, seconds: u32) -> bool {
+        self.focus.is_none() && !self.finished && seconds > 0
+            && seconds <= crate::config::timer::MAX_SECONDS.saturating_sub(self.total_s as u32)
+    }
+
+    pub(crate) fn ring_fraction(&self) -> f32 {
+        if self.finished { 1.0 } else { (self.remaining_s / self.total_s.max(1.0)).clamp(0.0, 1.0) }
     }
 }
 
@@ -313,14 +352,15 @@ impl LiveSources {
         if pomodoro { &mut self.pomodoro } else { &mut self.timer }
     }
 
-    fn start_timer(&mut self, seconds: u32, label: String, is_pomodoro: bool, is_break: bool) {
+    fn start_timer(&mut self, seconds: u32, label: String, focus: Option<FocusRound>, is_break: bool) {
+        let is_pomodoro = focus.is_some();
         let run = self.next_timer_run;
         self.next_timer_run = run.wrapping_add(1).max(1);
         self.timer_seconds_left[usize::from(is_pomodoro)] = f64::from(seconds);
         *self.timer_slot(is_pomodoro) = Some(ActiveTimer {
             run,
             label,
-            is_pomodoro,
+            focus,
             is_break,
             total_s: seconds as f32,
             remaining_s: seconds as f32,
@@ -330,19 +370,39 @@ impl LiveSources {
     }
 
     pub fn start_pomodoro(&mut self, minutes: u32) {
-        let minutes = minutes.max(1);
-        self.start_timer(minutes.saturating_mul(60), format!("专注 · {minutes} 分钟"), true, false);
+        let minutes = minutes.clamp(1, crate::config::timer::MAX_SECONDS / 60);
+        self.start_focus_round(FocusRound { number: 1, minutes });
+    }
+
+    fn start_focus_round(&mut self, round: FocusRound) {
+        let label = format!("第 {} 轮专注 · {} 分钟", round.number, round.minutes);
+        self.start_timer(round.minutes * 60, label, Some(round), false);
     }
 
     pub fn start_break(&mut self, minutes: u32) {
-        if self.pomodoro.as_ref().is_some_and(|timer| timer.finished && !timer.is_break) {
-            let minutes = minutes.max(1);
-            self.start_timer(minutes.saturating_mul(60), format!("休息 · {minutes} 分钟"), true, true);
+        let Some(t) = self.pomodoro.as_ref().filter(|t| t.finished && !t.is_break) else { return };
+        let minutes = minutes.clamp(1, crate::config::timer::MAX_SECONDS / 60);
+        self.start_timer(minutes * 60, format!("休息 · {minutes} 分钟"), t.focus, true);
+    }
+
+    pub(crate) fn next_focus_round(&mut self) {
+        let Some(t) = self.pomodoro.as_ref().filter(|t| t.finished || t.is_break) else { return };
+        if let Some(mut round) = t.focus {
+            round.number = round.number.saturating_add(1);
+            self.start_focus_round(round);
         }
     }
 
     pub fn start_countdown(&mut self, secs: u32, label: impl Into<String>) {
-        self.start_timer(secs.max(10), label.into(), false, false);
+        self.start_timer(secs.clamp(10, crate::config::timer::MAX_SECONDS), label.into(), None, false);
+    }
+
+    pub(crate) fn extend_countdown(&mut self, run: u64, seconds: u32) {
+        let Some(t) = self.timer.as_mut().filter(|t| t.run == run && t.can_extend(seconds)) else { return };
+        // Keep both the fractional time and elapsed animation phase, even while paused.
+        self.timer_seconds_left[0] += f64::from(seconds);
+        t.total_s += seconds as f32;
+        t.remaining_s = self.timer_seconds_left[0].ceil() as f32;
     }
 
     pub fn toggle_timer_pause_for(&mut self, pomodoro: bool) {

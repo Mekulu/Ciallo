@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use serde_json::Value;
 
 pub(crate) mod glass_file;
+pub(crate) mod timer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -759,6 +760,10 @@ pub struct AppConfig {
     pub shortcuts: crate::shortcuts::Settings,
 
     // 通知开关
+    #[serde(default = "default_true")]
+    pub track_downloads: bool,
+    #[serde(default = "default_true")]
+    pub track_file_operations: bool,
     #[serde(default)]
     pub qq_notifications: bool,
     #[serde(default)]
@@ -1768,6 +1773,8 @@ impl Default for AppConfig {
             look: true,
             x: None,
             y: None,
+            track_downloads: true,
+            track_file_operations: true,
             qq_notifications: false,
             wechat_notifications: false,
             tasklet_enabled: true,

@@ -17,6 +17,7 @@ mod clipboard_store;
 mod config;
 mod design;
 mod download_store;
+mod transfers;
 mod file_drop;
 mod translation;
 mod file_shelf_store;
@@ -116,6 +117,7 @@ struct AppHost {
     hub: AgentHub,
     original_agent_progress: agent_progress::OriginalProgress,
     downloads: DownloadStore,
+    transfers: Option<transfers::Monitor>,
     server: LocalServerHandle,
     sysmon: SystemMonitor,
     island: IslandView,
@@ -177,6 +179,7 @@ impl AppHost {
             }
         }
         let downloads = DownloadStore::new();
+        let transfers = start_http.then(|| transfers::Monitor::start(&store.paths.program_dir, &store.cfg, &downloads));
         let server = if start_http {
             local_server::start(port, hub.clone(), downloads.clone(), hw.clone())
         } else {
@@ -236,6 +239,7 @@ impl AppHost {
             hub,
             original_agent_progress,
             downloads,
+            transfers,
             server,
             sysmon,
             island,
@@ -716,13 +720,15 @@ impl DualHost for AppHost {
             .into_iter().find_map(|(focus, id)| self.island.viewing_timer(focus).then_some(id));
         self.sources.sync_timer(&self.live, &mut self.engine, &self.store.cfg, dt, viewing_timer,
             self.island.pinned_timer(&self.store.cfg));
+        let suppressed = (self.store.cfg.hide_in_fullscreen && self.sysmon.is_fullscreen)
+            || self.store.cfg.dnd;
+        let has_special_banner = self.links.banner.is_some() || self.mail.active_otp.is_some();
+        if let Some(monitor) = &self.transfers { monitor.configure(&self.store.cfg); }
+        self.sources.transfer_policy(&self.store.cfg, busy || has_special_banner, suppressed);
         self.sources.sync_agent_and_downloads(&self.hub, &self.quota.usage.receipt_rounds, &self.downloads, &mut self.engine, dt,
             self.island.viewing(IslandMode::DownloadCard));
         self.sources
             .sync_hardware_warnings(&self.hw_snap, &mut self.engine);
-        let suppressed = (self.store.cfg.hide_in_fullscreen && self.sysmon.is_fullscreen)
-            || self.store.cfg.dnd;
-        let has_special_banner = self.links.banner.is_some() || self.mail.active_otp.is_some();
         self.sources.sync_feedback(&mut self.engine);
         self.sources.sync_messages(&mut self.engine, &self.store.cfg);
         self.sources.sync_mail(&mut self.engine, &mut self.mail, &self.store.cfg);
@@ -947,6 +953,7 @@ fn main() {
     let is_preview = args.len() >= 3 && args[1] == "--preview";
     let foundation_preview = args.len() >= 3 && args[1] == "--foundation-preview";
     let group_preview = args.len() >= 3 && args[1] == "--archipelago-preview";
+    let transfers_preview = args.len() >= 3 && args[1] == "--transfers-preview";
     let drawer_preview = args.len() >= 3 && args[1] == "--drawer-preview";
     let agent_preview = args.len() >= 3 && args[1] == "--agent-preview";
     let monitor_preview = args.len() >= 3 && args[1] == "--token-monitor-preview";
@@ -960,7 +967,7 @@ fn main() {
     let general_preview = args.len() >= 3 && args[1] == "--general-preview";
     let pet_preview = args.len() >= 3 && args[1] == "--pet-preview";
     let todo_preview = args.len() >= 3 && args[1] == "--todo-preview";
-    let preview_only = is_preview || foundation_preview || group_preview || drawer_preview
+    let preview_only = is_preview || foundation_preview || group_preview || drawer_preview || transfers_preview
         || agent_preview || feature_preview || monitor_preview || notifications_preview
         || mail_preview || power_weather_preview || performance_preview || weather_location_preview
         || greeting_preview || general_preview || pet_preview || todo_preview;
@@ -990,6 +997,14 @@ fn main() {
         return;
     }
     let mut host = AppHost::new(!preview_only);
+    if transfers_preview {
+        let out = Path::new(&args[2]);
+        if let Err(error) = preview::export_transfers(&mut host, out) {
+            let _ = std::fs::write(out.join("preview-error.txt"), error.to_string());
+            std::process::exit(1);
+        }
+        return;
+    }
     host.instance = instance;
     if pet_preview {
         preview::export_pet(&mut host, Path::new(&args[2])).expect("save desktop pet previews");

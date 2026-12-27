@@ -1,3 +1,4 @@
+mod transfers;
 use crate::activity_engine::ActivityTone;
 use crate::activity_engine::{
     ActivityEngine, ActivityItem, ActivityKind, AgentReceipt, NoticePayload, Presentation, Priority, RunPhase, SideSlot, TodoDueEntry,
@@ -43,14 +44,13 @@ pub struct ActivitySourcesBridge {
     todo_baseline_ready: bool,
     todo_list_revision: Option<u64>,
     timers: [TimerActivity; 2],
-    download_result: ResultHold,
-    download_run: HashSet<(String, String, String)>,
-    download_epoch: Option<u64>,
+    transfers: transfers::Transfers,
 }
 
 #[derive(Default)]
 struct TimerActivity {
     run: Option<u64>,
+    total_seconds: u32,
     epoch: u64,
     result: ResultHold,
     reminder_sent: bool,
@@ -84,9 +84,7 @@ impl ActivitySourcesBridge {
             todo_baseline_ready: false,
             todo_list_revision: None,
             timers: Default::default(),
-            download_result: ResultHold::default(),
-            download_run: HashSet::new(),
-            download_epoch: None,
+            transfers: Default::default(),
         }
     }
 
@@ -309,11 +307,15 @@ impl ActivitySourcesBridge {
             }
             let accent = if pomodoro { ActivityTone::Warning } else { ActivityTone::Info }.marker();
             if timer.finished && !state.reminder_sent && reminder_available {
-                let (title, summary) = if timer.is_break { ("休息结束", "可以开始下一轮专注") }
-                    else if pomodoro { ("专注完成", "可以开始休息") }
-                    else { ("倒计时结束", timer.label.as_str()) };
+                let duration = crate::live_sources::timer_duration(timer.total_s as u32);
+                let (title, summary) = match timer.focus {
+                    Some(round) if timer.is_break => ("休息结束", format!("下轮专注 {} 分钟", round.minutes)),
+                    Some(round) => ("专注完成", format!("第 {} 轮 · {duration}", round.number)),
+                    None if timer.label == "倒计时" => ("倒计时结束", format!("已计时 {duration}")),
+                    None => ("倒计时结束", format!("{} · {duration}", timer.label)),
+                };
                 notice(engine, done_id, ActivityKind::FocusTimer, Priority::P1, Presentation::Brief,
-                    title.into(), summary.into(), String::new(), accent, None, 3.0);
+                    title.into(), summary, String::new(), accent, None, 3.0);
                 state.reminder_sent = true;
                 reminder_available = false;
             }
@@ -327,7 +329,9 @@ impl ActivitySourcesBridge {
             let phase = if timer.finished { RunPhase::Complete } else if timer.paused { RunPhase::Paused } else { RunPhase::Running };
             let progress = Some((timer.remaining_s / timer.total_s).clamp(0.0, 1.0));
             if engine.get(id).is_some_and(|item| item.epoch == state.epoch && item.run_phase == Some(phase)
-                && item.progress == progress) { continue; }
+                && item.progress == progress && state.total_seconds == timer.total_s as u32) { continue; }
+            // An immediate extension can change the label while both progress fractions are still 1.
+            state.total_seconds = timer.total_s as u32;
             engine.upsert(ActivityItem {
                 payload: Default::default(), run_phase: Some(phase), id: id.into(), epoch: state.epoch,
                 kind: ActivityKind::FocusTimer, priority: Priority::P2,
@@ -576,6 +580,14 @@ impl ActivitySourcesBridge {
     }
 
     /// 同步 M4 Agent 审批 / 完成通知与实时下载汇总到群岛活动状态机
+    pub fn transfer_policy(&mut self, cfg: &AppConfig, busy: bool, suppressed: bool) {
+        self.transfers.busy = busy;
+        self.transfers.muted = suppressed;
+        self.transfers.private = !cfg.detailed;
+        self.transfers.skip_files = !cfg.track_file_operations;
+        self.transfers.skip_downloads = !cfg.track_downloads;
+    }
+
     pub fn sync_agent_and_downloads(
         &mut self,
         hub: &AgentHub,
@@ -653,91 +665,7 @@ impl ActivitySourcesBridge {
         results.sort_by(|a, b| (b.accent == ActivityTone::Error.marker(), b.epoch, &b.id).cmp(&(a.accent == ActivityTone::Error.marker(), a.epoch, &a.id)));
         sync_agent_results(results, engine);
 
-        // 3. 实时下载汇总（左侧进行中侧岛，点击进入独立下载汇总面板）
-        let dl = downloads.snapshot();
-        let ongoing: Vec<_> = dl
-            .tasks
-            .iter()
-            .filter(|t| t.state == "running" || t.state == "paused")
-            .collect();
-        let errors: Vec<_> = dl.tasks.iter().filter(|t| t.state == "error").collect();
-        const ID: &str = "activity:downloads";
-        if !ongoing.is_empty() {
-            let active: HashSet<_> = ongoing.iter().map(|task| (task.source.clone(), task.id.clone(), task.started_at.clone())).collect();
-            if self.download_result.remaining.is_some() || (!self.download_run.is_empty() && self.download_run.is_disjoint(&active)) {
-                self.download_result = ResultHold::default();
-                self.download_epoch = None;
-                engine.remove_ended(ID);
-            }
-            self.download_run = active;
-        }
-        let complete = ongoing.is_empty() && errors.is_empty() && (self.download_result.remaining.is_some()
-            || (!self.download_run.is_empty() && self.download_run.iter().all(|(source,id,started)| {
-                dl.tasks.iter().any(|task| &task.source == source && &task.id == id && &task.started_at == started
-                    && task.state == "complete" && !task.unavailable)
-            })));
-        if complete && !self.download_result.keep(dt, viewing) {
-            engine.remove_ended(ID);
-            return;
-        }
-        if !complete && ongoing.is_empty() && errors.is_empty() {
-            engine.remove(ID);
-        } else {
-            let paused = !ongoing.is_empty() && ongoing.iter().all(|t| t.state == "paused");
-            let known = !ongoing.is_empty() && ongoing.iter().all(|t| t.total > 0);
-            let total_b: u64 = ongoing.iter().map(|t| t.total).sum();
-            let recv_b: u64 = ongoing.iter().map(|t| t.received.min(t.total)).sum();
-            let prog = if known && total_b > 0 {
-                Some((recv_b as f32 / total_b as f32).clamp(0.0, 1.0))
-            } else {
-                None
-            };
-            let phase = if complete { RunPhase::Complete } else if paused { RunPhase::Paused }
-                else if ongoing.is_empty() { RunPhase::Failed } else { RunPhase::Running };
-            let summary = if complete { "已完成".into() } else if !ongoing.is_empty() {
-                if paused {
-                    "已暂停".into()
-                } else if let Some(p) = prog {
-                    format!("{}%", (p * 100.0).floor() as u32)
-                } else {
-                    format!("{}项", ongoing.len())
-                }
-            } else {
-                format!("{}项失败", errors.len())
-            };
-            let ep = *self.download_epoch.get_or_insert_with(|| engine.next_epoch_id());
-            engine.upsert(ActivityItem {
-                payload: Default::default(), run_phase: Some(phase),
-                id: ID.into(),
-                epoch: ep,
-                kind: ActivityKind::Download,
-                priority: if !errors.is_empty() {
-                    Priority::P1
-                } else {
-                    Priority::P2
-                },
-                presentation: if !ongoing.is_empty() || complete {
-                    Presentation::Ongoing
-                } else {
-                    Presentation::Pending
-                },
-                side: SideSlot::Left,
-                title: "下载".into(),
-                summary,
-                details: format!("{} 项下载任务", dl.tasks.len()),
-                accent: if complete { ActivityTone::Charging.marker() } else if !errors.is_empty() {
-                    ActivityTone::Error.marker()
-                } else {
-                    ActivityTone::Transfer.marker()
-                },
-                progress: if complete { Some(1.0) } else { prog },
-                duration_s: 3.0,
-                unavailable: dl.sources.iter().all(|s| !s.available),
-                acknowledged: false,
-                hidden_manual: false,
-                created_at: Instant::now(),
-            });
-        }
+        self.transfers.sync(downloads, engine, dt, viewing);
     }
 
     /// 同步真实硬件 P0 告警（严格依赖 NVMe SMART 严重警告位或设备真实临界温度阈值，绝不从普通占用推断）
@@ -926,6 +854,27 @@ mod tests {
         live.advance_timers(90.0);
         live.start_break(5);
         assert!(live.timer_for(true).unwrap().finished);
+    }
+
+    #[test]
+    fn extending_before_the_first_tick_refreshes_the_same_seat_and_completion() {
+        let paths = crate::config::DataPaths::for_program(std::env::temp_dir(), None);
+        let mut live = LiveSources::new(&paths, false, "", "", "invalid");
+        let mut cfg = AppConfig::default();
+        cfg.plugins.get_mut("countdown").unwrap().on = true;
+        let mut engine = ActivityEngine::new();
+        let mut bridge = ActivitySourcesBridge::new();
+        live.start_countdown(60, "倒计时");
+        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, None);
+        let epoch = engine.get("activity:timer").unwrap().epoch;
+        live.extend_countdown(live.timer_for(false).unwrap().run, 60);
+        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, None);
+        let seat = engine.get("activity:timer").unwrap();
+        assert_eq!(seat.epoch, epoch);
+        assert_eq!(seat.summary, "02:00");
+        live.advance_timers(120.0);
+        bridge.sync_timer(&live, &mut engine, &cfg, 120.0, None, None);
+        assert_eq!(engine.get(COUNTDOWN_DONE_ID).unwrap().summary, "已计时 2 分钟");
     }
 
     #[test]
@@ -1217,13 +1166,117 @@ mod tests {
     }
 
     #[test]
+    fn browser_can_supply_total_and_identity_late_without_losing_the_seat() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let store = DownloadStore::new();
+        let hub = AgentHub::new(0);
+        let report = |src: &str, state: &str, total: u64| {
+            let rows = if state.is_empty() { serde_json::json!([]) } else {
+                serde_json::json!([{"id": src,"state":state,"path":"E:/Test.bin","name":"Test.bin",
+                                    "received":1048576,"total":total}])
+            };
+            store.ingest(&serde_json::json!({"source":src,"tasks":rows}), true).unwrap();
+        };
+        report("browser", "running", 0);
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 1.3, false);
+        let first = engine.get("activity:downloads").unwrap();
+        let epoch = first.epoch;
+        assert_eq!(first.summary, DownloadStore::format_bytes(1048576));
+        report("browser", "", 0);
+        report("edge", "running", 2097152);
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 0.1, false);
+        let known = engine.get("activity:downloads").unwrap();
+        assert_eq!(known.epoch, epoch);
+        assert_eq!(known.progress, Some(0.5));
+    }
+
+    #[test]
+    fn transfer_waits_for_main_island_to_be_free_and_respects_privacy() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let store = DownloadStore::new();
+        let hub = AgentHub::new(0);
+        let mut cfg = AppConfig::default();
+        cfg.detailed = false;
+        bridge.transfer_policy(&cfg, true, false);
+        download_sample(&store, Some("running"));
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 1.3, true);
+        assert!(!engine.get("activity:downloads").unwrap().title.contains("sample.zip"));
+        download_sample(&store, Some("complete"));
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 1.1, true);
+        engine.tick(0.01, true, false, false, false);
+        assert!(engine.active_banner.is_none());
+        bridge.transfer_policy(&cfg, false, false);
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 0.1, false);
+        engine.tick(0.01, false, false, false, false);
+        assert_eq!(engine.active_banner.as_ref().unwrap().title, "下载完成");
+    }
+
+    #[test]
+    fn transfers_short_download_skips_side_and_notifies_once() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let store = DownloadStore::new();
+        let hub = AgentHub::new(0);
+        download_sample(&store, Some("running"));
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 0.5, false);
+        assert!(engine.tick(0.01, false, false, false, false).left_visible.is_empty());
+        download_sample(&store, Some("complete"));
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 0.8, false);
+        assert!(engine.tick(0.01, false, false, false, false).left_visible.is_empty());
+        let banner = engine.active_banner.as_ref().unwrap();
+        assert_eq!(banner.title, "下载完成");
+        assert!(banner.summary.contains("sample.zip"));
+        engine.tick(9.0, false, false, false, false);
+        download_sample(&store, Some("complete"));
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 1.0, false);
+        engine.tick(0.01, false, false, false, false);
+        assert!(engine.active_banner.is_none());
+    }
+
+    #[test]
+    fn transfers_multi_source_keeps_progress_and_groups_fast_results() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let store = DownloadStore::new();
+        let hub = AgentHub::new(0);
+        download_sample(&store, Some("running"));
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 1.5, false);
+        assert_eq!(engine.tick(0.01, false, false, false, false).left_visible, ["activity:downloads"]);
+        for src in ["copy", "move", "delete", "idm", "firefox"] {
+            store.accept_feed(&json!({"source":src,"tasks":[{"id":"1","name":"a","state":"running"}]})).unwrap();
+            store.accept_feed(&json!({"source":src,"tasks":[{"id":"1","name":"a","state":"complete"}]})).unwrap();
+        }
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 0.8, false);
+        engine.tick(0.01, false, false, false, false);
+        assert_eq!(engine.get("activity:downloads").unwrap().progress, Some(0.25));
+        assert!(engine.active_banner.as_ref().unwrap().title.contains('5'));
+    }
+
+    #[test]
+    fn transfers_no_success_on_history_cancellation_or_disappearance() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let store = DownloadStore::new();
+        let hub = AgentHub::new(0);
+        for state in [Some("complete"), Some("running"), None, Some("running"), Some("cancelled")] {
+            download_sample(&store, state);
+            bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 1.3, false);
+            engine.tick(0.01, false, false, false, false);
+            assert!(engine.active_banner.is_none());
+        }
+        assert!(engine.get("activity:downloads").is_none());
+    }
+
+    #[test]
     fn download_completion_is_confirmed_by_the_same_source_and_run() {
         let mut bridge = ActivitySourcesBridge::new();
         let mut engine = ActivityEngine::new();
         let store = DownloadStore::new();
         let hub = AgentHub::new(0);
         download_sample(&store, Some("running"));
-        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 0.0, false);
+        bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 1.3, false);
         let first_run = engine.get("activity:downloads").unwrap().epoch;
         assert!(engine.set_hidden("activity:downloads", first_run, true));
         download_sample(&store, None);

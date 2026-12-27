@@ -241,6 +241,28 @@ impl IslandView {
         let fonts = &self.assets.fonts;
         let cy = rect.center_y();
         match banner.kind {
+            ActivityKind::Download => {
+                let failed = crate::activity_engine::signals_error(banner.accent);
+                let unconfirmed = banner.accent == crate::activity_engine::ActivityTone::Transfer.marker();
+                let ink = theme::accent(if failed { AccentRole::Red } else { AccentRole::Green });
+                let x = rect.left + 33.0;
+                if unconfirmed {
+                    Self::transfer_icon(canvas, "文件操作", x, cy, 22.0, theme::accent(AccentRole::Blue));
+                } else if failed {
+                    draw_notice_icon(canvas, "warning", x, cy, 25.0, ink);
+                } else {
+                    draw_progress_ring(canvas, x, cy, 28.0, 2.2, Some(1.0), ink, theme::opacity(ink, 0.16));
+                    draw_icon_check(canvas, x, cy, 14.0, ink);
+                }
+                let left = x + 26.0;
+                let width = rect.right - left - 24.0;
+                fonts.draw_text_centered_y(canvas, &banner.title, left, cy - if detailed { 9.0 } else { 0.0 }, width,
+                    &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
+                if detailed {
+                    fonts.draw_text_centered_y(canvas, &banner.summary, left, cy + 10.0, width,
+                        &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
+                }
+            }
             ActivityKind::TodoDue => {
                 let NoticePayload::Todos(rows) = &banner.payload else { return; };
                 let Some(row) = rows.iter().max_by_key(|row| (row.at_ms, row.priority)) else { return; };

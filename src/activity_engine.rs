@@ -68,6 +68,7 @@ pub enum RunPhase { Running, Paused, Complete, Failed }
 pub enum NoticePayload {
     #[default]
     None,
+    Transfer(&'static str),
     Device { kind: String, transport: String },
     Messages(Vec<crate::messenger::Message>),
     Mail(Vec<crate::mail_store::MailEntry>),
@@ -333,7 +334,7 @@ impl ActivityEngine {
                     self.todo_preview_epoch = Some(it.epoch);
                     self.todo_split_pending = false;
                 }
-                if it.presentation != Presentation::Warning {
+                if it.presentation != Presentation::Warning && !(it.kind == ActivityKind::Download && it.presentation == Presentation::Ongoing) {
                     self.recent_event_times.push(now);
                     if self.recent_event_times.len() >= 3 {
                         self.dense_suppressed = true;
@@ -343,7 +344,8 @@ impl ActivityEngine {
         }
 
         if self.sound && !suppressed {
-            let priority = self.items.iter().filter(|it| fresh_ids.contains(&it.id)).map(|it| it.priority).max();
+            let priority = self.items.iter().filter(|it| fresh_ids.contains(&it.id)
+                && !(it.kind == ActivityKind::Download && it.presentation == Presentation::Ongoing)).map(|it| it.priority).max();
             if let Some(priority) = priority { self.sounds.play(priority, now); }
         }
 
@@ -426,7 +428,7 @@ impl ActivityEngine {
                     remaining_s: if it.presentation == Presentation::Brief && !matches!(it.kind,
                         ActivityKind::Volume | ActivityKind::Brightness | ActivityKind::CapsLock
                         | ActivityKind::SystemPower | ActivityKind::DeviceBrief | ActivityKind::Network
-                        | ActivityKind::LowBattery | ActivityKind::DeviceLow | ActivityKind::FocusTimer) {
+                        | ActivityKind::LowBattery | ActivityKind::DeviceLow | ActivityKind::FocusTimer | ActivityKind::Download) {
                         self.hold.map_or(it.duration_s, |hold| if hold == 0 { f32::INFINITY } else { hold as f32 })
                     } else { it.duration_s },
                     will_split_to_side: it.kind == ActivityKind::TodoDue || (it.presentation != Presentation::Brief

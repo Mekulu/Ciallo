@@ -13,6 +13,9 @@ use std::{fs, io, path::Path};
 
 pub(super) fn export_drawer(app: &mut AppHost, out: &Path) -> io::Result<()> {
     fs::create_dir_all(out)?;
+    // Render the fixture even when another application currently owns the full screen.
+    app.store.cfg.hide_in_fullscreen = false;
+    app.store.cfg.dnd = false;
     for plugin in ["netease-lyrics", "local-lyrics"] {
         app.store.cfg.plugins.entry(plugin.into()).or_default().on = false;
     }
@@ -23,6 +26,7 @@ pub(super) fn export_drawer(app: &mut AppHost, out: &Path) -> io::Result<()> {
     app.store.cfg.plugins.entry("countdown".into()).or_default().on = true;
     app.live.start_countdown(45, "厨房倒计时");
     app.downloads.seed_preview_sample();
+    group_steps(app, 80);
     // Layout precedes hit registration during the entry animation.
     for _ in 0..60 {
         group_steps(app, 1);
@@ -117,13 +121,82 @@ fn click_at(app: &mut AppHost, x: f32, y: f32) {
     app.on_island_input(InputEvent::MouseUp(x, y));
 }
 
+pub(super) fn export_transfers(app: &mut AppHost, out: &Path) -> io::Result<()> {
+    use serde_json::json;
+    fs::create_dir_all(out)?;
+    app.store.cfg.multi_island = true;
+    app.store.cfg.dnd = false;
+    app.store.cfg.detailed = true;
+    app.store.cfg.hide_in_fullscreen = false;
+    app.store.cfg.sound = false;
+    app.store.cfg.island_width = "compact".into();
+    app.shelf.entries.clear();
+    app.live.music = Default::default();
+    let send = |app: &AppHost, src: &str, id: &str, name: &str, state: &str, received: u64, total: u64| {
+        app.downloads.ingest(&json!({"source":src,"tasks":[{"id":id,"name":name,"state":state,
+            "received":received,"total":total,"startedAt":id}]}), true).unwrap();
+    };
+    group_steps(app, 32);
+    send(app, "edge", "a", "海边日记 · 原片.zip", "running", 65_000_000, 100_000_000);
+    group_steps(app, 58);
+    require(app.island.side_rect("activity:downloads").is_none(), "short task should not occupy a side seat")?;
+    group_steps(app, 94);
+    let seat = app.island.side_rect("activity:downloads").ok_or_else(|| io::Error::other("missing side seat"))?;
+    show_group(app, out, "01-side.png", 78.0)?;
+    app.on_island_input(InputEvent::MouseMove(seat.center_x(), seat.center_y()));
+    group_steps(app, 32);
+    show_group(app, out, "02-peek.png", 102.0)?;
+    app.on_island_input(InputEvent::MouseLeave);
+    send(app, "copy", "b", "旅行照片", "running", 38, 100);
+    send(app, "idm", "c", "Ciallo-Windows-x64.zip", "running", 21_000_000, 58_000_000);
+    group_steps(app, 123);
+    let seat = app.island.side_rect("activity:downloads").unwrap();
+    click_group(app, seat);
+    group_steps(app, 46);
+    require(app.island.mode == IslandMode::DownloadCard, "side click must open the task panel")?;
+    show_group(app, out, "03-tasks.png", 310.0)?;
+    app.on_island_input(InputEvent::KeyEscape);
+    app.on_island_input(InputEvent::MouseLeave);
+    group_steps(app, 56);
+    send(app, "edge", "a", "海边日记 · 原片.zip", "complete", 100_000_000, 100_000_000);
+    send(app, "copy", "b", "旅行照片", "complete", 100, 100);
+    send(app, "idm", "c", "Ciallo-Windows-x64.zip", "complete", 58_000_000, 58_000_000);
+    group_steps(app, 84);
+    require(app.engine.active_banner.as_ref().is_some_and(|b| b.title.contains('3')), "expected one grouped result")?;
+    show_group(app, out, "04-merged.png", 98.0)?;
+    group_steps(app, 290);
+    send(app, "edge", "d", "行程清单.pdf", "complete", 8192, 8192);
+    group_steps(app, 84);
+    require(app.island.side_rect("activity:downloads").is_none() && app.engine.active_banner.is_some(),
+        "one-poll completion uses only the main island")?;
+    show_group(app, out, "05-instant.png", 98.0)?;
+    let banner = app.island.notification_preview_bounds();
+    click_at(app, banner.center_x(), banner.center_y());
+    group_steps(app, 45);
+    require(app.island.viewing(IslandMode::DownloadCard), "result opens recent tasks")?;
+    show_group(app, out, "06-result.png", 310.0)?;
+    app.on_island_input(InputEvent::KeyEscape);
+    app.on_island_input(InputEvent::MouseLeave);
+    group_steps(app, 60);
+    send(app, "delete", "e", "临时文件", "running", 94, 100);
+    group_steps(app, 136);
+    send(app, "delete", "e", "临时文件", "stopped", 94, 100);
+    group_steps(app, 84);
+    require(app.engine.active_banner.as_ref().is_some_and(|b| b.title == "删除进度已结束"),
+        "unconfirmed progress must not show a green completion")?;
+    show_group(app, out, "07-unconfirmed.png", 98.0)
+}
+
 pub(super) fn export_archipelago(app: &mut AppHost, out: &Path) -> io::Result<()> {
     fs::create_dir_all(out)?;
     app.store.cfg.multi_island = true;
+    app.store.cfg.hide_in_fullscreen = false;
+    app.store.cfg.dnd = false;
     app.store.cfg.plugins.entry("countdown".into()).or_default().on = true;
     app.live.start_countdown(24, "倒计时示例");
     app.downloads.seed_preview_sample();
-    app.tick(0.016, &[]);
+    // Wait for the short-task threshold and the subsequent seat rearrangement.
+    group_steps(app, 158);
     show_group(app, out, "01-seats.png", 88.0)?;
     let timer = app.island.side_rect("activity:timer").ok_or_else(|| io::Error::other("timer seat"))?;
     let download = app.island.side_rect("activity:downloads").ok_or_else(|| io::Error::other("download seat"))?;
@@ -181,10 +254,12 @@ pub(super) fn export_archipelago(app: &mut AppHost, out: &Path) -> io::Result<()
     show_group(app, out, "13-hover-returned.png", 100.0)?;
     let mut fresh = AppHost::new(false);
     fresh.store.cfg.multi_island = true;
+    fresh.store.cfg.hide_in_fullscreen = false;
     fresh.store.cfg.dnd = false;
     fresh.shelf.entries.clear();
     group_steps(&mut fresh, 16);
     fresh.downloads.seed_preview_sample();
+    group_steps(&mut fresh, 75);
     group_steps(&mut fresh, 20);
     require(fresh.island.splitting_side("activity:downloads"), "a new adjacent download uses the liquid split")?;
     show_group(&mut fresh, out, "14-download-split.png", 100.0)?;

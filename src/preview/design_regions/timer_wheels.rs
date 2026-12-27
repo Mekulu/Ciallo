@@ -28,19 +28,19 @@ pub(super) fn drag_wheel(
 }
 
 fn save_view(app: &mut AppHost, path: &Path, height: f32) -> io::Result<()> {
-    const WIDTH: f32 = 540.0;
+    let width = (app.island.notification_preview_bounds().width() + 80.0).max(450.0);
     const SCALE: f32 = 1.5;
     let material = app.store.cfg.shell_material();
     let options = app.store.cfg.liquid_shell;
     let mut draw = |canvas: &Canvas| {
-        canvas.translate(((WIDTH - ISLAND_CANVAS_W) * 0.5, 8.0));
+        canvas.translate(((width - ISLAND_CANVAS_W) * 0.5, 8.0));
         app.render_island(canvas, SCALE);
     };
     let png = if material.is_liquid() {
         crate::graphics::liquid_shell::liquidglass_tests::render_preview_with_options(
-            WIDTH, height, SCALE, options, [[198, 215, 232], [229, 218, 213]], draw)?
+            width, height, SCALE, options, [[198, 215, 232], [229, 218, 213]], draw)?
     } else {
-        capture_png(WIDTH, height, SCALE, |canvas| {
+        capture_png(width, height, SCALE, |canvas| {
             canvas.clear(colors::rgb(64, 78, 98));
             crate::graphics::surface::with_live_backdrop(material != ShellMaterial::Plain, || draw(canvas));
         })?
@@ -187,6 +187,124 @@ fn timer_wheels_drag_start_land_and_pause_in_each_material() -> io::Result<()> {
                 for _ in 0..65 { group_steps(&mut app, 3); frame(&mut app)?; }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn timer_shortcuts_and_rounds_work_with_real_hit_regions() -> io::Result<()> {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let profile = PrivateProfile(std::env::temp_dir().join(format!("ciallo-rounds-{}-{stamp}", std::process::id())));
+    fs::create_dir(&profile.0)?;
+    let paths = DataPaths::for_program(profile.0.clone(), Some(profile.0.join("profile")));
+    let mut app = AppHost::with_store(false, ConfigStore::load_from(paths));
+    for (id, plugin) in &mut app.store.cfg.plugins {
+        plugin.on = matches!(id.as_str(), "pomodoro" | "countdown");
+    }
+    app.store.cfg.capsule.members.clear();
+    app.store.cfg.capsule.set_mode(crate::config::POMODORO_WIDGET, "open");
+    app.store.cfg.capsule.set_mode(crate::config::COUNTDOWN_WIDGET, "open");
+    app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
+    app.store.cfg.liquid_shell.liquidglass_preset = Some(LiquidGlassPreset::ClearRim);
+    app.store.cfg.liquid_shell.liquidglass_appearance.ink = LiquidGlassInk::Dark;
+    app.store.cfg.sound = false;
+    app.store.cfg.hide_in_fullscreen = false;
+    app.sync_reduced_motion(true);
+    let width = app.store.main_island_width_dip();
+    let out = std::env::var_os("CIALLO_TIMER_PREVIEW").map(|dir| std::path::PathBuf::from(dir).join("rounds"));
+    let snapshot = |app: &mut AppHost, name: &str| -> io::Result<()> {
+        if let Some(dir) = &out {
+            fs::create_dir_all(dir)?;
+            let height = app.island.notification_preview_bounds().bottom + 26.0;
+            save_view(app, &dir.join(format!("{name}.png")), height)?;
+        }
+        Ok(())
+    };
+    let click = |app: &mut AppHost, focus, action| -> io::Result<()> {
+        let rect = hit(app, focus, action)?;
+        click_group(app, rect);
+        group_steps(app, 8);
+        Ok(())
+    };
+
+    app.island.select_tab(0);
+    app.island.snap_mode(IslandMode::Workspace, width);
+    group_steps(&mut app, 16);
+    snapshot(&mut app, "overview")?;
+    for focus in [true, false] {
+        let row = hit(&app, focus, "overview")?;
+        let quick = hit(&app, focus, "start")?;
+        assert!(quick.right + 24.0 <= row.right, "leave the row accessory outside the action");
+    }
+    click(&mut app, false, "start")?;
+    assert!(app.live.timer_for(false).is_some());
+    click(&mut app, false, "pause")?;
+    assert!(app.live.timer_for(false).unwrap().paused);
+    click(&mut app, true, "overview")?;
+    snapshot(&mut app, "focus-setup")?;
+    click(&mut app, true, "preset_35")?;
+    assert!(app.live.timer_for(true).is_none());
+    click(&mut app, true, "start")?;
+    assert_eq!(app.live.timer_for(true).unwrap().total_s, 2100.0);
+    app.live.advance_timers(473.0);
+    group_steps(&mut app, 2);
+    snapshot(&mut app, "focus-running")?;
+    app.live.advance_timers(2100.0);
+    group_steps(&mut app, 8);
+    snapshot(&mut app, "focus-complete")?;
+    click(&mut app, true, "break")?;
+    assert!(app.live.timer_for(true).unwrap().is_break);
+    snapshot(&mut app, "rest")?;
+    click(&mut app, true, "skip_break")?;
+    let focus = app.live.timer_for(true).unwrap();
+    assert_eq!(focus.focus.unwrap().number, 2);
+    assert_eq!(focus.total_s, 2100.0);
+
+    app.island.open_timer(false, width);
+    group_steps(&mut app, 16);
+    click(&mut app, false, "cancel")?;
+    snapshot(&mut app, "countdown-setup")?;
+    click(&mut app, false, "preset_5")?;
+    click(&mut app, false, "start")?;
+    click(&mut app, false, "extend_300")?;
+    assert_eq!(app.live.timer_for(false).unwrap().total_s, 600.0);
+    app.live.advance_timers(157.0);
+    group_steps(&mut app, 2);
+    snapshot(&mut app, "countdown-running")?;
+    click(&mut app, false, "pause")?;
+    let before = app.live.timer_for(false).unwrap().remaining_s;
+    click(&mut app, false, "extend_60")?;
+    let t = app.live.timer_for(false).unwrap();
+    assert!(t.paused);
+    assert_eq!(t.remaining_s, before + 60.0);
+    snapshot(&mut app, "countdown-paused")?;
+    click(&mut app, false, "resume")?;
+    app.live.advance_timers(660.0);
+    group_steps(&mut app, 8);
+    assert!(app.island.timer_preview_hit(false, "extend_60").is_none());
+    snapshot(&mut app, "countdown-complete")?;
+    click(&mut app, false, "repeat")?;
+    assert_eq!(app.live.timer_for(false).unwrap().total_s, 660.0);
+    app.on_island_input(InputEvent::KeyEscape);
+    group_steps(&mut app, 16);
+    app.island.snap_mode(IslandMode::Workspace, width);
+    group_steps(&mut app, 16);
+    snapshot(&mut app, "overview-running")?;
+    app.live.start_countdown(86_400, "倒计时");
+    app.island.open_timer(false, width);
+    group_steps(&mut app, 16);
+    assert!(app.island.timer_preview_hit(false, "extend_60").is_none());
+    snapshot(&mut app, "countdown-limit")?;
+    app.store.cfg.set_shell_material(ShellMaterial::DarkGlass);
+    snapshot(&mut app, "countdown-dark")?;
+    app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
+    for (focus, name) in [(true, "focus-settings"), (false, "countdown-settings")] {
+        app.island.open_timer(focus, width);
+        group_steps(&mut app, 16);
+        click(&mut app, focus, "settings")?;
+        assert_eq!(app.island.mode, IslandMode::Settings);
+        group_steps(&mut app, 24);
+        snapshot(&mut app, name)?;
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ mod glass_file_view;
 mod select_ui;
 use crate::weather_api::WeatherPlace;
 use crate::sysmon::SystemMonitor;
-use crate::config::{COUNTDOWN_WIDGET, MONITOR_WIDGET, POMODORO_WIDGET};
+use crate::config::{timer::TimerSetting, COUNTDOWN_WIDGET, MONITOR_WIDGET, POMODORO_WIDGET};
 use crate::greeting;
 use crate::tasklet_monitor::{Metric, TaskletReadings};
 use crate::agent_connection::{
@@ -447,6 +447,8 @@ pub enum SettingsAction {
     SetTodoAutoClean(TodoAutoClean),
     // 通知
     ToggleQqNotify,
+    ToggleDownloads,
+    ToggleFileOperations,
     ToggleNotificationPrivacy,
     AuthorizeQq,
     NotificationSettings(bool),
@@ -490,8 +492,7 @@ pub enum SettingsAction {
     PasteTranslationEmail,
     Translation(translation_view::Action),
     ClearTranslationEmail,
-    SetPluginWork(&'static str, &'static str),
-    SetPluginBreak(&'static str, &'static str),
+    SetTimerMinutes(TimerSetting, u32),
     // 邮件
     Mail(mail_view::Action),
 }
@@ -572,6 +573,14 @@ pub struct SettingsPanel {
     general: general_view::General,
     track_checked: Option<Instant>,
     track_rows: Vec<tracked_accounts::Row>,
+}
+
+fn timer_segment_key(setting: TimerSetting) -> &'static str {
+    match setting {
+        TimerSetting::Focus => "plg.pomo.work",
+        TimerSetting::Rest => "plg.pomo.break",
+        TimerSetting::Countdown => "plg.cd.work",
+    }
 }
 
 impl SettingsPanel {
@@ -1449,6 +1458,16 @@ impl SettingsPanel {
                 self.nudge_seg("notice_filter", filter);
             }
             SettingsAction::ClearNoticeHistory => crate::messenger::clear([None, Some("qq"), Some("wechat")][self.notice_filter]),
+            SettingsAction::ToggleDownloads => {
+                store.cfg.track_downloads = !store.cfg.track_downloads;
+                self.nudge_switch("alerts.downloads", store.cfg.track_downloads);
+                store.save();
+            }
+            SettingsAction::ToggleFileOperations => {
+                store.cfg.track_file_operations = !store.cfg.track_file_operations;
+                self.nudge_switch("alerts.files", store.cfg.track_file_operations);
+                store.save();
+            }
             SettingsAction::ToggleQqNotify => {
                 store.cfg.qq_notifications = !store.cfg.qq_notifications;
                 self.nudge_switch("alerts.qq", store.cfg.qq_notifications);
@@ -1682,20 +1701,16 @@ impl SettingsPanel {
                 let key = format!("plg.trans.{id}");
                 self.nudge_switch(&key, !cur);
             }
-            SettingsAction::SetPluginWork(id, val) => {
-                store.set_plugin_work_break(id, Some(val), None);
-                if id == "pomodoro" {
-                    let idx = ["15", "25", "35", "45"].iter().position(|&v| v == val).unwrap_or(1);
-                    self.nudge_seg("plg.pomo.work", idx);
-                } else {
-                    let idx = ["3", "5", "10", "15", "30"].iter().position(|&v| v == val).unwrap_or(2);
-                    self.nudge_seg("plg.cd.work", idx);
+            SettingsAction::SetTimerMinutes(setting, minutes) => {
+                if setting.minutes(&store.cfg) != minutes {
+                    let value = minutes.to_string();
+                    let rest = setting == TimerSetting::Rest;
+                    store.set_plugin_work_break(setting.plugin(), (!rest).then_some(&value), rest.then_some(&value));
+                    let options = setting.choices(&store.cfg);
+                    if let Some(i) = options.iter().position(|&v| v == minutes) {
+                        self.nudge_seg(timer_segment_key(setting), i);
+                    }
                 }
-            }
-            SettingsAction::SetPluginBreak(id, val) => {
-                store.set_plugin_work_break(id, None, Some(val));
-                let idx = ["5", "10", "15"].iter().position(|&v| v == val).unwrap_or(0);
-                self.nudge_seg("plg.pomo.break", idx);
             }
             SettingsAction::Mail(action) => self.apply_mail(action, mail.engine(), &store.cfg.mail_settings),
         }
@@ -3329,6 +3344,14 @@ impl SettingsPanel {
         }
         y += 57.0;
 
+        draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "任务进度");
+        y += 23.0;
+        theme::draw_surface(canvas, Rect::from_xywh(x, y, w, 108.0), 20.0, SurfaceRole::GroupCard);
+        self.draw_switch_row(canvas, assets, x, y, w, "浏览器与 IDM 下载", "本机读取下载进度，完成后在主岛提醒", "alerts.downloads",
+            store.cfg.track_downloads, SettingsAction::ToggleDownloads, false);
+        self.draw_switch_row(canvas, assets, x, y + 54.0, w, "文件操作", "跟踪资源管理器的复制、移动和删除", "alerts.files",
+            store.cfg.track_file_operations, SettingsAction::ToggleFileOperations, false);
+        y += 124.0;
         draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "QQ 与微信通知");
         y += 23.0;
         let error_height = if notices.error.is_empty() { 0.0 } else { 36.0 };
@@ -4262,6 +4285,49 @@ impl SettingsPanel {
         y + 14.0
     }
 
+    fn draw_timer_settings(&mut self, canvas: &Canvas, assets: &AssetLibrary,
+        x: f32, mut y: f32, w: f32, cfg: &AppConfig, focus: bool,
+    ) -> f32 {
+        use TimerSetting::*;
+        let (widget, tasklet, title, rows): (_, _, _, &[TimerSetting]) = if focus {
+            (POMODORO_WIDGET, "tsk.widget:pomodoro", "专注与休息", &[Focus, Rest])
+        } else {
+            (COUNTDOWN_WIDGET, "tsk.widget:countdown", "倒计时", &[Countdown])
+        };
+        y = self.draw_widget_placement_settings(canvas, assets, x, y, w, cfg, widget, tasklet);
+        draw_section_title(canvas, &assets.fonts, x + 4.0, y, w, title);
+        y += 20.0;
+        let ctx = UiCtx::current();
+        let row_h = 48.0;
+        theme::draw_surface(canvas, Rect::from_xywh(x, y, w, row_h * rows.len() as f32), 15.0, SurfaceRole::GroupCard);
+        for (i, &setting) in rows.iter().enumerate() {
+            if i > 0 {
+                let mut line = Paint::default();
+                line.set_color(theme::divider());
+                canvas.draw_rect(Rect::new(x + 13.0, y, x + w - 13.0, y + 0.5), &line);
+            }
+            let label = match setting { Focus => "默认专注", Rest => "休息时长", Countdown => "默认时长" };
+            let values = setting.choices(cfg);
+            let options: Vec<_> = values.iter().map(|v| format!("{v}分")).collect();
+            let labels: Vec<_> = options.iter().map(String::as_str).collect();
+            let width = (values.len().max(4) as f32 * 51.0).min(w - 106.0);
+            let cy = y + row_h * 0.5;
+            assets.fonts.draw_text_centered_y(canvas, label, x + 13.0, cy, w - width - 32.0,
+                &ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary)));
+            let seg = Rect::from_xywh(x + w - width - 12.0, cy - 14.0, width, 28.0);
+            let current = setting.minutes(cfg);
+            let selected = values.iter().position(|&v| v == current).unwrap_or_default();
+            let action = |v| SettingsAction::SetTimerMinutes(setting, v);
+            let hovered = values.iter().position(|&v| self.hovered == Some(action(v)));
+            let rects = self.draw_seg_control(canvas, assets, timer_segment_key(setting), seg, &labels, selected, hovered);
+            for (rect, value) in rects.into_iter().zip(values) {
+                self.push_viewport_btn(rect, action(value));
+            }
+            y += row_h;
+        }
+        y + 12.0
+    }
+
     fn draw_monitor_settings(&mut self, canvas: &Canvas, assets: &AssetLibrary,
         x: f32, mut y: f32, w: f32, store: &ConfigStore, mon: &SystemMonitor, hw: &HardwareSnapshot,
     ) -> f32 {
@@ -4420,10 +4486,10 @@ impl SettingsPanel {
             crate::todo::ID => ("待办清单", "固定或轮播时在主岛显示，其余模式在右侧岛显示未完成待办", PluginIconKind::Todo, theme::accent(AccentRole::Mint)),
             "netease-lyrics" => ("音乐", "桌面歌词同步、时间偏移与双语翻译显示", PluginIconKind::Netease, theme::accent(AccentRole::Red)),
             "local-lyrics" => ("本地播放器", "本地音频/视频字幕偏移与媒体状态监听", PluginIconKind::Music, theme::accent(AccentRole::Pink)),
-            "pomodoro" => ("番茄专注", "自定义单轮专注与休息时长", PluginIconKind::Pomodoro, theme::accent(AccentRole::Orange)),
+            "pomodoro" => ("番茄专注", "每轮结束后，可休息或直接开始下一轮", PluginIconKind::Pomodoro, theme::accent(AccentRole::Orange)),
             greeting::ID => (greeting::NAME, "字母弹跳、颜文字敬礼与闪星", PluginIconKind::Greeting, GREETING_ICON),
             "translation" => ("拖入翻译", "选中文字拖到主岛，松手后在线翻译", PluginIconKind::Translate, theme::accent(AccentRole::Blue)),
-            _ => ("倒计时", "自定义快捷倒计时默认预设时长", PluginIconKind::Countdown, theme::accent(AccentRole::Blue)),
+            _ => ("倒计时", "可按秒调整时长，计时中也能加时", PluginIconKind::Countdown, theme::accent(AccentRole::Blue)),
         };
 
         // 2. 插件头部卡片（彩色图标盒 + 名称/描述 + 原版弹性总开关）
@@ -4435,7 +4501,11 @@ impl SettingsPanel {
         let key = format!("plugin.{pid}");
         let (knob_p, bg_p) = self.switch_state(&key, on);
 
-        let pair = semantic::tint_pair(UiCtx::current(), accent);
+        let pair = match pid {
+            "pomodoro" => UiCtx::current().accent_pair(AccentRole::Orange),
+            "countdown" => UiCtx::current().accent_pair(AccentRole::Blue),
+            _ => semantic::tint_pair(UiCtx::current(), accent),
+        };
         theme::draw_surface(canvas, head_r, 18.0, SurfaceRole::GroupCard);
         if bg_p > 0.02 {
             let mut glow = Paint::default();
@@ -4554,63 +4624,7 @@ impl SettingsPanel {
                 }
                 y += card_h + 12.0;
             }
-            "pomodoro" => {
-                y = self.draw_widget_placement_settings(canvas, assets, x, y, w, &store.cfg, POMODORO_WIDGET, "tsk.widget:pomodoro");
-                draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "番茄专注节奏配置");
-                y += 22.0;
-
-                let card_h = 58.0 * 2.0;
-                theme::draw_surface(canvas, Rect::from_xywh(x, y, w, card_h), 18.0, SurfaceRole::GroupCard);
-                let cur_w = entry.and_then(|e| e.work.as_deref()).unwrap_or("25");
-                fonts.draw_text(canvas, "单轮专注时长", x + 14.0, y + 11.0, 190.0, &StyleContext::current().text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-                fonts.draw_text(canvas, "启动新一轮番茄专注时的默认分钟数", x + 14.0, y + 31.0, 240.0, &StyleContext::current().text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
-                let w_vals = ["15", "25", "35", "45"];
-                let w_opts = ["15分", "25分", "35分", "45分"];
-                let w_sel = w_vals.iter().position(|&v| v == cur_w).unwrap_or(1);
-                let seg_w = Rect::from_xywh(x + w - 224.0, y + 15.0, 210.0, 28.0);
-                let w_hov = w_vals.iter().position(|&v| self.hovered == Some(SettingsAction::SetPluginWork("pomodoro", v)));
-                let w_rects = self.draw_seg_control(canvas, assets, "plg.pomo.work", seg_w, &w_opts, w_sel, w_hov);
-                for (i, r) in w_rects.into_iter().enumerate() {
-                    self.push_viewport_btn(r, SettingsAction::SetPluginWork("pomodoro", w_vals[i]));
-                }
-                y += 58.0;
-
-                canvas.draw_line((x + 14.0, y), (x + w - 14.0, y), &sep);
-                let cur_b = entry.and_then(|e| e.rest.as_deref()).unwrap_or("5");
-                fonts.draw_text(canvas, "短休息时长", x + 14.0, y + 11.0, 190.0, &StyleContext::current().text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-                fonts.draw_text(canvas, "完成专注后开始休息时使用的分钟数", x + 14.0, y + 31.0, 240.0, &StyleContext::current().text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
-                let b_vals = ["5", "10", "15"];
-                let b_opts = ["5分", "10分", "15分"];
-                let b_sel = b_vals.iter().position(|&v| v == cur_b).unwrap_or(0);
-                let seg_b = Rect::from_xywh(x + w - 186.0, y + 15.0, 172.0, 28.0);
-                let b_hov = b_vals.iter().position(|&v| self.hovered == Some(SettingsAction::SetPluginBreak("pomodoro", v)));
-                let b_rects = self.draw_seg_control(canvas, assets, "plg.pomo.break", seg_b, &b_opts, b_sel, b_hov);
-                for (i, r) in b_rects.into_iter().enumerate() {
-                    self.push_viewport_btn(r, SettingsAction::SetPluginBreak("pomodoro", b_vals[i]));
-                }
-                y += 58.0 + 12.0;
-            }
-            _ => {
-                y = self.draw_widget_placement_settings(canvas, assets, x, y, w, &store.cfg, COUNTDOWN_WIDGET, "tsk.widget:countdown");
-                draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "倒计时快捷预设");
-                y += 22.0;
-
-                let card_h = 62.0;
-                theme::draw_surface(canvas, Rect::from_xywh(x, y, w, card_h), 18.0, SurfaceRole::GroupCard);
-                let cur_w = entry.and_then(|e| e.work.as_deref()).unwrap_or("10");
-                fonts.draw_text(canvas, "默认倒计时时长", x + 14.0, y + 12.0, 180.0, &StyleContext::current().text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-                fonts.draw_text(canvas, "主岛快速开启倒计时时使用的默认分钟数", x + 14.0, y + 33.0, 230.0, &StyleContext::current().text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
-                let vals = ["3", "5", "10", "15", "30"];
-                let opts = ["3分", "5分", "10分", "15分", "30分"];
-                let sel = vals.iter().position(|&v| v == cur_w).unwrap_or(2);
-                let seg_r = Rect::from_xywh(x + w - 254.0, y + 17.0, 240.0, 28.0);
-                let hov = vals.iter().position(|&v| self.hovered == Some(SettingsAction::SetPluginWork("countdown", v)));
-                let rects = self.draw_seg_control(canvas, assets, "plg.cd.work", seg_r, &opts, sel, hov);
-                for (i, r) in rects.into_iter().enumerate() {
-                    self.push_viewport_btn(r, SettingsAction::SetPluginWork("countdown", vals[i]));
-                }
-                y += card_h + 12.0;
-            }
+            _ => return self.draw_timer_settings(canvas, assets, x, y, w, &store.cfg, pid == "pomodoro"),
         }
 
         if matches!(pid, "netease-lyrics" | "local-lyrics") {

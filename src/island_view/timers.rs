@@ -1,6 +1,6 @@
 use super::*;
-use crate::config::{AppConfig, COUNTDOWN_WIDGET, POMODORO_WIDGET};
-use crate::live_sources::{timer_readout, ActiveTimer};
+use crate::config::{timer::TimerSetting, AppConfig, COUNTDOWN_WIDGET, POMODORO_WIDGET};
+use crate::live_sources::{timer_duration as duration, timer_readout, ActiveTimer};
 use crate::motion::smoothstep;
 use crate::primitives::draw_icon_gear;
 use crate::ui::PluginIconKind;
@@ -10,10 +10,9 @@ use crate::ui::PluginIconKind;
 mod tests;
 
 pub(super) const ROW_H: f32 = 54.0;
-const MAX_SECONDS: u32 = 24 * 60 * 60;
 
 pub(super) fn detail_size(active: bool) -> (f32, f32) {
-    if active { (334.0, 246.0) } else { (374.0, 258.0) }
+    if active { (334.0, 272.0) } else { (374.0, 284.0) }
 }
 
 #[derive(Default)]
@@ -59,6 +58,9 @@ impl TimerDetailMotion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Wheel(super::timer_wheel::Column),
+    Preset(u32),
+    Extend(u64, u32),
+    SkipBreak(u64),
     Start,
     Pause(u64, bool),
     End(u64),
@@ -81,22 +83,6 @@ pub(super) fn visible(store: &ConfigStore, pomo: bool) -> bool {
     store.plugin_on(plugin(pomo)) && store.cfg.capsule.mode_of(widget(pomo)) != "off"
 }
 
-fn minutes(cfg: &AppConfig, pomo: bool, rest: bool) -> u32 {
-    cfg.plugins.get(plugin(pomo))
-        .and_then(|p| if rest { p.rest.as_deref() } else { p.work.as_deref() })
-        .and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0)
-        .unwrap_or(if rest { 5 } else if pomo { 25 } else { 10 })
-        .min(MAX_SECONDS / 60)
-}
-
-fn duration(s: u32) -> String {
-    match (s / 60, s % 60) {
-        (0, sec) => format!("{sec} 秒"),
-        (min, 0) => format!("{min} 分钟"),
-        (min, sec) => format!("{min} 分 {sec} 秒"),
-    }
-}
-
 fn next_label(pomo: bool, timer: &ActiveTimer) -> &'static str {
     if !pomo { "再计一次" } else if timer.is_break { "开始下一轮专注" } else { "开始休息" }
 }
@@ -106,6 +92,19 @@ pub(super) fn primary(pomo: bool, timer: Option<&ActiveTimer>) -> (Action, &'sta
         Some(t) if t.finished => (Action::Next(t.run), next_label(pomo, t)),
         Some(t) => (Action::Pause(t.run, t.paused), if t.paused { "继续计时" } else { "暂停计时" }),
         None => (Action::Start, if pomo { "开始专注" } else { "开始倒计时" }),
+    }
+}
+
+type Glyph = fn(&Canvas, f32, f32, f32, Color);
+
+fn short_action(timer: Option<&ActiveTimer>) -> (&'static str, Glyph) {
+    match timer {
+        None => ("开始", draw_icon_play),
+        Some(t) if t.finished && t.is_break => ("下一轮", draw_icon_play),
+        Some(t) if t.finished && t.focus.is_some() => ("开始休息", draw_icon_play),
+        Some(t) if t.finished => ("再计一次", draw_icon_refresh),
+        Some(t) if t.paused => ("继续", draw_icon_play),
+        _ => ("暂停", draw_icon_pause),
     }
 }
 
@@ -142,6 +141,15 @@ impl IslandView {
         let height = (visible(store, true) || visible(store, false)).then(||
             (124.0 + Self::overview_list_height(store, live.music.active)).min(ISLAND_CANVAS_H - 12.0));
         let previous = std::mem::replace(&mut self.timer_overview_height, height);
+        for pomo in [false, true] {
+            let i = pomo as usize;
+            let default = TimerSetting::work(pomo).minutes(&store.cfg);
+            let previous = std::mem::replace(&mut self.timer_defaults[i], default);
+            if previous != 0 && previous != default {
+                self.timer_drafts[i] = None;
+                if self.overview_sub == OverviewSubView::Timer(pomo) { self.timer_wheel = Default::default(); }
+            }
+        }
         let active = [live.timer_for(false).is_some(), live.timer_for(true).is_some()];
         let previous_active = std::mem::replace(&mut self.timer_active, active);
         if let OverviewSubView::Timer(pomo) = self.overview_sub {
@@ -164,7 +172,7 @@ impl IslandView {
     }
 
     fn idle_seconds(&self, store: &ConfigStore, pomo: bool) -> u32 {
-        self.timer_drafts[pomo as usize].unwrap_or_else(|| minutes(&store.cfg, pomo, false) * 60)
+        self.timer_drafts[pomo as usize].unwrap_or_else(|| TimerSetting::work(pomo).minutes(&store.cfg) * 60)
     }
 
 
@@ -223,6 +231,10 @@ impl IslandView {
         let main_w = store.main_island_width_dip();
         self.timer_wheel = Default::default();
         match action {
+            Action::Preset(value) if timer.is_none() && TimerSetting::work(pomo).choices(&store.cfg).contains(&value) => {
+                self.timer_drafts[pomo as usize] = Some(value * 60);
+            }
+            Action::Extend(run, seconds) if !pomo => live.extend_countdown(run, seconds),
             Action::Start if timer.is_none() => {
                 let seconds = self.idle_seconds(store, pomo);
                 if pomo {
@@ -238,11 +250,20 @@ impl IslandView {
                 if self.mode == IslandMode::Drawer { self.close_drawer_detail(main_w); }
                 else if self.mode == IslandMode::FocusTimer { self.set_mode(IslandMode::Archipelago, main_w); }
             }
-            Action::Next(run) => {
-                let Some(t) = timer.filter(|t| t.run == run && t.finished) else { return };
-                if !pomo { live.start_countdown(t.total_s as u32, t.label.clone()); }
-                else if t.is_break { live.start_pomodoro(minutes(&store.cfg, true, false)); }
-                else { live.start_break(minutes(&store.cfg, true, true)); }
+            Action::Next(run) | Action::SkipBreak(run) => {
+                let Some(t) = timer.filter(|t| t.run == run) else { return };
+                if matches!(action, Action::SkipBreak(_)) {
+                    if !t.can_skip_break() { return; }
+                    live.next_focus_round();
+                } else if !t.finished {
+                    return;
+                } else if !pomo {
+                    live.start_countdown(t.total_s as u32, t.label.clone());
+                } else if t.is_break {
+                    live.next_focus_round();
+                } else {
+                    live.start_break(TimerSetting::Rest.minutes(&store.cfg));
+                }
                 if self.viewing(IslandMode::FocusTimer) {
                     self.next_timer_run = live.timer_for(pomo).map(|t| (pomo, t.run));
                 }
@@ -257,6 +278,9 @@ impl IslandView {
             ClickTarget::OverviewTimerRow(p) => *p == pomo && action == "overview",
             ClickTarget::TimerSettings(p) => *p == pomo && action == "settings",
             ClickTarget::Timer(p, a) if *p == pomo => match a {
+                Action::Preset(value) => action == format!("preset_{value}"),
+                Action::Extend(_, seconds) => action == format!("extend_{seconds}"),
+                Action::SkipBreak(_) => action == "skip_break",
                 Action::Start => action == "start",
                 Action::Pause(_, paused) => action == if *paused { "resume" } else { "pause" },
                 Action::End(_) => action == "cancel",
@@ -275,7 +299,7 @@ impl IslandView {
         let cy = rect.center_y();
         let x = rect.left + 21.0;
         self.countdown_art.draw(canvas, icon(pomo), x, cy, 19.0, ctx.accent_pair(accent).fg);
-        let reading = timer.map_or_else(|| timer_readout(self.idle_seconds(store, pomo)), ActiveTimer::time_text);
+        let reading = timer.map_or_else(|| timer_readout(self.idle_seconds(store, pomo)), ActiveTimer::display_time);
         let spec = ctx.text(TextScale::ProminentReading, TextInk::Accent(accent)).align(TextAlign::Right);
         let w = self.assets.fonts.measure_width(&reading, &spec).ceil() + 3.0;
         let label = timer.map_or(name(pomo), ActiveTimer::phase_label);
@@ -294,34 +318,55 @@ impl IslandView {
         let timer = live.timer_for(pomo);
         let accent = tone(pomo, timer);
         let sec = self.idle_seconds(store, pomo);
-        let subtitle = timer.map_or_else(|| if pomo {
-            format!("专注 {} 分钟 · 休息 {} 分钟", sec / 60, minutes(&store.cfg, true, true))
-        } else { "滑动选择时长".into() }, |t| {
-            format!("{} · {}", t.phase_label(), duration(t.total_s as u32))
-        });
-        self.countdown_art.draw(canvas, icon(pomo), rect.left + 16.0, rect.center_y(), 19.0, ctx.accent_pair(accent).fg);
+        let subtitle = match timer {
+            None if pomo => format!("专注 {} · 休息 {} 分钟", duration(sec), TimerSetting::Rest.minutes(&store.cfg)),
+            None => "点此设置时长".to_string(),
+            Some(t) => match t.focus {
+                Some(round) => format!("第 {} 轮 · {}", round.number, t.phase_label()),
+                None if t.finished => "倒计时已结束".to_string(),
+                None => format!("{} · 共 {}", t.phase_label(), duration(t.total_s as u32)),
+            },
+        };
+        let cy = rect.center_y();
+        let ink = ctx.accent_pair(accent).fg;
+        if let Some(t) = timer {
+            draw_progress_ring(canvas, rect.left + 17.0, cy, 28.0, 2.0, Some(t.ring_fraction()),
+                ink, theme::opacity(ink, 0.18));
+        }
+        self.countdown_art.draw(canvas, icon(pomo), rect.left + 17.0, cy, if timer.is_some() { 16.0 } else { 20.0 }, ink);
+        // Reserve the trailing chevron / reorder grip drawn by the overview list.
+        let button = Rect::from_xywh(rect.right - 108.0, cy - 15.0, 80.0, 30.0);
         let fonts = &self.assets.fonts;
-        let left = rect.left + 38.0;
-        let w = (rect.width() - 168.0).max(1.0);
-        fonts.draw_text_centered_y(canvas, name(pomo), left, rect.top + 17.0, w,
+        let time = timer.map_or_else(|| timer_readout(sec), ActiveTimer::display_time);
+        let spec = ctx.text(TextScale::ProminentReading, TextInk::Accent(accent)).align(TextAlign::Right);
+        let time_w = fonts.measure_width(&time, &spec).ceil() + 4.0;
+        let time_x = button.left - 14.0 - time_w;
+        let left = rect.left + 40.0;
+        let w = (time_x - left - 10.0).max(1.0);
+        fonts.draw_text_centered_y(canvas, name(pomo), left, cy - 9.0, w,
             &ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-        fonts.draw_text_centered_y(canvas, &subtitle, left, rect.top + 36.0, w,
+        fonts.draw_text_centered_y(canvas, &subtitle, left, cy + 10.0, w,
             &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
-        let time = timer.map_or_else(|| timer_readout(sec), ActiveTimer::time_text);
-        fonts.draw_text_centered_y(canvas, &time, rect.right - 122.0, rect.center_y(), 94.0,
-            &ctx.text(TextScale::ProminentReading, TextInk::Accent(accent)).align(TextAlign::Right));
+        fonts.draw_text_centered_y(canvas, &time, time_x, cy, time_w, &spec);
+        // The row still opens details and accepts long-press sorting. Its trailing action is independent.
         if interactive { self.register_btn(rect, 14.0, target); }
+        let (action, _) = primary(pomo, timer);
+        let (label, glyph) = short_action(timer);
+        self.timer_button(canvas, button, ClickTarget::Timer(pomo, action), ButtonRole::Glass,
+            label, Some(glyph), interactive);
     }
 
     fn button_ink(fonts: &crate::assets::fonts::FontSystem, canvas: &Canvas, rect: Rect,
-        label: &str, glyph: Option<fn(&Canvas, f32, f32, f32, Color)>, color: Color) {
-        let spec = UiCtx::current().text(TextScale::Heading, TextInk::Color(color));
+        label: &str, glyph: Option<Glyph>, color: Color) {
+        let compact = rect.height() <= 33.0;
+        let scale = if compact { TextScale::Label } else { TextScale::Heading };
+        let spec = UiCtx::current().text(scale, TextInk::Color(color));
         let label_width = fonts.measure_width(label, &spec).ceil() + 2.0;
-        let icon_width = if glyph.is_some() { 20.0 } else { 0.0 };
+        let icon_width = if glyph.is_none() { 0.0 } else if compact { 16.0 } else { 20.0 };
         let left = rect.center_x() - (label_width + icon_width) * 0.5;
         if let Some(draw) = glyph {
             let x = if label.is_empty() { rect.center_x() } else { left + 7.0 };
-            draw(canvas, x, rect.center_y(), 14.0, color);
+            draw(canvas, x, rect.center_y(), if compact && !label.is_empty() { 12.0 } else { 14.0 }, color);
         }
         if !label.is_empty() {
             fonts.draw_text_centered_y(canvas, label, left + icon_width, rect.center_y(), label_width, &spec);
@@ -329,7 +374,7 @@ impl IslandView {
     }
 
     fn timer_button(&mut self, canvas: &Canvas, rect: Rect, target: ClickTarget, role: ButtonRole,
-        label: &str, glyph: Option<fn(&Canvas, f32, f32, f32, Color)>, interactive: bool) {
+        label: &str, glyph: Option<Glyph>, interactive: bool) {
         let style = ButtonStyle::themed(role);
         let fonts = &self.assets.fonts;
         let hover = self.hovered.as_ref() == Some(&target);
@@ -365,13 +410,74 @@ impl IslandView {
         }
         let blend = self.timer_detail.blend;
         let hits = interactive && !self.timer_detail.follows_shell(self.shell.active);
-        let area = Rect::new(body.left + 4.0, back.bottom + 5.0, body.right - 4.0, body.bottom - 48.0);
+        let options = Rect::from_xywh(body.left, body.bottom - 82.0, body.width(), 30.0);
+        let done = !pomo && timer.is_some_and(|t| t.finished);
+        let bottom = if done { body.bottom - 48.0 } else { options.top - 8.0 };
+        let area = Rect::new(body.left + 4.0, back.bottom + 4.0, body.right - 4.0, bottom);
         let last_run = self.timer_detail.last_run.take();
         let visible = timer.or_else(|| last_run.as_ref().filter(|_| blend > 0.0));
         let seconds = timer.map_or_else(|| self.idle_seconds(store, pomo), |t| t.total_s as u32);
         self.draw_timer_face(canvas, area, pomo, seconds, visible, hits, blend);
+        self.draw_timer_options(canvas, options, &store.cfg, pomo, seconds, visible, hits, blend);
         self.draw_timer_footer(canvas, body, pomo, visible, hits, blend);
         self.timer_detail.last_run = timer.cloned().or_else(|| last_run.filter(|_| blend > 0.0));
+    }
+
+    fn draw_timer_options(&mut self, canvas: &Canvas, rect: Rect, cfg: &AppConfig, pomo: bool,
+        seconds: u32, timer: Option<&ActiveTimer>, interactive: bool, blend: f32) {
+        // The picker shortcuts disappear before the live actions become clickable.
+        let cx = rect.center_x();
+        let cy = rect.center_y();
+        let picker = 1.0 - smoothstep(0.0, 0.30, blend);
+        if picker > 0.0 {
+            let choices = TimerSetting::work(pomo).choices(cfg);
+            let width = rect.width().min(if pomo { 266.0 } else { 308.0 });
+            let stride = (width + 6.0) / choices.len() as f32;
+            let ink = InkFrame { opacity: picker, ..InkFrame::SHARP };
+            draw_with_ink(canvas, rect, ink, (cx, cy), |c| {
+                for (i, minutes) in choices.into_iter().enumerate() {
+                    let target = ClickTarget::Timer(pomo, Action::Preset(minutes));
+                    let chip = Rect::from_xywh(cx - width * 0.5 + i as f32 * stride, rect.top, stride - 6.0, rect.height());
+                    let role = if seconds == minutes * 60 { ButtonRole::Accent(tone(pomo, None)) } else { ButtonRole::Glass };
+                    self.timer_button(c, chip, target, role, &format!("{minutes}分"), None, interactive);
+                }
+            });
+        }
+
+        let Some(t) = timer.filter(|_| blend > 0.60) else { return };
+        let ink = InkFrame { opacity: smoothstep(0.60, 1.0, blend), ..InkFrame::SHARP };
+        draw_with_ink(canvas, rect, ink, (cx, cy), |c| {
+            let note = UiCtx::current().text(TextScale::Label, TextInk::Role(TextRole::Secondary)).align(TextAlign::Center);
+            if let Some(round) = t.focus {
+                let rest = TimerSetting::Rest.minutes(cfg);
+                let work = duration(round.minutes * 60);
+                let caption = if t.is_break { format!("下轮专注 {work}") }
+                    else if t.finished { format!("休息 {rest} 分钟") }
+                    else { format!("专注 {work}    ·    休息 {rest} 分钟") };
+                if t.can_skip_break() {
+                    let text_w = self.assets.fonts.measure_width(&caption, &note).ceil() + 4.0;
+                    let left = cx - (text_w + 108.0) * 0.5;
+                    self.assets.fonts.draw_text_centered_y(c, &caption, left, cy, text_w, &note);
+                    let skip = Rect::from_xywh(left + text_w + 14.0, rect.top, 94.0, rect.height());
+                    self.timer_button(c, skip, ClickTarget::Timer(true, Action::SkipBreak(t.run)), ButtonRole::Glass,
+                        if t.is_break { "跳过休息" } else { "直接下一轮" }, None, interactive);
+                } else {
+                    self.assets.fonts.draw_text_centered_y(c, &caption, rect.left, cy, rect.width(), &note);
+                }
+            } else if !t.finished {
+                if !t.can_extend(60) {
+                    self.assets.fonts.draw_text_centered_y(c, "单次计时最长 24 小时", rect.left, cy, rect.width(), &note);
+                    return;
+                }
+                let start = cx - if t.can_extend(300) { 93.0 } else { 44.0 };
+                for (i, (extra, label)) in [(60, "+1 分钟"), (300, "+5 分钟")].into_iter().enumerate() {
+                    if !t.can_extend(extra) { continue; }
+                    let button = Rect::from_xywh(start + i as f32 * 98.0, rect.top, 88.0, rect.height());
+                    self.timer_button(c, button, ClickTarget::Timer(false, Action::Extend(t.run, extra)),
+                        ButtonRole::Glass, label, None, interactive);
+                }
+            }
+        });
     }
 
     fn draw_timer_face(&mut self, canvas: &Canvas, area: Rect, pomo: bool, seconds: u32,
@@ -400,7 +506,7 @@ impl IslandView {
                 .set_stroke_width(stroke).set_color(theme::opacity(ring, smoothstep(0.0, 0.82, fold)));
             canvas.draw_round_rect(shape.with_inset((inset, inset)), radius - inset, radius - inset, &rim);
         } else if let Some(timer) = timer {
-            let remaining = if timer.finished { 1.0 } else { timer.remaining_s / timer.total_s.max(1.0) };
+            let remaining = timer.ring_fraction();
             draw_progress_ring(canvas, cx, cy, diameter, 3.0, Some(remaining), ring, track);
         }
         let mut anchors = [None; 3];
@@ -408,24 +514,36 @@ impl IslandView {
             self.draw_duration_wheels(canvas, area, pomo, seconds, interactive, blend, &mut anchors);
         }
         let Some(timer) = timer.filter(|_| blend > 0.0) else { return };
-        let phase = if timer.finished && pomo && timer.is_break { "休息结束" } else { timer.phase_label() };
         let phase_ink = InkFrame { opacity: smoothstep(0.57, 0.93, blend), ..InkFrame::SHARP };
         draw_with_ink(canvas, area, phase_ink, (cx, cy), |c| {
-            self.assets.fonts.draw_text_centered_y(c, phase, cx - 46.0, cy - 19.0, 92.0,
-                &ctx.text(TextScale::Caption, TextInk::Accent(accent)).align(TextAlign::Center));
+            let fonts = &self.assets.fonts;
+            let phase = if !pomo && timer.finished { "倒计时结束" } else { timer.phase_label() };
+            fonts.draw_text_centered_y(c, phase, cx - 48.0, cy - 27.0, 96.0,
+                &ctx.text(TextScale::Label, TextInk::Accent(accent)).align(TextAlign::Center));
+            if let Some(round) = timer.focus {
+                fonts.draw_text_centered_y(c, &format!("第 {} 轮", round.number), cx - 48.0, cy + 27.0, 96.0,
+                    &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).align(TextAlign::Center));
+            } else if timer.finished {
+                draw_icon_check(c, cx, cy + 27.0, 18.0, ctx.accent_pair(accent).fg);
+            } else {
+                let total = format!("共 {}", duration(timer.total_s as u32));
+                fonts.draw_text_centered_y(c, &total, cx - 51.0, cy + 27.0, 102.0,
+                    &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).align(TextAlign::Center));
+            }
         });
-        let reading = if blend < 0.74 { timer_readout(seconds) } else { timer.time_text() };
+        let reading = if blend < 0.74 { timer_readout(seconds) } else { timer.display_time() };
         self.draw_clock_digits(canvas, area, &reading, anchors, blend);
     }
 
     fn draw_clock_digits(&self, canvas: &Canvas, area: Rect, time: &str, anchors: [Option<f32>; 3], blend: f32) {
         let ctx = UiCtx::current();
         let fonts = &self.assets.fonts;
-        let scale = if time.len() > 6 { TextScale::ProminentReading } else { TextScale::LargeReading };
-        let dial = ctx.text(scale, TextInk::Role(TextRole::Primary));
+        let reading = ctx.text(TextScale::LargeReading, TextInk::Role(TextRole::Primary));
+        let size = match time.len() { 8.. => 21.0, 7 => 23.5, _ => 31.0 };
+        let dial = reading.sized(size);
         let wheel = ctx.text(TextScale::LargeReading, TextInk::Role(TextRole::Primary));
         let settle = smoothstep(0.06, 0.74, blend);
-        let cy = area.center_y() + 7.0 * settle;
+        let cy = area.center_y();
         if settle >= 1.0 {
             fonts.draw_text_centered_y(canvas, time, area.center_x() - 56.0, cy, 112.0, &dial.align(TextAlign::Center));
             return;
@@ -477,9 +595,8 @@ impl IslandView {
         let cell_w = width / columns.len() as f32;
         let assets = self.assets.clone();
         let fonts = &assets.fonts;
-        let unit = ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary));
-        let reading = ctx.text(TextScale::LargeReading, TextInk::Role(TextRole::Primary))
-            .with_weight(unit.weight).align(TextAlign::Right);
+        let unit = ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary));
+        let reading = ctx.text(TextScale::LargeReading, TextInk::Role(TextRole::Primary)).align(TextAlign::Right);
         let digit_w = fonts.measure_width("00", &reading).ceil() + 3.0;
         canvas.save();
         canvas.clip_rect(area, ClipOp::Intersect, true);
@@ -506,9 +623,10 @@ impl IslandView {
                 } else {
                     crate::ui::lerp_color(ink(TextRole::Secondary), ink(TextRole::Tertiary), depth - 1.0)
                 };
-                let fade = ((2.65 - distance.abs()) / 0.85).clamp(0.0, 1.0);
-                let spec = reading.sized(lerp(reading.size, reading.size * 0.62, depth * 0.5))
-                    .with_resolved_color(theme::opacity(color, fade * wheel_ink));
+                let fade = (1.0 - smoothstep(0.2, 2.65, distance.abs()) * 0.8)
+                    * ((2.55 - distance.abs()) / 0.65).clamp(0.0, 1.0);
+                let size = if depth < 1.0 { lerp(reading.size, 17.0, depth) } else { lerp(17.0, 13.0, depth - 1.0) };
+                let spec = reading.sized(size).with_resolved_color(theme::opacity(color, fade * wheel_ink));
                 fonts.draw_text_centered_y(canvas, &value.to_string(), digit_x, y, digit_w, &spec);
             }
             let unit_ink = InkFrame { opacity: wheel_ink, ..InkFrame::SHARP };
@@ -532,13 +650,11 @@ impl IslandView {
         };
         let split = crate::motion::ButtonSplit::sample(start, 248.0, 12.0, blend);
         let (action, _) = primary(pomo, Some(timer));
-        let (verb, glyph): (&str, fn(&Canvas, f32, f32, f32, Color)) = if timer.finished {
-            (if pomo && timer.is_break { "下一轮" } else if pomo { "开始休息" } else { "再计一次" }, draw_icon_play)
-        } else if timer.paused { ("继续", draw_icon_play) } else { ("暂停", draw_icon_pause) };
-        let end = if timer.finished { "完成" } else { "取消" };
+        let (verb, glyph) = short_action(Some(timer));
+        let (end, end_glyph): (&str, Glyph) = if timer.finished { ("完成", draw_icon_check) } else { ("取消", draw_icon_close) };
         if blend >= 1.0 {
             self.timer_button(canvas, split.left, ClickTarget::Timer(pomo, Action::End(timer.run)),
-                ButtonRole::Glass, end, Some(draw_icon_close), interactive);
+                ButtonRole::Glass, end, Some(end_glyph), interactive);
             self.timer_button(canvas, split.right, ClickTarget::Timer(pomo, action),
                 role, verb, Some(glyph), interactive);
             return;
@@ -569,7 +685,7 @@ impl IslandView {
         });
         draw_with_ink(canvas, split.bounds, ink(split.new_ink), origin, |c| {
             let left_ink = crate::ui::lerp_color(primary.foreground, secondary.foreground, split.secondary);
-            Self::button_ink(fonts, c, split.left, end, Some(draw_icon_close), left_ink);
+            Self::button_ink(fonts, c, split.left, end, Some(end_glyph), left_ink);
             Self::button_ink(fonts, c, split.right, verb, Some(glyph), primary.foreground);
         });
     }
@@ -581,7 +697,7 @@ impl IslandView {
         let accent = tone(pomo, Some(timer));
         let cy = rect.center_y();
         let cx = rect.left + 38.0;
-        let fraction = if timer.finished { 1.0 } else { timer.remaining_s / timer.total_s.max(1.0) };
+        let fraction = timer.ring_fraction();
         draw_progress_ring(canvas, cx, cy, 36.0, 2.5, Some(fraction), theme::status_icon(theme::fill_accent(accent)), ctx.color(ColorRole::ProgressTrack));
         self.countdown_art.draw(canvas, icon(pomo), cx, cy, 23.0, ctx.accent_pair(accent).fg);
         let time_x = cx + 28.0;
@@ -590,13 +706,19 @@ impl IslandView {
         let button = Rect::from_xywh(rect.right - 16.0 - primary_width, cy - 21.0, primary_width, 42.0);
         let end = Rect::from_xywh(button.left - 49.0, cy - 21.0, 42.0, 42.0);
         let w = (end.left - time_x - 6.0).max(1.0);
-        self.assets.fonts.draw_text_centered_y(canvas, timer.phase_label(), time_x, cy - 14.0, w,
+        let caption = timer.focus.map_or_else(|| timer.phase_label().to_owned(),
+            |round| format!("第 {} 轮 · {}", round.number, timer.phase_label()));
+        let fonts = &self.assets.fonts;
+        fonts.draw_text_centered_y(canvas, &caption, time_x, cy - 14.0, w,
             &ctx.text(TextScale::Caption, TextInk::Accent(accent)));
-        self.assets.fonts.draw_text_centered_y(canvas, &timer.time_text(), time_x, cy + 9.0, w,
-            &ctx.text(TextScale::LargeReading, TextInk::Role(TextRole::Primary)));
-        self.timer_button(canvas, end, ClickTarget::Timer(pomo, Action::End(timer.run)), ButtonRole::Glass, "", Some(draw_icon_close), interactive);
-        let label = if !timer.finished { "" } else if !pomo { "再计一次" } else if timer.is_break { "下一轮" } else { "开始休息" };
-        self.timer_button(canvas, button, ClickTarget::Timer(pomo, action), ButtonRole::Accent(accent), label,
-            Some(if timer.finished || timer.paused { draw_icon_play } else { draw_icon_pause }), interactive);
+        let text = timer.display_time();
+        let spec = ctx.text(TextScale::LargeReading, TextInk::Role(TextRole::Primary));
+        let scale = (w / (fonts.measure_width(&text, &spec) + 3.0)).min(1.0);
+        fonts.draw_text_centered_y(canvas, &text, time_x, cy + 9.0, w, &spec.sized(spec.size * scale));
+        let end_glyph: Glyph = if timer.finished { draw_icon_check } else { draw_icon_close };
+        self.timer_button(canvas, end, ClickTarget::Timer(pomo, Action::End(timer.run)), ButtonRole::Glass, "", Some(end_glyph), interactive);
+        let (label, glyph) = short_action(Some(timer));
+        self.timer_button(canvas, button, ClickTarget::Timer(pomo, action), ButtonRole::Accent(accent),
+            if timer.finished { label } else { "" }, Some(glyph), interactive);
     }
 }

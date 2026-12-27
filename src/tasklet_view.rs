@@ -62,7 +62,7 @@ impl<'a> TimerPin<'a> {
     fn new(pomodoro: bool, timer: Option<&'a ActiveTimer>, fonts: &FontSystem) -> Self {
         let ctx = UiCtx::current();
         let label = timer.map_or(if pomodoro { "番茄专注" } else { "倒计时" }, ActiveTimer::phase_label);
-        let readout = timer.map(ActiveTimer::time_text).unwrap_or_else(|| "就绪".into());
+        let readout = timer.map(ActiveTimer::display_time).unwrap_or_else(|| "就绪".into());
         let label_width = fonts.measure_width(label, &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary))).ceil() + 5.0;
         let readout_width = fonts.measure_width(&readout, &ctx.text(TextScale::Reading, TextInk::Role(TextRole::Primary))).ceil() + 4.0;
         Self { pomodoro, timer, label, readout, label_width, readout_width }
@@ -73,12 +73,14 @@ impl<'a> TimerPin<'a> {
 
     fn draw(&self, canvas: &Canvas, fonts: &FontSystem, x: f32, cy: f32, width: f32, art: &CountdownArtwork) {
         let ctx = UiCtx::current();
-        let (icon, accent) = if self.pomodoro { (PluginIconKind::Pomodoro, AccentRole::Orange) }
-            else { (PluginIconKind::Countdown, AccentRole::Blue) };
+        let icon = if self.pomodoro { PluginIconKind::Pomodoro } else { PluginIconKind::Countdown };
+        let accent = if self.timer.is_some_and(|t| t.finished) { AccentRole::Green }
+            else if self.timer.is_some_and(|t| t.is_break) { AccentRole::Mint }
+            else if self.pomodoro { AccentRole::Orange } else { AccentRole::Blue };
         let ink = theme::status_icon(theme::accent(accent));
         let cx = x + TIMER_ICON_WIDTH * 0.5;
         if let Some(t) = self.timer {
-            let progress = if t.finished { 1.0 } else { t.remaining_s / t.total_s.max(1.0) };
+            let progress = t.ring_fraction();
             crate::primitives::draw_progress_ring(canvas, cx, cy, 20.0, 1.6, Some(progress), ink, theme::opacity(ink, 0.24));
         }
         let size = if self.pomodoro && self.timer.is_some() { 13.0 } else if self.pomodoro { 16.0 } else { 18.0 };
@@ -1299,7 +1301,12 @@ impl TaskletView {
                 fonts.draw_text_centered_y(canvas, plan, x + w - plan_w + 5.0, y + 14.0, plan_w - 10.0,
                     &design_ctx.text(TextScale::Micro, TextInk::Color(theme::quota_text_at(ag.color, (x + w - plan_w * 0.5, y + 14.0), theme::QuotaSurface::Panel))).align(TextAlign::Center));
             }
-            fonts.draw_text(canvas, &account.sample, x, y + 25.0, w, &design_ctx.text(TextScale::Caption, TextInk::Color(if account.cached { theme::accent(AccentRole::Orange) } else { theme::text(TextRole::Tertiary) })));
+            let payback = crate::account_quota_view::account_payback(ag, account, quota);
+            let ratio = format!("回本倍数  {}", payback.text());
+            let ratio_spec = design_ctx.text(TextScale::Caption, payback.ink()).align(TextAlign::Right);
+            let ratio_w = (fonts.measure_width(&ratio, &ratio_spec).ceil() + 3.0).min(w * 0.5);
+            fonts.draw_text(canvas, &account.sample, x, y + 25.0, w - ratio_w - 8.0, &design_ctx.text(TextScale::Caption, TextInk::Color(if account.cached { theme::accent(AccentRole::Orange) } else { theme::text(TextRole::Tertiary) })));
+            fonts.draw_text(canvas, &ratio, x + w - ratio_w, y + 25.0, ratio_w, &ratio_spec);
             y += 40.0;
             let col_w = (w - 12.0) * 0.5;
             for (k, window) in account.windows.iter().enumerate() {

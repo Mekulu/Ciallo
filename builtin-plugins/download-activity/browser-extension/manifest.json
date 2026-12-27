@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Ciallo 下载进度",
+  "version": "1.0.0",
+  "description": "将普通窗口中新下载的进度发给本机 Ciallo。无需访问网页内容。",
+  "permissions": ["downloads"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "worker.js" }
+}
