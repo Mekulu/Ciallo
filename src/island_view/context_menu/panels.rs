@@ -125,13 +125,19 @@ impl IslandView {
             IslandMode::FocusTimer if detail.is_none_or(|item| !item.unavailable)
                 && store.plugin_on(timers::plugin(self.selected_timer())) =>
                 Self::timer_menu_rows(self.selected_timer(), live, false),
-            IslandMode::AgentAsk => hub.summary().top_ask.filter(|ask| detail.is_none_or(|item|
-                item.id.strip_prefix("agent:ask:").and_then(|s| s.parse().ok()) == Some(ask.ask_id)))
-                .map_or_else(Vec::new, |ask| vec![
+            IslandMode::AgentAsk => self.active_ask(hub)
+                .map_or_else(Vec::new, |ask| if !ask.questions.is_empty() { vec![
+                    MenuRow::click("跳过", C::Question(ask.ask_id, super::super::questions::Action::Skip)),
+                    MenuRow::click("打开原窗口", C::Question(ask.ask_id, super::super::questions::Action::Open)),
+                    MenuRow::click("收起", C::Question(ask.ask_id, super::super::questions::Action::Collapse)),
+                ] } else if !ask.can_decide { vec![
+                    MenuRow::click(if ask.question { "前往回答" } else { "前往批准" }, C::AgentAskDecision(ask.ask_id, "answer")),
+                    MenuRow::click("忽略", C::AgentAskDecision(ask.ask_id, "dismiss")),
+                ] } else { vec![
                     MenuRow::click("交回终端", C::AgentAskDecision(ask.ask_id, "dismiss")),
                     MenuRow::click("允许执行", C::AgentAskDecision(ask.ask_id, "allow")),
                     MenuRow::danger("拒绝", ContextAction::Click(Box::new(C::AgentAskDecision(ask.ask_id, "deny")))),
-                ]),
+                ] }),
             IslandMode::DownloadCard => self.download_panel_rows(target, downloads),
             IslandMode::ActivityCard => detail.map_or_else(Vec::new, |item| {
                 let mut rows = vec![];

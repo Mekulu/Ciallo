@@ -2,7 +2,7 @@ use crate::design::{context::UiCtx as StyleContext, text::{TextInk, TextScale}};
 use crate::graphics::theme::{self, AccentRole, ButtonRole, SurfaceRole, TextRole};
 use super::*;
 use crate::primitives::{draw_icon_charging_battery, draw_device_icon};
-use skia_safe::{BlurStyle, Contains, MaskFilter, Point};
+use skia_safe::{BlurStyle, MaskFilter};
 
 pub(super) const DEVICE_ROW_H: f32 = 38.0;
 
@@ -156,22 +156,19 @@ impl IslandView {
     ) {
         let design_ctx = StyleContext::current();
         let fonts = &self.assets.fonts;
-        let hover = self.mouse_pos.filter(|&(x, y)| interactive && list.contains(Point::new(x, y)))
-            .map(|(_, y)| ((y - list.top + scroll) / DEVICE_ROW_H) as usize);
+        let _ = interactive;
         let mut paint = Paint::default();
         paint.set_color(theme::separator(20));
         canvas.save();
         canvas.clip_rect(list, ClipOp::Intersect, true);
+        let _optics = crate::graphics::ios27::clip_rect(canvas, list, ClipOp::Intersect, true);
         for (i, entry) in rows.into_iter().enumerate() {
             let row = Rect::from_xywh(list.left, list.top + i as f32 * DEVICE_ROW_H - scroll, list.width(), DEVICE_ROW_H);
             if !row.intersects(list) { continue; }
-            if i > 0 && hover != Some(i) && hover != Some(i - 1) {
+            if i > 0 {
                 canvas.draw_rect(Rect::new(row.left + 34.0, row.top, row.right - 6.0, row.top + 0.5), &paint);
             }
             let row_ink = theme::text(if entry.disconnected { TextRole::Disabled } else { TextRole::Primary });
-            if hover == Some(i) {
-                theme::draw_surface(canvas, row, 10.0, SurfaceRole::HoverSurface);
-            }
             let y = row.center_y();
             let gauge_x = row.right - 18.0;
             let name_x = row.left + 35.0;
@@ -186,6 +183,7 @@ impl IslandView {
                 &design_ctx.text(TextScale::Reading, TextInk::Color(tone)).align(TextAlign::Right));
             draw_list_battery(canvas, gauge_x, y, entry.reading);
         }
+        drop(_optics);
         canvas.restore();
     }
 

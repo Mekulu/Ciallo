@@ -1122,8 +1122,19 @@ impl SettingsPanel {
                 }
             }
             Action::KeepDraft => {
+                let is_blank = ["to", "cc", "bcc", "subject", "text"].into_iter()
+                    .all(|k| string(&m.draft[k]).trim().is_empty())
+                    && m.draft["files"].as_array().is_none_or(Vec::is_empty)
+                    && m.draft["reply"].is_null()
+                    && m.draft["forward"].is_null();
+                if is_blank && m.draft_dirty_timer.is_none() {
+                    m.close_page();
+                    self.scroll_y[MAIL_TAB] = 0.0;
+                    return;
+                }
                 let mut draft = m.draft.clone();
                 if let Some(fields) = draft.as_object_mut() { fields.remove("files"); }
+                m.draft_dirty_timer = None;
                 m.draft_write = Some((false, false, engine.keep_draft(draft)));
                 self.scroll_y[MAIL_TAB] = 0.0;
             }
@@ -1877,10 +1888,13 @@ impl SettingsPanel {
         };
         if !busy_notice.is_empty() {
             let tone = if self.mail.error { theme::accent(AccentRole::Red) } else { theme::accent(AccentRole::Green) };
-            let banner_h = Self::mail_text(canvas, assets, busy_notice, x + 12.0, y + 6.0, w - 24.0, tone);
-            let pill = Rect::from_xywh(x, y, w, banner_h + 12.0);
+            let design_ctx = StyleContext::current();
+            let mut spec = design_ctx.text(TextScale::Caption, TextInk::Color(tone));
+            spec.max_lines = None;
+            let p = assets.fonts.build_paragraph(busy_notice, &spec, (w - 24.0).max(1.0));
+            let pill = Rect::from_xywh(x, y, w, p.height() + 12.0);
             draw_surface(canvas, pill, 10.0, colors::with_alpha(tone, 0.12), 0.0);
-            let _ = Self::mail_text(canvas, assets, busy_notice, x + 12.0, y + 6.0, w - 24.0, tone);
+            p.paint(canvas, (x + 12.0, y + 6.0));
             y = pill.bottom + 8.0;
         }
         if let Some(form) = self.mail.form.clone() { return self.draw_mail_form(canvas, assets, x, y, w, &form); }

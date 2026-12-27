@@ -66,6 +66,12 @@ pub struct LyricRoll {
 
 impl LyricRoll {
     pub fn begin(&mut self, outgoing: Option<FrozenPage>, duration: f32) {
+        if duration <= 0.0 {
+            self.outgoing = None;
+            self.elapsed = 0.0;
+            self.duration = 0.0;
+            return;
+        }
         self.outgoing = outgoing;
         self.elapsed = 0.0;
         self.duration = duration;
@@ -93,7 +99,8 @@ impl LyricRoll {
         };
         let row = current.bounds;
         // Keep both baselines a full line apart, including at the crossover.
-        let position = lyric_spring(self.elapsed / self.duration);
+        let progress = if self.duration > 0.0 { self.elapsed / self.duration } else { 1.0 };
+        let position = lyric_spring(progress);
         let outgoing = 1.0 - smoothstep(0.10, 0.90, position);
         let incoming = smoothstep(0.04, 0.80, position);
         let travel = row.height() * 0.70;

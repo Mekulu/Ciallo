@@ -5,8 +5,10 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetAncestor, GetForegroundWindow, GetLastActivePopup,
     GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER,
-    SW_RESTORE, SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
+    IsWindowVisible, LockSetForegroundWindow, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GA_ROOTOWNER, GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, LSFW_LOCK, LSFW_UNLOCK, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_RESTORE, SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 
 /// 进程链：[(pid, 进程启动时间戳 100ns)]，从最近的子进程向上到顶层宿主应用
@@ -281,6 +283,204 @@ struct WindowInfo {
     title: String,
 }
 
+pub(crate) fn question_windows(agent: &str, chain: &ProcessChain, project: &str) -> Vec<isize> {
+    let processes = processes_map();
+    let programs = desktop_programs(agent);
+    let chain_pids: Vec<u32> = chain
+        .iter()
+        .filter_map(|&(pid, started)| (process_started(pid) == Some(started)).then_some(pid))
+        .collect();
+    let project_low = project.trim().to_lowercase();
+    let mut ranked: Vec<(u8, isize)> = enumerate_top_windows()
+        .into_iter()
+        .filter_map(|w| {
+            let in_chain = chain_pids.contains(&w.pid);
+            let in_prog = processes.get(&w.pid).is_some_and(|(_, exe)| {
+                programs.iter().any(|name| name.eq_ignore_ascii_case(exe))
+            });
+            if !in_chain && !in_prog {
+                return None;
+            }
+            let title_match = project_low.len() >= 2 && w.title.to_lowercase().contains(&project_low);
+            let rank = u8::from(title_match) * 2 + u8::from(in_chain);
+            Some((rank, w.hwnd.0 as isize))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::with_capacity(ranked.len());
+    for (_, hwnd) in ranked {
+        if !out.contains(&hwnd) {
+            out.push(hwnd);
+        }
+    }
+    out
+}
+
+fn above_normal_window(hwnd: HWND, skip_pids: &[u32]) -> Option<HWND> {
+    unsafe {
+        let mut cur = GetWindow(hwnd, GW_HWNDPREV).ok();
+        while let Some(w) = cur.filter(|h| !h.is_invalid()) {
+            if IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() {
+                let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(w, Some(&mut pid));
+                if (ex & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0)) == 0
+                    && !skip_pids.contains(&pid)
+                {
+                    return Some(w);
+                }
+            }
+            cur = GetWindow(w, GW_HWNDPREV).ok();
+        }
+    }
+    None
+}
+
+fn restore_foreground_only(target: HWND) {
+    unsafe {
+        if target.is_invalid()
+            || !IsWindowVisible(target).as_bool()
+            || IsIconic(target).as_bool()
+        {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if fg == target {
+            return;
+        }
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_invalid() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let tgt_tid = GetWindowThreadProcessId(target, None);
+        if fg_tid != 0 && fg_tid != cur_tid {
+            AttachThreadInput(cur_tid, fg_tid, 1);
+        }
+        if tgt_tid != 0 && tgt_tid != cur_tid {
+            AttachThreadInput(cur_tid, tgt_tid, 1);
+        }
+        let _ = SetForegroundWindow(target);
+        if tgt_tid != 0 && tgt_tid != cur_tid {
+            AttachThreadInput(cur_tid, tgt_tid, 0);
+        }
+        if fg_tid != 0 && fg_tid != cur_tid {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+/// Prevents UIA calls on a background agent window from stealing foreground or raising it
+/// above the window the user is currently working in.
+pub(crate) struct KeepBackground {
+    active: bool,
+    locked: bool,
+    prev_fg: Option<HWND>,
+    agent_z: Vec<(HWND, Option<HWND>)>,
+}
+
+impl KeepBackground {
+    pub(crate) fn capture(agent_handles: &[isize], fallback_fg: Option<isize>) -> Self {
+        let self_pid = std::process::id();
+        let prev_fg = unsafe {
+            let fg = GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            }
+            if !fg.is_invalid() && fg_pid != 0 && fg_pid != self_pid {
+                Some(fg)
+            } else {
+                fallback_fg
+                    .map(|raw| HWND(raw as *mut _))
+                    .filter(|&h| !h.is_invalid() && IsWindowVisible(h).as_bool())
+            }
+        };
+        let user_already_in_agent = prev_fg
+            .is_some_and(|fg| agent_handles.contains(&(fg.0 as isize)));
+        if user_already_in_agent {
+            return Self {
+                active: false,
+                locked: false,
+                prev_fg: None,
+                agent_z: Vec::new(),
+            };
+        }
+        let mut skip_pids = vec![self_pid];
+        for &h in agent_handles {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut pid)) };
+            if pid != 0 && !skip_pids.contains(&pid) {
+                skip_pids.push(pid);
+            }
+        }
+        let agent_z = agent_handles
+            .iter()
+            .map(|&h| {
+                let hwnd = HWND(h as *mut _);
+                (hwnd, above_normal_window(hwnd, &skip_pids))
+            })
+            .collect();
+        let locked = unsafe { LockSetForegroundWindow(LSFW_LOCK).is_ok() };
+        Self {
+            active: true,
+            locked,
+            prev_fg,
+            agent_z,
+        }
+    }
+
+    pub(crate) fn restore(&self) {
+        if !self.active {
+            return;
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            let stole_fg = self.agent_z.iter().any(|(h, _)| *h == fg);
+            for &(agent_hwnd, z_above) in &self.agent_z {
+                if let Some(above) = z_above.filter(|&a| IsWindowVisible(a).as_bool()) {
+                    let _ = SetWindowPos(
+                        agent_hwnd,
+                        Some(above),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+            if stole_fg {
+                if let Some(prev) = self.prev_fg {
+                    restore_foreground_only(prev);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        if !self.active {
+            return;
+        }
+        self.restore();
+        for delay in [50u64, 80, 90] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            self.restore();
+        }
+    }
+}
+
+impl Drop for KeepBackground {
+    fn drop(&mut self) {
+        if self.locked {
+            unsafe {
+                let _ = LockSetForegroundWindow(LSFW_UNLOCK);
+            }
+        }
+    }
+}
+
 fn enumerate_top_windows() -> Vec<WindowInfo> {
     let mut list: Vec<WindowInfo> = Vec::new();
     extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -411,6 +611,53 @@ mod session_window_tests {
 }
 
 /// 跳转到 Agent 会话所在 IDE/终端/桌面窗口
+// Never normalize a maximized editor, attach input queues, or redirect to an
+// Electron utility popup. Messenger activation keeps its own legacy policy.
+fn activate_agent_window(hwnd: HWND) -> bool {
+    unsafe {
+        if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
+        if GetForegroundWindow() != hwnd { let _ = SetForegroundWindow(hwnd); }
+        GetForegroundWindow() == hwnd && usable_agent_window(hwnd)
+    }
+}
+
+fn usable_agent_window(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    unsafe {
+        let mut cloaked = 0u32;
+        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+            && (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_err()
+                || cloaked == 0)
+    }
+}
+
+pub(crate) fn foreground_is_usable(hwnd: isize) -> bool {
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe { GetForegroundWindow() == hwnd && usable_agent_window(hwnd) }
+}
+
+fn show_antigravity(windows: &[WindowInfo], hints: &[String]) -> bool {
+    let all = processes_map();
+    let is_app = |pid| all.get(&pid).is_some_and(|(_, name)| name.eq_ignore_ascii_case("antigravity.exe"));
+    let candidates: Vec<_> = windows.iter().filter(|w| is_app(w.pid)).collect();
+    if candidates.len() > 1 {
+        return session_window(&candidates, hints, false, SessionWindow::Identified)
+            .is_some_and(|w| activate_agent_window(w.hwnd));
+    }
+    if let Some(w) = candidates.first() {
+        if foreground_is_usable(w.hwnd.0 as isize) { return true; }
+    }
+    // The installed client handles a second launch by showing or recreating
+    // the existing hub. This also works when it has no taskbar button.
+    if all.keys().any(|&pid| is_app(pid)) {
+        if let Some(home) = std::env::var_os("LOCALAPPDATA") {
+            let exe = std::path::PathBuf::from(home).join("Programs/antigravity/Antigravity.exe");
+            if exe.is_file() && shell_open(&exe.to_string_lossy(), None) { return true; }
+        }
+    }
+    candidates.first().is_some_and(|w| activate_agent_window(w.hwnd))
+}
+
 pub(crate) fn jump_to_session(chain: &ProcessChain, hints: &[String], agent: &str, policy: SessionWindow) -> bool {
     let windows = enumerate_top_windows();
     let lower_hints: Vec<String> = hints
@@ -419,6 +666,10 @@ pub(crate) fn jump_to_session(chain: &ProcessChain, hints: &[String], agent: &st
         .filter(|h| h.len() >= 2)
         .collect();
 
+    if agent == "agy" && policy == SessionWindow::BestEffort {
+        return show_antigravity(&windows, &lower_hints);
+    }
+
     // 1. 优先沿已记录进程链匹配（先精确匹配标题提示，再匹配任意可见主窗）
     for &(pid, started) in chain {
         if process_started(pid) != Some(started) {
@@ -426,7 +677,7 @@ pub(crate) fn jump_to_session(chain: &ProcessChain, hints: &[String], agent: &st
         }
         let cands: Vec<&WindowInfo> = windows.iter().filter(|w| w.pid == pid).collect();
         if let Some(window) = session_window(&cands, &lower_hints, true, policy) {
-            return activate_window(window.hwnd);
+            return activate_agent_window(window.hwnd);
         }
     }
 
@@ -448,7 +699,7 @@ pub(crate) fn jump_to_session(chain: &ProcessChain, hints: &[String], agent: &st
             .filter(|w| matched_pids.contains(&w.pid))
             .collect();
         if let Some(window) = session_window(&cands, &lower_hints, false, policy) {
-            return activate_window(window.hwnd);
+            return activate_agent_window(window.hwnd);
         }
     }
 

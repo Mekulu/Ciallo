@@ -112,8 +112,14 @@ fn replace_config(client: Client, file: &Value, exe: &str, port: u16, disconnect
                 }
                 let exe = bare_program(exe).ok_or_else(|| invalid("Antigravity 无法运行带空格的程序路径"))?;
                 let hook = |name| json!({"type":"command","command":format!("{exe} {HOOK_FLAG} agy {port} {name}"),"timeout":10});
-                let mut block = json!({"SessionStart":[hook("SessionStart")],"PreInvocation":[hook("PreInvocation")],
-                    "PostToolUse":[{"matcher":"","hooks":[hook("PostToolUse")]}],"Stop":[hook("Stop")]});
+                let ask_hook = json!({"type":"command","command":format!("{exe} {HOOK_FLAG} agy {port} PreToolUse"),"timeout":300});
+                let mut block = json!({
+                    "SessionStart":[hook("SessionStart")],
+                    "PreInvocation":[hook("PreInvocation")],
+                    "PreToolUse":[{"matcher":"ask_question","hooks":[ask_hook]}],
+                    "PostToolUse":[{"matcher":"","hooks":[hook("PostToolUse")]}],
+                    "Stop":[hook("Stop")]
+                });
                 if existing.is_some_and(|configured| configured["enabled"] == true) {
                     block["enabled"] = json!(true);
                 }

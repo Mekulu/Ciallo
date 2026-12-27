@@ -118,9 +118,15 @@ impl TranslationCard {
             Phase::Loading => "正在翻译…",
             Phase::Idle => "拖入文字即可翻译",
         };
+        let is_error = matches!(model.phase, Phase::Error(_));
         let body_weight = ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary)).weight;
-        let mut body_spec = ctx.text(TextScale::Display, TextInk::Role(TextRole::Primary)).with_weight(body_weight);
-        body_spec.letter_spacing = -0.45;
+        let mut body_spec = if is_error {
+            ctx.text(TextScale::Body, TextInk::Accent(AccentRole::Orange))
+        } else {
+            let mut s = ctx.text(TextScale::Display, TextInk::Role(TextRole::Primary)).with_weight(body_weight);
+            s.letter_spacing = -0.45;
+            s
+        };
         let mut cached = self.paragraphs.borrow_mut();
         if cached.as_ref().is_none_or(|p| p.ctx != ctx || p.width != width || p.output != output || p.original != model.source) {
             *cached = Some(Paragraphs {
@@ -192,9 +198,9 @@ impl TranslationCard {
         let right = rect.right - PAD;
         let width = (right - x).max(1.0);
         let mut controls = Vec::with_capacity(7);
-        let mut add_control = |id: Control, r: Rect| {
-            if hovered.is_some_and(|p| r.contains(p)) {
-                theme::draw_surface(canvas, r, 6.0, SurfaceRole::HoverSurface);
+        let mut add_control = |id: Control, r: Rect, radius: f32| {
+            if radius > 0.0 && hovered.is_some_and(|p| r.contains(p)) {
+                theme::draw_surface(canvas, r, radius, SurfaceRole::HoverSurface);
             }
             controls.push((id, r));
         };
@@ -215,7 +221,7 @@ impl TranslationCard {
         let target = language(&model.target);
         let tx = arrow_x + 12.0;
         let tw = fonts.measure_width(target, &primary).ceil();
-        add_control(Control::Picker, Rect::from_xywh(tx - 3.0, cy - 12.0, tw + 18.0, 24.0));
+        add_control(Control::Picker, Rect::from_xywh(tx - 3.0, cy - 12.0, tw + 18.0, 24.0), 6.0);
         fonts.draw_text_centered_y(canvas, target, tx, cy, tw + 1.0, &primary);
         chevron(canvas, tx + tw + 7.5, cy, self.picking, secondary.color);
 
@@ -226,9 +232,11 @@ impl TranslationCard {
             let choices = [Control::Chinese, Control::English, Control::Japanese];
             for (i, code) in LANGUAGES.into_iter().enumerate() {
                 let r = Rect::from_xywh(x + 2.0 + i as f32 * cell_w, group.top + 2.0, cell_w, 24.0);
-                add_control(choices[i], r);
                 if model.target == code {
                     theme::draw_surface(canvas, r, 12.0, SurfaceRole::ActivePill);
+                    add_control(choices[i], r, 0.0);
+                } else {
+                    add_control(choices[i], r, 12.0);
                 }
                 let spec = primary.align(skia_safe::textlayout::TextAlign::Center);
                 fonts.draw_text_centered_y(canvas, language(code), r.left, r.center_y(), r.width(), &spec);
@@ -246,14 +254,14 @@ impl TranslationCard {
         if !model.source.is_empty() {
             let original = if self.showing_source { "收起原文" } else { "查看原文" };
             let w = fonts.measure_width(original, &secondary).ceil();
-            add_control(Control::Original, Rect::from_xywh(x - 4.0, footer_y - 12.0, w + 23.0, 24.0));
+            add_control(Control::Original, Rect::from_xywh(x - 4.0, footer_y - 12.0, w + 23.0, 24.0), 6.0);
             fonts.draw_text_centered_y(canvas, original, x, footer_y, w + 1.0, &secondary);
             chevron(canvas, x + w + 9.0, footer_y, self.showing_source, secondary.color);
             if p.summary.did_exceed_max_lines() {
                 let full = if self.expanded { "收起全文" } else { "展开全文" };
                 let fx = x + w + 25.0;
                 let fw = fonts.measure_width(full, &secondary).ceil();
-                add_control(Control::Full, Rect::from_xywh(fx - 4.0, footer_y - 12.0, fw + 8.0, 24.0));
+                add_control(Control::Full, Rect::from_xywh(fx - 4.0, footer_y - 12.0, fw + 8.0, 24.0), 6.0);
                 fonts.draw_text_centered_y(canvas, full, fx, footer_y, fw + 1.0, &secondary);
             }
         }
@@ -266,7 +274,7 @@ impl TranslationCard {
         if let Some((id, label)) = action {
             let w = fonts.measure_width(label, &secondary).ceil();
             let r = Rect::from_xywh(right - w - 20.0, footer_y - 12.0, w + 24.0, 24.0);
-            add_control(id, r);
+            add_control(id, r, 6.0);
             let icon = if id == Control::Retry { draw_icon_refresh } else if copied { draw_icon_check } else { draw_icon_copy };
             icon(canvas, r.left + 8.0, footer_y, 13.0, if copied { accent } else { secondary.color });
             fonts.draw_text_centered_y(canvas, label, right - w, footer_y, w + 1.0, &secondary);

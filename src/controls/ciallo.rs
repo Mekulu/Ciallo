@@ -262,6 +262,10 @@ impl<K: Clone + PartialEq> Controls<K> {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
+
+    pub fn is_reduced(&self) -> bool {
+        self.reduced
+    }
     pub fn reduced(&self) -> bool {
         self.reduced
     }
@@ -917,6 +921,148 @@ pub(crate) fn render_liquid_tabs<F>(
 
     draw_skia_liquid_tab_pill(canvas, pill, radius, pc);
     draw_labels(canvas);
+}
+
+/// Renders a real GPU liquid-glass lens for a standalone selection indicator
+/// (such as the taskbar quota selector's active pill) under liquid glass materials.
+pub(crate) fn draw_liquid_indicator<F>(
+    canvas: &Canvas,
+    pill: Rect,
+    radius: f32,
+    content_bounds: Rect,
+    moving: bool,
+    reduced: bool,
+    draw_content: F,
+) -> bool
+where
+    F: FnOnce(&Canvas),
+{
+    let material = crate::design::context::UiCtx::current().material;
+    if reduced || !material.is_liquid() || !liquid_optics::active() {
+        return false;
+    }
+    let ios27 = material == crate::config::ShellMaterial::Ios27Glass;
+    if ios27 && !crate::graphics::ios27::live_lenses() {
+        return false;
+    }
+    let bounds = Box2::new(pill.left, pill.top, pill.width(), pill.height());
+    let mut lens = Lens::new(bounds, bounds.w.min(bounds.h), lens_surface());
+    lens.radius = radius;
+    lens.design = 120.0;
+    lens.press = if moving { 0.35 } else { 0.0 };
+    lens.refraction = Some(if moving { 26.0 } else { 18.0 });
+    lens.front = false;
+    let style = theme::surface_style(SurfaceRole::ActivePill);
+    lens.tint = rgb(style.fill);
+    lens.frost = (style.fill.a() as f32 / 255.0) * if moving { 0.45 } else { 0.72 };
+    lens.blur = 2.6;
+    lens.border_alpha = (style.stroke.a() as f32 / 255.0).max(0.28);
+    lens.bezel_shine = if moving { 0.48 } else { 0.34 };
+    lens.rim_boost = 1.25;
+    if ios27 {
+        adaptive_lens(&mut lens);
+        lens.bezel_shine = if moving { 0.44 } else { 0.30 };
+        lens.rim_boost = 1.15;
+    }
+    let Some(fg) = liquid_optics::record_ink(canvas, content_bounds, |c| {
+        let _mute = crate::graphics::ios27::opacity_scope(0.0);
+        draw_content(c);
+    }) else {
+        return false;
+    };
+    liquid_optics::submit_full(canvas, lens, None, Some(fg))
+}
+
+/// Renders a floating popover across all 4 shell materials:
+/// - `Plain`: crisp solid `SurfaceRole::Popup` card with soft drop shadow
+/// - `DarkGlass`: frosted Skia backdrop blur + dark glass `Popup` surface
+/// - `LiquidGlass`: real GPU liquid glass lens when settled (frosted fallback while animating)
+/// - `Ios27Glass`: real GPU adaptive liquid glass lens sampling the composited shell when settled
+pub(crate) fn draw_liquid_popover<F>(
+    canvas: &Canvas,
+    rect: Rect,
+    radius: f32,
+    progress: f32,
+    reduced: bool,
+    draw_body: F,
+) where
+    F: FnOnce(&Canvas),
+{
+    let material = crate::design::context::UiCtx::current().material;
+    let ios27 = material == crate::config::ShellMaterial::Ios27Glass;
+    let settled = progress >= 0.99;
+    let gpu_ready = settled
+        && !reduced
+        && material.is_liquid()
+        && liquid_optics::active()
+        && (!ios27 || crate::graphics::ios27::live_lenses());
+
+    if gpu_ready {
+        let bounds = Box2::new(rect.left, rect.top, rect.width(), rect.height());
+        let mut lens = Lens::new(bounds, bounds.w.min(bounds.h), lens_surface());
+        lens.radius = radius;
+        lens.design = 120.0;
+        lens.refraction = Some(if ios27 { 20.0 } else { 18.0 });
+        lens.front = false;
+        let style = theme::surface_style(SurfaceRole::Popup);
+        lens.tint = rgb(style.fill);
+        lens.frost = (style.fill.a() as f32 / 255.0) * 0.84;
+        lens.blur = 4.2;
+        lens.border_alpha = (style.stroke.a() as f32 / 255.0).max(0.32);
+        lens.bezel_shine = 0.36;
+        lens.rim_boost = 1.2;
+        if ios27 {
+            let ctx = crate::design::context::UiCtx::current();
+            let strength = ctx.ios27.control_strength();
+            adaptive_lens(&mut lens);
+            lens.blur = (if ctx.enhanced { 7.5 } else { 5.5 }) * strength;
+            lens.bezel_shine = 0.34;
+            lens.rim_boost = 1.15;
+        }
+        let mut body_opt = Some(draw_body);
+        let fg = liquid_optics::record_ink(canvas, rect, |c| {
+            let _mute = crate::graphics::ios27::opacity_scope(0.0);
+            c.save();
+            c.clip_rrect(skia_safe::RRect::new_rect_xy(rect, radius, radius), ClipOp::Intersect, true);
+            if let Some(f) = body_opt.take() {
+                f(c);
+            }
+            c.restore();
+        });
+        if fg.is_some() && liquid_optics::submit_full(canvas, lens, None, fg) {
+            return;
+        }
+        if let Some(f) = body_opt.take() {
+            draw_popover_fallback(canvas, rect, radius, material, f);
+        }
+        return;
+    }
+
+    draw_popover_fallback(canvas, rect, radius, material, draw_body);
+}
+
+fn draw_popover_fallback<F>(
+    canvas: &Canvas,
+    rect: Rect,
+    radius: f32,
+    material: crate::config::ShellMaterial,
+    draw_body: F,
+) where
+    F: FnOnce(&Canvas),
+{
+    let blur = match material {
+        crate::config::ShellMaterial::Plain => 0.0,
+        crate::config::ShellMaterial::DarkGlass => 10.0,
+        crate::config::ShellMaterial::LiquidGlass => 8.0,
+        crate::config::ShellMaterial::Ios27Glass => {
+            10.0 * crate::design::context::UiCtx::current().ios27.floating_blur(1.0)
+        }
+    };
+    theme::draw_popover_backdrop(canvas, rect, radius, blur);
+    canvas.save();
+    canvas.clip_rrect(skia_safe::RRect::new_rect_xy(rect, radius, radius), ClipOp::Intersect, true);
+    draw_body(canvas);
+    canvas.restore();
 }
 
 pub(crate) fn draw_recessed_dock(canvas: &Canvas, rect: Rect, radius: f32) {

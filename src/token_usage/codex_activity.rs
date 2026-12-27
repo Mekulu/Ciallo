@@ -47,7 +47,20 @@ struct AbortedTurn {
     ended_at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DesktopQuestion {
+    pub agent: &'static str,
+    pub session: String,
+    pub project: String,
+    pub at: u64,
+    pub detail: String,
+    pub questions: Vec<crate::agent_hub::Question>,
+    pub(crate) call: Option<String>,
+    pub(super) asynchronous: bool,
+}
+
 struct Turn {
+    question: Option<DesktopQuestion>,
     id: String,
     since: u64,
     updated_at: u64,
@@ -107,6 +120,7 @@ impl Reader {
                 let (Some(id), at) = (id, timestamp()) else { return };
                 if at > 0 && self.turn.as_ref().is_none_or(|turn| turn.id != id) {
                     self.turn = Some(Turn {
+                        question: None,
                         id: id.to_owned(), since: at, updated_at: at, step: "思考中".into(), call_id: None,
                         final_reply: String::new(), context: ResultContext::default(),
                     });
@@ -187,6 +201,17 @@ impl Reader {
                     }
                     "item_completed" => {
                         let item = &payload["item"];
+                        if matches!(item["type"].as_str(), Some("AgentMessage" | "agent_message"))
+                            && item["questions"].as_array().is_some_and(|q| !q.is_empty())
+                            && turn.question.is_none()
+                        {
+                            turn.question = Some(DesktopQuestion {
+                                agent: "codex", session: String::new(), project: String::new(), at,
+                                questions: crate::agent_hub::parse_questions(item),
+                                detail: crate::agent_hub::question_detail(item),
+                                call: None, asynchronous: true,
+                            });
+                        }
                         match item["type"].as_str() {
                             Some("AgentMessage" | "agent_message") if item["phase"] == "final_answer" =>
                                 remember_reply(&mut turn.final_reply, &item["content"]),
@@ -212,9 +237,28 @@ impl Reader {
             _ => return,
         }
         let call_id = payload["call_id"].as_str();
+        if kind == "message" && payload["role"] == "user" {
+            turn.question = None;
+        }
+        if kind == "function_call_output" && turn.question.as_ref().is_some_and(|q|
+            q.call.is_some() && q.call.as_deref() == call_id && (!q.asynchronous
+                || payload["output"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .is_some_and(|out| out["accepted"] == false || out.get("answers").is_some())))
+        {
+            turn.question = None;
+        }
         match kind {
             "function_call" | "custom_tool_call" => {
                 let name = payload["name"].as_str().unwrap_or_default();
+                if crate::agent_hub::question_tool(name) {
+                    let args = payload["arguments"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    turn.question = Some(DesktopQuestion {
+                        agent: "codex", session: String::new(), project: String::new(), at,
+                        questions: crate::agent_hub::parse_questions(args.as_ref().unwrap_or(&payload["arguments"])),
+                        detail: crate::agent_hub::question_detail(args.as_ref().unwrap_or(&payload["arguments"])),
+                        call: call_id.map(str::to_owned), asynchronous: name.ends_with("_async"),
+                    });
+                }
                 let command = payload["arguments"].as_str().and_then(|args| serde_json::from_str::<Value>(args).ok())
                     .as_ref().or_else(|| payload.get("arguments").filter(|args| args.is_object()))
                     .and_then(|args| command_step(name, args))
@@ -230,6 +274,12 @@ impl Reader {
             }
             _ => {}
         }
+    }
+
+    pub fn question(&self, session: &str, project: &str, now: u64) -> Option<DesktopQuestion> {
+        let q = self.turn.as_ref()?.question.as_ref()?;
+        if !self.desktop || session.is_empty() || now.saturating_sub(q.at) >= 3_600_000 { return None; }
+        Some(DesktopQuestion { session: session.into(), project: project.into(), ..q.clone() })
     }
 
     pub fn result(&self, session: &str, project: &str, now: u64) -> Option<DesktopResult> {
@@ -370,6 +420,21 @@ fn command_literal(expression: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_question_accepted_is_not_an_answer() {
+        let mut r = Reader::default();
+        r.record(&json!({"type":"session_meta","payload":{"originator":"Codex Desktop"}}), || 1);
+        r.record(&json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}), || 2);
+        r.record(&json!({"type":"response_item","payload":{"type":"function_call","call_id":"q",
+            "name":"request_user_input_async","arguments":json!({"questions":[{"title":"选择","options":["A","B"]}]}).to_string()}}), || 3);
+        r.record(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"q",
+            "output":json!({"accepted":true}).to_string()}}), || 4);
+        let q = r.question("s", "p", 5).unwrap();
+        assert_eq!(q.detail, "选择 · A / B");
+        r.record(&json!({"type":"response_item","payload":{"type":"message","role":"user"}}), || 6);
+        assert!(r.question("s", "p", 7).is_none());
+    }
     use serde_json::json;
 
     #[test]

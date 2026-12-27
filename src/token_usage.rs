@@ -19,7 +19,7 @@ pub(crate) use ledger::Ledger;
 pub(crate) use ledger::{ReceiptRounds, ReceiptUsage};
 mod output;
 pub use output::hash_account;
-pub(crate) use codex_activity::{DesktopAborted, DesktopActivity, DesktopResult};
+pub(crate) use codex_activity::{DesktopAborted, DesktopActivity, DesktopQuestion, DesktopResult};
 use output::sha256;
 
 const MAX_READ: u64 = 64 * 1024 * 1024;
@@ -177,6 +177,7 @@ pub struct UsageSnapshot {
     pub rates: Value,
     pub(crate) receipt_rounds: Arc<ReceiptRounds>,
     pub(crate) desktop_activity: Vec<DesktopActivity>,
+    pub(crate) desktop_questions: Vec<DesktopQuestion>,
     pub(crate) desktop_results: Vec<DesktopResult>,
     pub(crate) desktop_aborts: Vec<DesktopAborted>,
     pub(crate) codex_delegated: Arc<BTreeSet<String>>,
@@ -373,6 +374,7 @@ impl Scanner {
             ready: true, totals, by_agent, rates,
             receipt_rounds: Arc::new(self.ledger.receipt_rounds(now_ms)),
             desktop_activity,
+            desktop_questions: self.ledger.desktop_questions(now_ms),
             desktop_results: self.ledger.desktop_results(now_ms),
             desktop_aborts: self.ledger.desktop_aborts(now_ms),
             codex_delegated: Arc::new(self.ledger.codex_delegated()),

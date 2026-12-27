@@ -1015,6 +1015,37 @@ impl Default for MonitorCardConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedWeatherPlace {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    pub coords: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u32>,
+}
+
+impl SavedWeatherPlace {
+    pub fn from_place(place: &crate::weather_api::WeatherPlace) -> Self {
+        Self {
+            name: place.name.clone(),
+            region: place.region.clone(),
+            coords: place.coords.clone(),
+            code: place.code,
+        }
+    }
+
+    pub fn to_place(&self) -> crate::weather_api::WeatherPlace {
+        crate::weather_api::WeatherPlace {
+            code: self.code,
+            name: self.name.clone(),
+            region: self.region.clone(),
+            coords: self.coords.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PluginEntry {
     #[serde(default)]
@@ -1025,6 +1056,8 @@ pub struct PluginEntry {
     pub region: Option<String>,
     #[serde(rename = "At", default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    #[serde(rename = "SavedPlaces", default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_places: Vec<SavedWeatherPlace>,
     #[serde(rename = "Work", default, skip_serializing_if = "Option::is_none")]
     pub work: Option<String>,
     #[serde(rename = "Break", default, skip_serializing_if = "Option::is_none")]
@@ -1983,6 +2016,59 @@ impl ConfigStore {
         entry.at = Some(coords.to_string());
         entry.region = (!region.is_empty()).then(|| region.to_string());
         self.save();
+    }
+
+    pub fn current_weather_place(&self, fallback_city: &str) -> Option<crate::weather_api::WeatherPlace> {
+        let entry = self.cfg.plugins.get("weather");
+        let coords = entry.and_then(|e| e.at.as_deref()).map(str::trim).filter(|s| !s.is_empty())?;
+        let name = entry.and_then(|e| e.city.as_deref()).map(str::trim).filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_city.trim());
+        if name.is_empty() { return None; }
+        let region = entry.and_then(|e| e.region.as_deref()).unwrap_or("").to_string();
+        let code = entry.and_then(|e| e.saved_places.iter().find(|p| p.coords == coords).and_then(|p| p.code));
+        Some(crate::weather_api::WeatherPlace {
+            code,
+            name: name.to_string(),
+            region,
+            coords: coords.to_string(),
+        })
+    }
+
+    pub fn weather_saved_places(&self) -> Vec<crate::weather_api::WeatherPlace> {
+        self.cfg.plugins.get("weather")
+            .map(|entry| entry.saved_places.iter().map(SavedWeatherPlace::to_place).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn is_weather_place_saved(&self, coords: &str) -> bool {
+        !coords.is_empty() && self.cfg.plugins.get("weather")
+            .is_some_and(|entry| entry.saved_places.iter().any(|p| p.coords == coords))
+    }
+
+    pub fn toggle_weather_saved_place(&mut self, place: &crate::weather_api::WeatherPlace) -> bool {
+        if place.coords.trim().is_empty() || place.name.trim().is_empty() { return false; }
+        let entry = self.cfg.plugins.entry("weather".into()).or_default();
+        if let Some(pos) = entry.saved_places.iter().position(|p| p.coords == place.coords) {
+            entry.saved_places.remove(pos);
+            self.save();
+            false
+        } else {
+            if entry.saved_places.len() >= 10 {
+                entry.saved_places.pop();
+            }
+            entry.saved_places.insert(0, SavedWeatherPlace::from_place(place));
+            self.save();
+            true
+        }
+    }
+
+    pub fn remove_weather_saved_place(&mut self, coords: &str) {
+        let Some(entry) = self.cfg.plugins.get_mut("weather") else { return };
+        let before = entry.saved_places.len();
+        entry.saved_places.retain(|p| p.coords != coords);
+        if entry.saved_places.len() != before {
+            self.save();
+        }
     }
 
     pub fn set_plugin_offset(&mut self, id: &str, offset_ms: i32) {

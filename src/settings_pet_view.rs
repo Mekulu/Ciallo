@@ -86,8 +86,9 @@ impl SettingsPanel {
         divider.set_color(theme::separator(17));
         canvas.draw_line((x + 14.0, y + 54.0), (x + w - 14.0, y + 54.0), &divider);
         fonts.draw_text_centered_y(canvas, "宠物大小", x + 14.0, y + 78.0, 100.0, &label);
+        let has_custom_pos = cfg.x.is_some() || cfg.y.is_some();
         self.draw_notice_action(canvas, assets, Rect::from_xywh(x + w - 285.0, y + 64.0, 120.0, 28.0),
-            "重置桌面位置", SettingsAction::Pet(Action::Reset), true);
+            "重置桌面位置", SettingsAction::Pet(Action::Reset), has_custom_pos);
         let hovered = (0..3).find(|&i| self.hovered == Some(SettingsAction::Pet(Action::Scale(i))));
         let size = pet_sprite::size_index(cfg.scale);
         let control = Rect::from_xywh(x + w - 155.0, y + 64.0, 141.0, 28.0);

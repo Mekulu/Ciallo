@@ -139,6 +139,7 @@ impl IslandView {
         let clip_vp = Rect::new(viewport.left - 10.0, viewport.top, viewport.right + 10.0, viewport.bottom + 6.0);
         canvas.save();
         canvas.clip_rect(clip_vp, ClipOp::Intersect, true);
+        let _optics = crate::graphics::ios27::clip_rect(canvas, clip_vp, ClipOp::Intersect, true);
         let mut y = viewport.top - self.quota_usage_scroll;
         if rows.is_empty() {
             fonts.draw_text(canvas, if quota.usage.ready { "今天暂无会话" } else { "正在读取本机会话…" }, viewport.left + 8.0, y + 12.0, viewport.width() - 16.0,
@@ -197,12 +198,15 @@ impl IslandView {
             let limit = Rect::new(viewport.left + 8.0, y, viewport.right - 10.0, y + desired * reveal);
             canvas.save();
             canvas.clip_rect(limit, ClipOp::Intersect, true);
+            let _round_optics = crate::graphics::ios27::clip_rect(canvas, limit, ClipOp::Intersect, true);
             if rounds.is_empty() {
                 let note = match opened.as_deref() { None => "读取中…", Some(Err(_)) => "会话日志已不可用", _ => "没有可显示的逐轮记录" };
                 fonts.draw_text(canvas, note, limit.left, y + 7.0, limit.width(), &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
             }
             for (i, round) in rounds.iter().take(self.today_shown).enumerate() {
                 let top = y + 76.0 * i as f32;
+                if top + 76.0 <= viewport.top || top + 76.0 <= limit.top { continue; }
+                if top >= viewport.bottom || top >= limit.bottom { break; }
                 if i > 0 { canvas.draw_line((limit.left, top), (limit.right, top), &line); }
                 let date = token::time_label(round["at"].as_u64().unwrap_or(0));
                 fonts.draw_text(canvas, &date, limit.left, top + 4.0, 106.0, &design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)));
@@ -214,12 +218,14 @@ impl IslandView {
                     &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Primary)).max_lines(2));
                 let tools: Vec<_> = round["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 let mut x = limit.left;
+                let hover_pt = self.mouse_pos.map(|p| Point::new(p.0, p.1))
+                    .filter(|pt| viewport.contains(*pt) && limit.contains(*pt));
                 for tool in tools.iter().take(3).map(|name| name.to_string()).chain((tools.len() > 3).then(|| format!("+{}", tools.len() - 3))) {
                     let width = (fonts.measure_width(&tool, &design_ctx.text(TextScale::Micro, TextInk::Role(TextRole::Primary))) + 11.0).min(70.0);
                     let badge = Rect::from_xywh(x, top + 55.0, width, 16.0);
                     theme::draw_surface(canvas, badge, 5.0, SurfaceRole::ControlWell);
                     fonts.draw_text_centered_y(canvas, &tool, x + 4.0, badge.center_y(), width - 8.0, &design_ctx.text(TextScale::Micro, TextInk::Role(TextRole::Secondary)));
-                    if tool.starts_with('+') && self.mouse_pos.is_some_and(|p| badge.contains(Point::new(p.0, p.1))) {
+                    if tool.starts_with('+') && hover_pt.is_some_and(|pt| badge.contains(pt)) {
                         tooltip = Some((badge.center_x(), badge.top, tools.iter().skip(3).take(9).map(|s| s.to_string()).collect()));
                     }
                     x += width + 5.0;
@@ -230,7 +236,7 @@ impl IslandView {
                 let metrics = Rect::from_xywh(limit.right - 192.0, top + 51.0, 192.0, 22.0);
                 fonts.draw_text_centered_y(canvas, &values, metrics.left, metrics.center_y(), metrics.width(),
                     &design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
-                if self.mouse_pos.is_some_and(|p| metrics.contains(Point::new(p.0, p.1))) {
+                if hover_pt.is_some_and(|pt| metrics.contains(pt)) {
                     tooltip = Some((metrics.center_x(), metrics.top, ["input","cached","write","output"].into_iter()
                         .zip(["输入","缓存读","缓存写","输出"]).map(|(key,label)|
                             format!("{label} {}", token::count(sum[key].as_u64().unwrap_or(0)))).collect()));
@@ -245,9 +251,11 @@ impl IslandView {
                     }
                 }
             }
+            drop(_round_optics);
             canvas.restore();
             y += desired * reveal;
         }
+        drop(_optics);
         canvas.restore();
         self.scrollbars.draw(canvas, ScrollArea::Today, viewport, content_h, self.quota_usage_scroll, interactive);
         if let Some((x,y,lines)) = tooltip { self.draw_today_tip(canvas, body, x, y, &lines); }

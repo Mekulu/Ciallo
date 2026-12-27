@@ -1,5 +1,6 @@
 use super::core::{bezier_ease, lerp, EASE_OUT};
 use crate::assets::tokens::colors;
+use crate::design::{context::UiCtx, roles::{AccentRole, SurfaceRole}};
 use crate::primitives::{draw_icon_check, draw_progress_ring, draw_surface};
 use skia_safe::{Canvas, Rect};
 
@@ -72,7 +73,6 @@ impl<T: Clone + PartialEq> PressHold<T> {
             Phase::Completed { elapsed } => {
                 *elapsed += dt;
                 if *elapsed >= COMPLETION_TIME { self.reset(); }
-                else if reduced { return (false, None); }
             }
         }
         (true, None)
@@ -115,20 +115,23 @@ impl<T: Clone + PartialEq> PressHold<T> {
             canvas.scale((frame.scale, frame.scale));
             canvas.translate((-cx, -cy));
         }
+        let ctx = UiCtx::current();
+        let red = ctx.accent_color(AccentRole::Red);
         if let Some(frame) = frame.as_ref().filter(|frame| frame.completed) {
-            draw_surface(canvas, rect, radius, colors::with_alpha(colors::RED, 0.14 * frame.opacity), 0.0);
-            draw_icon_check(canvas, cx, cy, radius * 0.9, colors::with_alpha(colors::RED, frame.opacity));
+            draw_surface(canvas, rect, radius, colors::with_alpha(red, 0.14 * frame.opacity), 0.0);
+            draw_icon_check(canvas, cx, cy, radius * 0.9, colors::with_alpha(red, frame.opacity));
         } else {
             let opacity = if hovered { 1.0 } else { frame.as_ref().map_or(0.0, |frame| frame.opacity) };
             if opacity > 0.0 {
-                let fill = colors::with_alpha(colors::rgb(255, 255, 255), (22.0 / 255.0) * opacity);
-                draw_surface(canvas, rect, radius, fill, 0.0);
+                let hover_fill = ctx.controls().surface(SurfaceRole::HoverSurface).fill;
+                let alpha = (f32::from(hover_fill.a()) / 255.0) * opacity;
+                draw_surface(canvas, rect, radius, colors::with_alpha(hover_fill, alpha), 0.0);
             }
             draw_icon(canvas);
         }
         if let Some(frame) = frame {
             draw_progress_ring(canvas, cx, cy, radius * 2.0 - 2.0, 1.8, Some(frame.progress),
-                colors::with_alpha(colors::RED, 0.85 * frame.opacity), colors::with_alpha(colors::RED, 0.17 * frame.opacity));
+                colors::with_alpha(red, 0.85 * frame.opacity), colors::with_alpha(red, 0.17 * frame.opacity));
         }
         canvas.restore_to_count(save);
     }

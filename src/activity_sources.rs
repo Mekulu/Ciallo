@@ -585,20 +585,22 @@ impl ActivitySourcesBridge {
         dt: f32,
         viewing: bool,
     ) {
-        let (top_ask, unseen_results) = hub.notice_snapshot();
+        let (asks, unseen_results) = hub.notice_snapshot();
 
         // 1. Agent 审批挂起（P1 重要提醒，右侧优先侧岛）
-        let active_ask_id = top_ask.as_ref().map(|a| format!("agent:ask:{}", a.ask_id));
+
         let stale_asks: Vec<String> = engine
             .items
             .iter()
-            .filter(|it| it.id.starts_with("agent:ask:") && Some(&it.id) != active_ask_id.as_ref())
+            .filter(|it| it.id.strip_prefix("agent:ask:").and_then(|id| id.parse::<u64>().ok())
+                .is_some_and(|id| !asks.iter().any(|a| a.ask_id == id)))
             .map(|it| it.id.clone())
             .collect();
         for id in stale_asks {
             engine.remove(&id);
         }
-        if let Some(ask) = &top_ask {
+        for ask in &asks {
+            let status = if ask.question { "待回答" } else { "待批准" };
             let id = format!("agent:ask:{}", ask.ask_id);
             let ep = engine
                 .get(&id)
@@ -608,19 +610,20 @@ impl ActivitySourcesBridge {
             payload: NoticePayload::Agents(vec![AgentReceipt {
                     id: ask.session_id.clone(), epoch: ep, agent: ask.agent.clone(),
                     name: AgentHub::agent_display_name(&ask.agent).into(), project: ask.project.clone(),
-                    status: "待批准".into(), summary: ask.detail.clone(), elapsed: String::new(), accent: ActivityTone::Warning.marker(),
+                    status: status.into(), summary: ask.detail.clone(), elapsed: String::new(), accent: ActivityTone::Warning.marker(),
                     error: None, context: Default::default(), usage: None,
                 }]), run_phase: None,
                 id,
                 epoch: ep,
                 kind: ActivityKind::AgentAsk,
                 priority: Priority::P1,
-                presentation: Presentation::Pending,
+                // The full card already announced this request. Never replay a banner.
+                presentation: Presentation::Ongoing,
                 side: SideSlot::Right,
-                title: format!("{} 等待批准", AgentHub::agent_display_name(&ask.agent)),
-                summary: "待批准".into(),
+                title: format!("{} {}", AgentHub::agent_display_name(&ask.agent), if ask.question { "等待回答" } else { "等待批准" }),
+                summary: status.into(),
                 details: ask.detail.clone(),
-                accent: ActivityTone::Warning.marker(),
+                accent: if ask.question { ActivityTone::Info } else { ActivityTone::Warning }.marker(),
                 progress: None,
                 duration_s: 3.0,
                 unavailable: false,

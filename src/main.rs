@@ -702,6 +702,7 @@ impl DualHost for AppHost {
         self.hub.tick();
         self.hub.observe_desktop_results(&self.quota.usage.desktop_results);
         self.hub.observe_desktop_aborts(&self.quota.usage.desktop_aborts);
+        self.hub.observe_questions(&self.quota.usage.desktop_questions);
 
         self.island.sync_quota_height(&self.store, &self.quota);
         let busy = self.island.is_busy();

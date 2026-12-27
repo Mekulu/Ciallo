@@ -95,8 +95,9 @@ float4 controlPixel(float4 position : SV_Position) : SV_Target {
     float2 offset = -dir * uRefract * pow(edge, 1.6);
     float lod = max(lerp(uBlurCenter, uBlurEdge, pow(edge, 1.3)) + uBlurShift, 0.0);
     if (uProfile.y > 0.5) {
-        float3 nearby = uBack.SampleLevel(linearMipClamp, position.xy / uScreen.zw, 5.0).rgb;
+        float4 nearbySample = uBack.SampleLevel(linearMipClamp, position.xy / uScreen.zw, 5.0);
         float3 baseGlass = frosted(origin + offset, uFrostBlur);
+        float3 nearby = nearbySample.a > 1e-4 ? saturate(nearbySample.rgb / nearbySample.a) : baseGlass;
         float3 adaptive = adaptiveVeil(baseGlass, nearby, uFrost);
         float rimWidth = 1.0 - smoothstep(0.0, 1.15 * uDevicePx, -dist);
         float key = saturate(dot(dir, float2(-0.707107, -0.707107)));

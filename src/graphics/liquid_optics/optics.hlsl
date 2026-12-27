@@ -818,7 +818,8 @@ float4 glassPixel(float4 position : SV_Position) : SV_Target {
 
   // Frosted resting state: a still lens is the flat highlight colour.
   if (uProfile.y > 0.5) {
-    float3 nearby = uBack.SampleLevel(linearMipClamp, position.xy / uScreen.zw, 5.0).rgb;
+    float4 nearbySample = uBack.SampleLevel(linearMipClamp, position.xy / uScreen.zw, 5.0);
+    float3 nearby = nearbySample.a > 1e-4 ? saturate(nearbySample.rgb / nearbySample.a) : glass;
     glass = adaptiveVeil(glass, nearby, frostCover);
   } else {
     glass = lerp(glass, lerp(uColor, uBlobLook.rgb, own), frostCover * step(0.5, uTextured));

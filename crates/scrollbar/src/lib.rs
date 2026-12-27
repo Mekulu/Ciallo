@@ -55,22 +55,32 @@ impl<K: Copy + Eq> Scrollbars<K> {
         let travel = track - thumb_h;
         let offset = offset.clamp(0.0, limit);
         let y = viewport.top + 4.0 + travel * (offset / limit);
-        let thumb = Rect::from_xywh(viewport.right - 5.5, y, 3.5, thumb_h);
-        let mut hit = Rect::new(viewport.right - 11.0, viewport.top, viewport.right + 1.0, viewport.bottom);
+        let mut hit = Rect::new(viewport.right - 14.0, viewport.top, viewport.right + 1.0, viewport.bottom);
         if !canvas.local_clip_bounds().is_some_and(|clip| hit.intersect(clip)) { return; }
 
+        let hot = self.drag.is_some_and(|(k, _)| k == key)
+            || self.pointer.is_some_and(|p| hit.contains(p));
+        let thumb_w = if hot { 5.5 } else { 3.5 };
+        let thumb_r = thumb_w * 0.5;
+        let thumb = Rect::from_xywh(viewport.right - 2.0 - thumb_w, y, thumb_w, thumb_h);
+
         let previous = self.bars.iter().position(|b| b.key == key);
-        let remaining = previous.map_or(HOLD + FADE, |i| {
-            let b = &self.bars[i];
-            if (offset - b.offset).abs() > 0.01 { HOLD + FADE } else { b.remaining }
-        });
+        let remaining = if hot {
+            HOLD + FADE
+        } else {
+            previous.map_or(HOLD + FADE, |i| {
+                let b = &self.bars[i];
+                if (offset - b.offset).abs() > 0.01 { HOLD + FADE } else { b.remaining }
+            })
+        };
         let bar = Bar { key, viewport, hit, thumb, travel, limit, offset, remaining, active: true };
         if let Some(i) = previous { self.bars[i] = bar; } else { self.bars.push(bar); }
         let alpha = f32::from(coverage(remaining)) / 255.0;
         if alpha > 0.0 {
             let mut paint = Paint::default();
-            paint.set_anti_alias(true).set_color(ink.with_a((ink.a() as f32 * alpha).round() as u8));
-            canvas.draw_round_rect(thumb, 1.75, 1.75, &paint);
+            let base_a = if hot { (f32::from(ink.a()) * 1.25).min(255.0) } else { f32::from(ink.a()) };
+            paint.set_anti_alias(true).set_color(ink.with_a((base_a * alpha).round() as u8));
+            canvas.draw_round_rect(thumb, thumb_r, thumb_r, &paint);
         }
     }
 
@@ -108,12 +118,23 @@ impl<K: Copy + Eq> Scrollbars<K> {
 
     pub fn press(&mut self, x: f32, y: f32) -> Option<(K, f32)> {
         let p = Point::new(x, y);
-        let b = self.bars.iter_mut().rev().find(|b| b.hit.contains(p)
-            && y >= b.thumb.top - 2.0 && y <= b.thumb.bottom + 2.0)?;
+        let b = self.bars.iter_mut().rev().find(|b| b.hit.contains(p))?;
         self.pointer = Some(p);
-        self.drag = Some((b.key, y - b.thumb.top));
         b.remaining = HOLD + FADE;
-        Some((b.key, b.offset))
+        if y >= b.thumb.top - 2.0 && y <= b.thumb.bottom + 2.0 {
+            self.drag = Some((b.key, y - b.thumb.top));
+            Some((b.key, b.offset))
+        } else {
+            let half = b.thumb.height() * 0.5;
+            let fraction = if b.travel > 0.0 {
+                ((y - half - b.viewport.top - 4.0) / b.travel).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            b.offset = fraction * b.limit;
+            self.drag = Some((b.key, half));
+            Some((b.key, b.offset))
+        }
     }
 
     pub fn moved(&mut self, x: f32, y: f32) -> Option<(K, f32)> {
@@ -143,7 +164,12 @@ impl<K: Copy + Eq> Scrollbars<K> {
     pub fn tick(&mut self, dt: f32, reduced_motion: bool) -> bool {
         let mut dirty = false;
         for b in &mut self.bars {
-            if self.drag.is_some_and(|(key, _)| key == b.key) { continue; }
+            if self.drag.is_some_and(|(key, _)| key == b.key)
+                || self.pointer.is_some_and(|p| b.hit.contains(p))
+            {
+                b.remaining = HOLD + FADE;
+                continue;
+            }
             let before = b.remaining;
             b.remaining = (before - dt.max(0.0)).max(0.0);
             if reduced_motion && b.remaining <= FADE { b.remaining = 0.0; }
@@ -171,11 +197,15 @@ mod tests {
             surface.peek_pixels().unwrap().get_color((96, 15)).a()
         };
         assert_eq!(paint(&mut bars, &mut surface), 255);
+        // Hovering over the scrollbar keeps it visible while pointer stays on the track.
         bars.moved(96.0, 15.0);
+        assert!(!bars.tick(HOLD + FADE, false));
+        assert_eq!(paint(&mut bars, &mut surface), 255);
+        // Moving away from the scrollbar lets it fade after HOLD.
+        bars.moved(20.0, 15.0);
         assert!(!bars.tick(HOLD, false));
         assert!(bars.tick(FADE / 2.0, false));
         assert!((120..=135).contains(&paint(&mut bars, &mut surface)));
-        bars.moved(96.0, 15.0);
         assert!(bars.tick(1.0, false));
         assert_eq!(paint(&mut bars, &mut surface), 0);
         assert!(!bars.tick(1.0, false));
@@ -187,8 +217,14 @@ mod tests {
         assert_eq!(bars.moved(-50.0, 500.0), Some((1, 420.0)));
         assert_eq!(bars.release(-50.0, 0.0), Some((1, 0.0)));
         assert!(!bars.captured());
+        bars.leave();
         assert!(bars.tick(HOLD + 0.01, true));
         assert_eq!(paint(&mut bars, &mut surface), 0);
+        // Clicking the empty track below the thumb jumps directly to that scroll offset.
+        let jumped = bars.press(96.0, 150.0).expect("track click jumps");
+        assert_eq!(jumped.0, 1);
+        assert!(jumped.1 > 200.0);
+        assert!(bars.release(96.0, 150.0).is_some());
     }
 
     #[test]

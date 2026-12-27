@@ -65,6 +65,23 @@ impl Field {
                     self.caret = previous;
                 }
             }
+            InputEvent::KeyDelete if self.preedit.is_empty() => {
+                if self.selected {
+                    self.text.clear();
+                    self.caret = 0;
+                    self.selected = false;
+                } else if let Some(ch) = self.text[self.caret..].chars().next() {
+                    self.text.drain(self.caret..self.caret + ch.len_utf8());
+                }
+            }
+            InputEvent::KeyHome if self.preedit.is_empty() => {
+                self.caret = 0;
+                self.selected = false;
+            }
+            InputEvent::KeyEnd if self.preedit.is_empty() => {
+                self.caret = self.text.len();
+                self.selected = false;
+            }
             InputEvent::KeyHorizontal(right) if self.preedit.is_empty() => {
                 self.caret = if self.selected {
                     if *right {
@@ -87,6 +104,21 @@ impl Field {
                 self.selected = false;
             }
             InputEvent::KeyChar('A') if crate::window::shelf_modifiers().0 => self.selected = true,
+            InputEvent::KeyChar('C') if crate::window::shelf_modifiers().0 => {
+                if !self.text.is_empty() {
+                    let _ = crate::clipboard_store::write_text_to_clipboard(&self.text);
+                }
+            }
+            InputEvent::KeyChar('X') if crate::window::shelf_modifiers().0 => {
+                if !self.text.is_empty() {
+                    let _ = crate::clipboard_store::write_text_to_clipboard(&self.text);
+                    if self.selected {
+                        self.text.clear();
+                        self.caret = 0;
+                        self.selected = false;
+                    }
+                }
+            }
             InputEvent::KeyChar('V') if crate::window::shelf_modifiers().0 => {
                 if let Some((kind, text, _, _)) = crate::clipboard_store::read_system_clipboard() {
                     if kind == "text" {
@@ -98,6 +130,9 @@ impl Field {
             | InputEvent::KeySpace
             | InputEvent::KeyHorizontal(_)
             | InputEvent::KeyBackspace
+            | InputEvent::KeyDelete
+            | InputEvent::KeyHome
+            | InputEvent::KeyEnd
             | InputEvent::KeyArrowUp
             | InputEvent::KeyArrowDown => {}
             _ => return false,
@@ -124,6 +159,7 @@ impl Field {
             self.text.split_at(self.caret)
         };
         let input = format!("{before}{}{after}", self.preedit);
+        let before_w = if self.preedit.is_empty() { 0.0 } else { fonts.measure_width(before, &spec) };
         let caret = fonts.measure_width(&input[..before.len() + self.preedit.len()], &spec);
         let width = fonts.measure_width(&input, &spec).ceil() + 4.0;
         let centered = if style.centered { ((area.width() - width) * 0.5).max(0.0) } else { 0.0 };
@@ -147,6 +183,14 @@ impl Field {
                 canvas.draw_rect(Rect::from_xywh(x, cy - style.height * 0.5, width, style.height), &paint);
             }
             fonts.draw_text_centered_y(canvas, &input, x, cy, width, &spec);
+            if !self.preedit.is_empty() && caret > before_w {
+                let mut ul = Paint::default();
+                ul.set_color(theme::status_icon(theme::fill_accent(style.accent)));
+                canvas.draw_rect(
+                    Rect::from_xywh(x + before_w, cy + style.height * 0.5 - 1.5, caret - before_w, 1.2),
+                    &ul,
+                );
+            }
         }
         if focused && !self.selected && caret_on {
             let mut paint = Paint::default();

@@ -4,7 +4,7 @@ use crate::graphics::theme::{self, AccentRole, SurfaceRole, TextRole};
 use super::*;
 use crate::{assets::AssetLibrary, config::AppConfig, graphics::surface::draw_panel_outline,
     motion::{draw_with_ink, InkFrame, PopoverFrame, PopoverMotion}, pet_sprite, ui};
-use skia_safe::{Canvas, ClipOp, Paint, Point, Rect};
+use skia_safe::{textlayout::TextAlign, Canvas, ClipOp, Paint, Point, Rect};
 use std::rc::Rc;
 use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -172,8 +172,18 @@ impl Model {
                         Control::Command(Action::Quit) => theme::accent(AccentRole::Red),
                         _ => theme::text(TextRole::Primary),
                     };
+                    let reserve = match row.control {
+                        Control::Toggle(..) => 56.0,
+                        Control::Size(_) => 136.0,
+                        Control::Disabled => 42.0,
+                        Control::Command(_) => 20.0,
+                    };
                     fonts.draw_text_centered_y(canvas, row.label, rect.left + 10.0, rect.center_y(),
-                        rect.width() - 24.0, &ctx.text(TextScale::Body, TextInk::Color(color)));
+                        (rect.width() - reserve).max(24.0), &ctx.text(TextScale::Body, TextInk::Color(color)));
+                    if matches!(row.control, Control::Disabled) {
+                        fonts.draw_text_centered_y(canvas, "v2", rect.right - 34.0, rect.center_y(), 24.0,
+                            &ctx.text(TextScale::Micro, TextInk::Role(TextRole::Muted)).align(TextAlign::Right));
+                    }
                     match row.control {
                         Control::Toggle(_, on) => ui::draw_switch(canvas,
                             Rect::from_xywh(rect.right - 49.0, rect.center_y() - 10.5, 38.0, 21.0), on, over),

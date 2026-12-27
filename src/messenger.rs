@@ -173,7 +173,9 @@ pub fn conversations(items: &[Message]) -> Vec<Conversation<'_>> {
     let mut groups = Vec::<Conversation>::new();
     let mut keys = HashMap::new();
     for item in items {
-        let key = item.conversation.as_deref().unwrap_or(&item.id);
+        // WeChat shell attention has no chat identity. Keep one row per app.
+        let key = (item.source.as_str(), item.conversation.as_deref().unwrap_or_else(||
+            if item.source == "wechat" { "" } else { &item.id }));
         let index = *keys.entry(key).or_insert_with(|| {
             groups.push(Conversation { latest: item, avatar: None, target: None, count: 0 });
             groups.len() - 1

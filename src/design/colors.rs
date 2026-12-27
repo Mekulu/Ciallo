@@ -60,12 +60,12 @@ pub(crate) fn color(ctx: UiCtx, role: ColorRole) -> Color {
     match role {
         ColorRole::SelectionFill => s.selection_fill,
         ColorRole::SelectionText => s.selection_text,
-        ColorRole::FocusRing => s.focus,
+        ColorRole::FocusRing => if ctx.ios27_dark_ink() { ctx.accent_color(AccentRole::Blue) } else { s.focus },
         ColorRole::ScrollThumb => if ctx.ios27_dark_ink() { Color::from_argb(96, 0, 0, 0) } else { s.scroll },
         ColorRole::ChartGrid => if ctx.ios27_dark_ink() { Color::from_argb(56, 0, 0, 0) } else { s.grid },
         ColorRole::ProgressTrack => if ctx.ios27_dark_ink() { Color::from_argb(48, 0, 0, 0) } else { s.track },
         ColorRole::CodeFill => s.code_fill,
-        ColorRole::QuoteFill => s.quote_fill,
+        ColorRole::QuoteFill => if ctx.ios27_dark_ink() { Color::from_argb(18, 0, 0, 0) } else { s.quote_fill },
         ColorRole::Link => ctx.text_color(TextRole::Link),
         ColorRole::LinkHover => ctx.text_color(TextRole::LinkHover),
         ColorRole::Code => ctx.text_color(TextRole::Code),
@@ -83,6 +83,8 @@ pub(crate) fn accent_pair(ctx: UiCtx, role: AccentRole) -> AccentPair {
     let accent = ctx.accent_color(role);
     let mut pair = tint_pair(ctx, accent);
     if ctx.ios27_dark_ink() { pair.fg = accent; }
+    let fill = ctx.fill_accent(role);
+    pair.on_fill = dynamic_ink(ctx, ctx.text_color(TextRole::OnSolidButton), fill);
     pair
 }
 
@@ -214,12 +216,37 @@ mod tests {
             for role in [Blue, Cyan, Mint, Green, Red, Pink, Purple, Orange] {
                 let pair = accent_pair(ctx, role);
                 assert!(contrast(pair.fg, composite(pair.bg_tint, bg)) >= 4.5, "{ctx:?} {role:?} tint");
-                assert!(contrast(pair.on_fill, palette.accent(role)) >= 4.5, "{ctx:?} {role:?} fill");
+                assert!(contrast(pair.on_fill, ctx.fill_accent(role)) >= 4.5, "{ctx:?} {role:?} fill");
                 assert!(pair.border.a() > pair.bg_tint.a());
             }
             let selected = ctx.color(ColorRole::SelectionFill);
             assert_eq!(selected.a(), 255, "selection covers the previous rich span color");
             assert!(contrast(ctx.color(ColorRole::SelectionText), selected) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn ios27_dark_ink_surfaces_keep_contrast_for_on_fill_focus_links_and_buttons() {
+        use AccentRole::*;
+        let mut ios27 = crate::config::Ios27Appearance::default();
+        ios27.ink = crate::config::Ios27Ink::Dark;
+        let light_glass = Color::from_rgb(218, 222, 228);
+        for enhanced in [false, true] {
+            let ctx = UiCtx { material: ShellMaterial::Ios27Glass, enhanced, ios27, ..UiCtx::current() };
+            assert!(ctx.ios27_dark_ink());
+            for role in [Blue, Cyan, Mint, Green, Red, Pink, Purple, Orange] {
+                let pair = accent_pair(ctx, role);
+                assert!(contrast(pair.on_fill, ctx.fill_accent(role)) >= 4.5, "dark_ink {role:?} on_fill");
+            }
+            assert!(contrast(ctx.color(ColorRole::FocusRing), light_glass) >= 3.0);
+            assert_ne!(ctx.color(ColorRole::Link), ctx.color(ColorRole::LinkHover));
+            assert!(contrast(ctx.color(ColorRole::LinkHover), light_glass) >= 4.5);
+            let ghost = ctx.controls().button(ButtonRole::Ghost, false);
+            assert!(ghost.fill.r() == 0 && ghost.fill.a() > 0);
+            let solid = ctx.controls().button(ButtonRole::Solid, false);
+            assert!(solid.stroke.r() == 0 && solid.stroke.a() > 0);
+            let hover = ctx.controls().surface(SurfaceRole::HoverSurface);
+            assert!(hover.fill.r() == 0 && hover.fill.a() > 0);
         }
     }
 

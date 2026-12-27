@@ -1286,13 +1286,13 @@ pub(crate) mod tests {
             let (cap, detail, tabs) = app.tasklet.quota_preview_points();
             let tab = tabs[0];
             let detail = detail.expect("provider detail opens");
-            let (cx,cy) = (cap.left + 14., cap.center_y());
+            let (cx,cy) = (cap.left + 12., cap.center_y());
             let (tx,ty) = (tab.center_x(), tab.top+26.);
             let num_right = detail.left + 14. + (detail.width()-40.)*0.5;
             // These are content slots in TaskletView, away from the quota arcs, alarm dots and labels.
             let probes = [
                 ("capsule icon",Rect::from_xywh(cx-9.,cy-9.,18.,18.),3.0),
-                ("capsule number",Rect::from_xywh(cx+14.,cy-10.,33.,20.),4.5),
+                ("capsule number",Rect::from_xywh(cx+12.,cy-10.,33.,20.),4.5),
                 ("selector icon",Rect::from_xywh(tx-8.,ty-8.,16.,16.),3.0),
                 ("selector number",Rect::new(tab.right-31.,tab.top+52.,tab.right-6.,tab.top+67.),4.5),
                 ("detail icon",Rect::from_xywh(detail.left+20.,detail.top+18.,18.,18.),3.0),

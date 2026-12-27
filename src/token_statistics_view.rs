@@ -604,7 +604,7 @@ impl TokenStatisticsView {
                     r.center_x() - 0.5,
                     r.center_y(),
                     12.5,
-                    if back_hov { theme::text(TextRole::Primary) } else { theme::text(TextRole::Primary) },
+                    if back_hov { theme::text(TextRole::Primary) } else { theme::text(TextRole::Secondary) },
                 );
             },
         );
@@ -721,13 +721,23 @@ impl TokenStatisticsView {
             legend.sort_unstable();
             legend.dedup();
             let mut x = rect.left + 145.0;
-            for id in legend {
-                let label = if id == "agy" { "AGY" } else { agent_name(id) };
+            let total_legend = legend.len();
+            let mut shown_legend = 0usize;
+            for (idx, id) in legend.iter().enumerate() {
+                let label = if *id == "agy" { "AGY" } else { agent_name(id) };
                 let width = assets.fonts.measure_width(label, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary))) + 16.0;
-                if x + width > switch.left - 6.0 { break; }
+                let has_more = idx + 1 < total_legend;
+                let reserve = if has_more { 26.0 } else { 0.0 };
+                if x + width + reserve > switch.left - 6.0 { break; }
                 dot(canvas, x + 3.0, rect.top + 17.0, 2.7, theme::status_icon(agent_color(id)));
                 text(canvas, assets, label, x + 9.0, rect.top + 10.0, width - 8.0, design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
                 x += width;
+                shown_legend += 1;
+            }
+            if shown_legend < total_legend {
+                let more = format!("+{}", total_legend - shown_legend);
+                text(canvas, assets, &more, x + 2.0, rect.top + 10.0, (switch.left - x - 6.0).max(16.0),
+                    design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
             }
         }
         let fee_selected = self.heat_metric.choice == 1;
@@ -747,6 +757,21 @@ impl TokenStatisticsView {
         };
         canvas.save();
         canvas.clip_rect(columns, ClipOp::Intersect, false);
+        let active_peak = if fee_selected { peaks[1] } else { peaks[0] };
+        if active_peak > 0.0 {
+            let mid_y = (columns.top + floor) * 0.5;
+            horizontal(canvas, columns.left, columns.right, mid_y, theme::separator(10));
+            let fmt_scale = |v: f64| {
+                if fee_selected {
+                    crate::token_prefs::money(v, 0, 0, &data["display"])
+                } else {
+                    QuotaStore::format_tokens(v.round() as u64)
+                }
+            };
+            let scale_spec = design_ctx.text(TextScale::Micro, TextInk::Role(TextRole::Muted));
+            text(canvas, assets, &fmt_scale(active_peak), columns.left + 2.0, columns.top, 76.0, scale_spec);
+            text(canvas, assets, &fmt_scale(active_peak * 0.5), columns.left + 2.0, mid_y - 12.0, 76.0, scale_spec);
+        }
         for (j, day) in days.iter().enumerate() {
             let i = j + padding;
             let x = columns.left + stride * i as f32 + (self.trend.choice as f32 - self.trend.slider.left.value) * 24.0;
@@ -852,6 +877,9 @@ impl TokenStatisticsView {
             let id = word(row, "agent");
             if !ids.contains(&id) { ids.push(id); }
         }
+        if !self.filter.is_empty() && !ids.contains(&self.filter.as_str()) {
+            self.filter.clear();
+        }
         let names: Vec<_> = ids.iter().map(|id| match *id {
             "" => "全部", "agy" => "AGY", "claude" => "Claude", "dsh" => "DeepSeek", "omp" => "OMP", id => agent_name(id),
         }).collect();
@@ -936,10 +964,12 @@ impl TokenStatisticsView {
                 text(canvas, assets, &crate::token_prefs::speed(usage), handle.left + 29.0, y + 17.0, name_w,
                     design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)));
                 let meta_x = handle.left + 35.0 + name_w;
-                let meta_w = (amount_begin - meta_x - 4.0).max(25.0);
-                text(canvas, assets, model, meta_x, y + 2.0, meta_w, design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Secondary)));
-                text(canvas, assets, &time, meta_x, y + 17.0, meta_w, design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)));
-                self.tip(Rect::from_xywh(meta_x, y, meta_w, 33.0), format!("{model}\n{time}"), viewport);
+                let meta_w = (amount_begin - meta_x - 4.0).max(0.0);
+                if meta_w >= 24.0 {
+                    text(canvas, assets, model, meta_x, y + 2.0, meta_w, design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Secondary)));
+                    text(canvas, assets, &time, meta_x, y + 17.0, meta_w, design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)));
+                    self.tip(Rect::from_xywh(meta_x, y, meta_w, 33.0), format!("{model}\n{time}"), viewport);
+                }
                 if pending {
                     number_right(canvas, assets, "读取中…", handle.right - 130.0, y + 9.0, 115.0, theme::text(TextRole::Secondary));
                 } else {

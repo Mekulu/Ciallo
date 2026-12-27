@@ -14,7 +14,7 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::HWND,
         Graphics::{
             Direct3D11::{
                 ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, D3D11_BOX,
@@ -48,24 +48,20 @@ pub struct DesktopImage {
 
 impl DesktopImage {
     /// 计算窗口（外扩 `pad` 像素给斜角折射）在当前显示器范围内的安全裁剪区域。
-    /// 返回 `(虚拟桌面原点, 裁剪宽高)`。
+    /// 返回 `(虚拟桌面原点, 裁剪宽高)`。贴边滑动时保持宽高恒定，避免每帧重建局部模糊纹理。
     pub fn crop_rect(&self, win_pos: (i32, i32), win_size: [u32; 2], pad: i32) -> ((i32, i32), [u32; 2]) {
         let mon_l = self.origin.0;
         let mon_t = self.origin.1;
-        let mon_r = mon_l + self.size[0] as i32;
-        let mon_b = mon_t + self.size[1] as i32;
+        let mon_w = self.size[0].max(1) as i32;
+        let mon_h = self.size[1].max(1) as i32;
 
-        let req_l = win_pos.0 - pad;
-        let req_t = win_pos.1 - pad;
-        let req_r = win_pos.0 + win_size[0] as i32 + pad;
-        let req_b = win_pos.1 + win_size[1] as i32 + pad;
+        let desired_w = (win_size[0] as i32 + pad * 2).clamp(1, mon_w);
+        let desired_h = (win_size[1] as i32 + pad * 2).clamp(1, mon_h);
 
-        let l = req_l.clamp(mon_l, (mon_r - 1).max(mon_l));
-        let t = req_t.clamp(mon_t, (mon_b - 1).max(mon_t));
-        let r = req_r.clamp((l + 1).min(mon_r), mon_r);
-        let b = req_b.clamp((t + 1).min(mon_b), mon_b);
+        let l = (win_pos.0 - pad).clamp(mon_l, mon_l + mon_w - desired_w);
+        let t = (win_pos.1 - pad).clamp(mon_t, mon_t + mon_h - desired_h);
 
-        ((l, t), [(r - l).max(1) as u32, (b - t).max(1) as u32])
+        ((l, t), [desired_w as u32, desired_h as u32])
     }
 
     /// 仅将显示器捕获帧中的局部裁剪区域拷贝到目标小纹理，避免整屏 2K/4K 拷贝。
@@ -110,16 +106,25 @@ struct Monitor {
     last_use: Instant,
 }
 
+fn query_monitor_origin(id: HMONITOR) -> Option<(i32, i32)> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(id, &mut info) }
+        .as_bool()
+        .then_some((info.rcMonitor.left, info.rcMonitor.top))
+}
+
+fn retry_backoff(failures: u32) -> Duration {
+    let secs = (1u64 << failures.min(4)).min(30);
+    Duration::from_secs(secs)
+}
+
 impl Monitor {
     fn new(id: HMONITOR, device: &ID3D11Device, now: Instant, exclusions: &[u64]) -> Result<Self> {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !unsafe { GetMonitorInfoW(id, &mut info) }.as_bool() {
-            return Err(fail("Could not locate the display behind the glass"));
-        }
-        let RECT { left, top, .. } = info.rcMonitor;
+        let origin = query_monitor_origin(id)
+            .ok_or_else(|| fail("Could not locate the display behind the glass"))?;
         let winrt =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)? }
                 .cast()?;
@@ -140,7 +145,7 @@ impl Monitor {
         session.StartCapture()?;
         Ok(Self {
             id,
-            origin: (left, top),
+            origin,
             pool,
             session,
             filter,
@@ -203,6 +208,9 @@ impl Monitor {
         if size.Width != self.size.Width || size.Height != self.size.Height {
             drop(frame);
             self.image = None;
+            if let Some(origin) = query_monitor_origin(self.id) {
+                self.origin = origin;
+            }
             self.pool.Recreate(
                 &self.winrt,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -257,14 +265,33 @@ impl Drop for Monitor {
     }
 }
 
+struct FailedMonitor {
+    id: HMONITOR,
+    retry_at: Instant,
+    failures: u32,
+}
+
 #[derive(Default)]
 pub struct Capture {
     monitors: Vec<Monitor>,
-    failed: Vec<HMONITOR>,
+    failed: Vec<FailedMonitor>,
     revision: u64,
 }
 
 impl Capture {
+    fn record_failure(&mut self, display: HMONITOR, now: Instant) {
+        if let Some(entry) = self.failed.iter_mut().find(|entry| entry.id == display) {
+            entry.retry_at = now + retry_backoff(entry.failures);
+            entry.failures = entry.failures.saturating_add(1);
+        } else {
+            self.failed.push(FailedMonitor {
+                id: display,
+                retry_at: now + retry_backoff(0),
+                failures: 1,
+            });
+        }
+    }
+
     pub fn image(
         &mut self,
         hwnd: HWND,
@@ -275,7 +302,7 @@ impl Capture {
     ) -> Result<Option<DesktopImage>> {
         let now = Instant::now();
         let display = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        if self.failed.contains(&display) {
+        if self.failed.iter().any(|entry| entry.id == display && now < entry.retry_at) {
             return Err(fail("Desktop sampling is unavailable for this display"));
         }
         let index = match self
@@ -297,7 +324,7 @@ impl Capture {
                     self.monitors.len() - 1
                 }
                 Err(error) => {
-                    self.failed.push(display);
+                    self.record_failure(display, now);
                     return Err(error);
                 }
             },
@@ -308,10 +335,25 @@ impl Capture {
             .and_then(|()| monitor.update(now, interval, &mut self.revision))
         {
             self.monitors.remove(index);
-            self.failed.push(display);
+            self.record_failure(display, now);
             return Err(error);
         }
+        if monitor.image.is_some() {
+            self.failed.retain(|entry| entry.id != display);
+        }
         Ok(monitor.image.clone())
+    }
+
+    pub fn reset_display_state(&mut self) {
+        self.failed.clear();
+        for monitor in &mut self.monitors {
+            if let Some(origin) = query_monitor_origin(monitor.id) {
+                if monitor.origin != origin {
+                    monitor.origin = origin;
+                    monitor.image = None;
+                }
+            }
+        }
     }
 
     pub fn finish(&mut self, enabled: bool) {

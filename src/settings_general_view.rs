@@ -294,10 +294,15 @@ impl SettingsPanel {
             concat!("Ciallo  v", env!("CARGO_PKG_VERSION")), theme::text(TextRole::Primary));
         let note = if self.general.update_note.is_empty() { "从 GitHub 获取最新稳定版" } else { &self.general.update_note };
         self.general_text(canvas, assets, x + 14.0, y + 39.0, w - 136.0, note, theme::text(TextRole::Secondary));
+        let upd_btn = Rect::from_xywh(x + w - 110.0, y + 15.0, 96.0, 28.0);
         if self.general.update.is_none() {
             let (label, action) = if self.general.available.is_some() { ("更新并重启", Action::InstallUpdate) }
                 else { ("检查更新", Action::CheckUpdate) };
-            self.track_button(canvas, assets, Rect::from_xywh(x + w - 110.0, y + 15.0, 96.0, 28.0), label, quick(action));
+            self.track_button(canvas, assets, upd_btn, label, quick(action));
+        } else {
+            theme::draw_surface(canvas, upd_btn, 14.0, SurfaceRole::ControlWell);
+            assets.fonts.draw_text_centered_y(canvas, "检查中…", upd_btn.left, upd_btn.center_y(), upd_btn.width(),
+                &StyleContext::current().text(TextScale::Caption, TextInk::Role(TextRole::Disabled)).align(skia_safe::textlayout::TextAlign::Center));
         }
         let action = quick(Action::ProjectPage);
         let link = Rect::from_xywh(x + 12.0, y + 50.0, (w - 28.0).min(245.0), 26.0);
@@ -332,7 +337,8 @@ impl SettingsPanel {
                 let recording = self.general.recording == Some(shortcut);
                 let failed = self.general.recording.is_none() && self.general.occupied & (1 << index) != 0;
                 let label = if recording { "按下组合键" } else if binding.is_empty() { "未设置" } else { binding };
-                self.general_text(canvas, assets, x + 14.0, y + 20.0, w - 200.0, shortcut.label(), theme::text(TextRole::Primary));
+                let label_max_w = if failed { (w - 262.0).max(40.0) } else { (w - 180.0).max(40.0) };
+                self.general_text(canvas, assets, x + 14.0, y + 20.0, label_max_w, shortcut.label(), theme::text(TextRole::Primary));
                 if failed {
                     self.general_text(canvas, assets, x + w - 240.0, y + 20.0, 62.0, "已被占用", theme::accent(AccentRole::Red));
                 }
@@ -417,9 +423,14 @@ impl SettingsPanel {
         }
         let note = if self.general.proxy_note.is_empty() { "测试到 GitHub 的连接" } else { &self.general.proxy_note };
         self.general_text(canvas, assets, x + 14.0, line + 16.0, w - 122.0, note, theme::text(TextRole::Secondary));
+        let test_btn = Rect::from_xywh(x + w - 94.0, line + 3.0, 80.0, 26.0);
         if self.general.test.is_none() {
-            self.track_button(canvas, assets, Rect::from_xywh(x + w - 94.0, line + 3.0, 80.0, 26.0),
+            self.track_button(canvas, assets, test_btn,
                 "测试连接", quick(Action::NetworkTest));
+        } else {
+            theme::draw_surface(canvas, test_btn, 13.0, SurfaceRole::ControlWell);
+            assets.fonts.draw_text_centered_y(canvas, "测试中…", test_btn.left, test_btn.center_y(), test_btn.width(),
+                &StyleContext::current().text(TextScale::Caption, TextInk::Role(TextRole::Disabled)).align(skia_safe::textlayout::TextAlign::Center));
         }
         y + height + 14.0
     }

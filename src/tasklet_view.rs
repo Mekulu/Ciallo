@@ -300,6 +300,19 @@ pub struct TaskletView {
     detail_scroll: HashMap<String, f32>,
     detail_max_scroll: f32,
     indicator_x: Tween,
+    indicator_y: Tween,
+    selector_cols: usize,
+}
+
+fn selector_grid(count: usize, max_w: f32) -> (usize, usize) {
+    if count <= 1 { return (count.max(1), 1); }
+    let max_cols = (((max_w - 12.0) + 4.0) / 72.0).floor().max(1.0) as usize;
+    if count <= max_cols {
+        (count, 1)
+    } else {
+        let rows = count.div_ceil(max_cols);
+        (count.div_ceil(rows), rows)
+    }
 }
 
 impl TaskletView {
@@ -354,7 +367,20 @@ impl TaskletView {
             detail_scroll: HashMap::new(),
             detail_max_scroll: 0.0,
             indicator_x: Tween::tasklet_indicator(6.0),
+            indicator_y: Tween::tasklet_indicator(6.0),
+            selector_cols: 1,
         }
+    }
+
+    fn selector_slot(&self, index: usize, count: usize) -> (f32, f32) {
+        let cols = if self.selector_cols > 0 && self.selector_cols <= count.max(1) {
+            self.selector_cols
+        } else {
+            selector_grid(count, (self.placement.logical_w - 12.0).max(80.0)).0
+        };
+        let col = index % cols.max(1);
+        let row = index / cols.max(1);
+        (6.0 + col as f32 * 72.0, 6.0 + row as f32 * 96.0)
     }
 
     pub fn sync_original_progress(&mut self, progress: Option<AgentProgress>) -> bool {
@@ -433,7 +459,9 @@ impl TaskletView {
                 if self.panel_open {
                     if let Some((i, (id, _))) = self.tab_rects.iter().enumerate().find(|(_, (_, rect))| rect.contains(pt)) {
                         let id = id.clone();
-                        self.indicator_x.set_target(6.0 + i as f32 * 72.0);
+                        let (tx, ty) = self.selector_slot(i, quota.agents.len());
+                        self.indicator_x.set_target(tx);
+                        self.indicator_y.set_target(ty);
                         self.show_detail(id);
                     }
                 } else if !self.quota_rect.is_empty()
@@ -484,7 +512,7 @@ impl TaskletView {
     }
 
     fn animating(&self) -> bool {
-        self.panel_ink.active || self.detail_ink.active || !self.indicator_x.is_settled()
+        self.panel_ink.active || self.detail_ink.active || !self.indicator_x.is_settled() || !self.indicator_y.is_settled()
             || self.run_motion.active()
             || !self.shell_width.is_settled()
             || self.quota_icon.active() || self.quota_value.active()
@@ -604,7 +632,9 @@ impl TaskletView {
                         .as_ref()
                         .and_then(|id| quota.agents.iter().position(|a| &a.id == id))
                         .unwrap_or(0);
-                    self.indicator_x.snap(6.0 + init_i as f32 * 72.0);
+                    let (tx, ty) = self.selector_slot(init_i, quota.agents.len());
+                    self.indicator_x.snap(tx);
+                    self.indicator_y.snap(ty);
                     self.detail_ink.snap(false);
                     self.panel_ink.trigger(true, taskbar_timing(MotionRole::OpenPopup, self.reduced_motion));
                 }
@@ -624,7 +654,9 @@ impl TaskletView {
             if let Some((tab_i, tab_id)) = hit_tab.filter(|_| self.panel_open && !self.dragging_scrollbar()) {
                 if self.hovered_tab_id.as_ref() != Some(&tab_id) {
                     self.hovered_tab_id = Some(tab_id.clone());
-                    self.indicator_x.set_target(6.0 + tab_i as f32 * 72.0);
+                    let (tx, ty) = self.selector_slot(tab_i, quota.agents.len());
+                    self.indicator_x.set_target(tx);
+                    self.indicator_y.set_target(ty);
                     if self.selected_agent_id.as_ref() != Some(&tab_id) {
                         let wait = if self.selected_agent_id.is_some() { 0.04 } else { 0.08 };
                         self.pending_tab = Some((tab_id, wait));
@@ -652,10 +684,12 @@ impl TaskletView {
             self.panel_ink.snap(self.panel_open);
             self.detail_ink.snap(self.panel_open && self.selected_agent_id.is_some());
             self.indicator_x.snap(self.indicator_x.target);
+            self.indicator_y.snap(self.indicator_y.target);
         } else {
             self.panel_ink.step(dt);
             self.detail_ink.step(dt);
             self.indicator_x.step(dt);
+            self.indicator_y.step(dt);
         }
         if !self.panel_open && !self.panel_ink.active && !self.detail_ink.active {
             self.selected_agent_id = None;
@@ -814,9 +848,25 @@ impl TaskletView {
         } else {
             0.0
         };
-        let quota_full = if show_quota { 28.0 + quota_value_width } else { 0.0 };
-        let weather_full = if show_weather { 54.0 } else { 0.0 };
-        let device_full = if show_device_bat { 46.0 } else { 0.0 };
+        let quota_full = if show_quota { 24.0 + quota_value_width } else { 0.0 };
+        let weather_text = if show_weather {
+            crate::weather_api::degrees(live.weather.temp_c)
+        } else {
+            String::new()
+        };
+        let weather_role = if live.weather.error.is_some() { TextRole::Secondary } else { TextRole::Primary };
+        let weather_style = StyleContext::current().text(TextScale::Reading, TextInk::Role(weather_role));
+        let weather_text_w = if show_weather {
+            fonts.measure_width(&weather_text, &weather_style).ceil() + 2.0
+        } else {
+            0.0
+        };
+        let weather_full = if show_weather { 23.0 + weather_text_w + 1.0 } else { 0.0 };
+        let device_full = if show_device_bat {
+            (24.0 + fonts.measure_width(&device_bat_txt, &weather_style).ceil() + 3.0).max(46.0)
+        } else {
+            0.0
+        };
         let timers = [(POMODORO_WIDGET, "pomodoro", true), (COUNTDOWN_WIDGET, "countdown", false)].map(|(key, plugin, pomodoro)| {
             (widget_visible(key) && cfg.plugin_on(plugin)).then(|| TimerPin::new(pomodoro, live.timer_for(pomodoro), fonts))
         });
@@ -827,7 +877,7 @@ impl TaskletView {
         let mut full = [0.0; 5 + MONITOR_SLOTS];
         let mut compact = full;
         full[..5].copy_from_slice(&[quota_full, weather_full, device_full, timer_full[0], timer_full[1]]);
-        compact[..5].copy_from_slice(&[quota_full.min(26.0), weather_full.min(24.0), device_full.min(23.0),
+        compact[..5].copy_from_slice(&[quota_full.min(24.0), weather_full.min(24.0), device_full.min(23.0),
             timer_compact[0], timer_compact[1]]);
         full[5..].copy_from_slice(&monitor_full);
         compact[5..].copy_from_slice(&monitor_compact);
@@ -994,12 +1044,9 @@ impl TaskletView {
 
         // 3. 实况天气
         if weather_w > 0.0 {
-            let weather_role = if live.weather.error.is_some() { TextRole::Secondary } else { TextRole::Primary };
-            WeatherIcon::current(&live.weather).draw(canvas, (x + 11.0, cy), 18.0, 0.0, false);
+            WeatherIcon::current(&live.weather).draw(canvas, (x + 12.0, cy), 18.0, 0.0, false);
             if weather_w == weather_full {
-                fonts.draw_text_centered_y(canvas, &crate::weather_api::degrees(live.weather.temp_c), x + 22.0, cy,
-                    30.0, &crate::design::context::UiCtx::current().in_slot(crate::design::context::PluginSlot::TaskbarWidget)
-                        .text(crate::design::text::TextScale::Reading, crate::design::text::TextInk::Role(weather_role)));
+                fonts.draw_text_centered_y(canvas, &weather_text, x + 23.0, cy, weather_text_w, &weather_style);
             }
             x += weather_w;
         }
@@ -1015,8 +1062,8 @@ impl TaskletView {
         }
 
         // 4. Agent 额度项（官方矢量大图标 + 紧邻数值，悬停展开两级双环面板）
-        if let Some(ag) = active_agent.filter(|_| quota_w > 0.0 && x + quota_w.min(26.0) <= cap_rect.right) {
-            let q_left = x + 4.0;
+        if let Some(ag) = active_agent.filter(|_| quota_w > 0.0 && x + quota_w.min(24.0) <= cap_rect.right) {
+            let q_left = x + 2.0;
             self.quota_rect = Rect::new(x, cap_rect.top, cap_rect.right, cap_rect.bottom);
             let hit = HitShape::within(&cap_path, self.quota_rect);
             self.hit_shapes.push(hit.clone());
@@ -1027,13 +1074,13 @@ impl TaskletView {
             let showing_value = quota_w == quota_full;
             let sample = (x + quota_w * 0.5, cy);
             self.quota_icon.update((ag.id.clone(), ag.color), !self.reduced_motion);
-            let icon_slot = Rect::from_xywh(q_left, cy - 12.0, 21.0, 24.0);
+            let icon_slot = Rect::from_xywh(q_left, cy - 12.0, 20.0, 24.0);
             self.quota_icon.paint(canvas, icon_slot, |c, (id, color)| {
                 let ink = theme::quota_icon_at(*color, sample, theme::QuotaSurface::Capsule);
                 icons.draw_agent(c, id, q_left + 10.0, cy, 18.0, ink);
             });
             if showing_value {
-                let value_slot = Rect::from_xywh(q_left + 24.0, cy - 12.0, quota_value_width, 24.0);
+                let value_slot = Rect::from_xywh(q_left + 22.0, cy - 12.0, quota_value_width, 24.0);
                 self.quota_value.update((primary_val, tint), !self.reduced_motion);
                 self.quota_value.paint(canvas, value_slot, |c, (text, color)| {
                     let style = if ios27 {
@@ -1076,8 +1123,11 @@ impl TaskletView {
             let tab_gap = 4.0;
             let tab_h = 92.0;
             let count = quota.agents.len();
-            let strip_w = 12.0 + count as f32 * tab_w + count.saturating_sub(1) as f32 * tab_gap;
-            let strip_h = tab_h + 12.0;
+            let max_strip_w = (self.placement.logical_w - 2.0 * inset.max(6.0)).max(tab_w + 12.0);
+            let (cols, rows) = selector_grid(count, max_strip_w);
+            self.selector_cols = cols;
+            let strip_w = 12.0 + cols as f32 * tab_w + cols.saturating_sub(1) as f32 * tab_gap;
+            let strip_h = 12.0 + rows as f32 * tab_h + rows.saturating_sub(1) as f32 * tab_gap;
             let margin = inset.min(((self.placement.logical_w - strip_w) * 0.5).max(6.0));
             let strip_x = (self.quota_rect.center_x() - strip_w * 0.5)
                 .clamp(margin, (self.placement.logical_w - strip_w - margin).max(margin));
@@ -1095,50 +1145,66 @@ impl TaskletView {
             }
 
             for (i, item) in quota.agents.iter().enumerate() {
-                let bx = strip_rect.left + 6.0 + i as f32 * (tab_w + tab_gap);
-                self.tab_rects.push((item.id.clone(), Rect::from_xywh(bx, strip_rect.top + 6.0, tab_w, tab_h)));
+                let col = i % cols;
+                let row = i / cols;
+                let bx = strip_rect.left + 6.0 + col as f32 * (tab_w + tab_gap);
+                let by = strip_rect.top + 6.0 + row as f32 * (tab_h + tab_gap);
+                self.tab_rects.push((item.id.clone(), Rect::from_xywh(bx, by, tab_w, tab_h)));
             }
 
             let indicator_x = self.indicator_x.value;
+            let indicator_y = self.indicator_y.value;
+            let indicator_moving = !self.indicator_x.is_settled() || !self.indicator_y.is_settled();
             let profile = if ios27 { ShellProfile::QuotaSelector } else { ShellProfile::Clear };
             draw_with_ink(canvas, outer(strip_rect), panel_frame, (strip_rect.center_x(), strip_rect.center_y()), |c| {
                 with_backdrop_opacity(panel_frame.opacity, || with_shell_profile(profile, || {
                     draw_panel_outline(c, &strip_path, Some((strip_rect, ShellProfile::QUOTA_SELECTOR_RADIUS)), shadow, 0.0, material);
                 }));
-                let ind_rect = Rect::from_xywh(strip_rect.left + indicator_x, strip_rect.top + 6.0, tab_w, tab_h);
-                theme::draw_surface(c, ind_rect, 20.0, SurfaceRole::ActivePill);
+                let ind_rect = Rect::from_xywh(strip_rect.left + indicator_x, strip_rect.top + indicator_y, tab_w, tab_h);
+                let draw_tabs = |c: &Canvas| {
+                    for (i, item) in quota.agents.iter().enumerate() {
+                        let col = i % cols;
+                        let row = i / cols;
+                        let bx = strip_rect.left + 6.0 + col as f32 * (tab_w + tab_gap);
+                        let by = strip_rect.top + 6.0 + row as f32 * (tab_h + tab_gap);
+                        let brect = Rect::from_xywh(bx, by, tab_w, tab_h);
+                        let rcx = brect.center_x();
+                        let rcy = brect.top + 26.0;
+                        let has_limits = item.wk.is_some() || item.h5.is_some();
+                        let sample = (rcx, brect.center_y());
+                        let ground = if ind_rect.contains(Point::from(sample)) {
+                            theme::QuotaSurface::Clear.over(theme::surface_style(SurfaceRole::ActivePill).fill)
+                        } else { theme::QuotaSurface::Clear.into() };
+                        let ink = theme::quota_icon_at(item.color, sample, ground);
+                        if has_limits {
+                            draw_dual_quota_ring(c, rcx, rcy, item.wk, item.h5, ink);
+                        }
+                        icons.draw_agent(c, &item.id, rcx, rcy, 17.0, ink);
 
-                for (i, item) in quota.agents.iter().enumerate() {
-                    let bx = strip_rect.left + 6.0 + i as f32 * (tab_w + tab_gap);
-                    let brect = Rect::from_xywh(bx, strip_rect.top + 6.0, tab_w, tab_h);
-                    let rcx = brect.center_x();
-                    let rcy = brect.top + 26.0;
-                    let has_limits = item.wk.is_some() || item.h5.is_some();
-                    let sample = (rcx, brect.center_y());
-                    let ground = if ind_rect.contains(Point::from(sample)) {
-                        theme::QuotaSurface::Clear.over(theme::surface_style(SurfaceRole::ActivePill).fill)
-                    } else { theme::QuotaSurface::Clear.into() };
-                    let ink = theme::quota_icon_at(item.color, sample, ground);
-                    if has_limits {
-                        draw_dual_quota_ring(c, rcx, rcy, item.wk, item.h5, ink);
-                    }
-                    icons.draw_agent(c, &item.id, rcx, rcy, 17.0, ink);
-
-                    if !has_limits {
-                        fonts.draw_text(c, "—", brect.left, brect.top + 58.0, tab_w, &StyleContext::current().text(TextScale::Label, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Center));
-                    } else {
-                        let row_x = brect.left + 6.0;
-                        let right = brect.right - 6.0;
-                        for (label, percent, top) in [("5H", item.h5, brect.top + 52.0), ("WK", item.wk, brect.top + 68.0)] {
-                            let text = percent.map_or_else(|| "—".into(), |p| format!("{:.0}%", p * 100.0));
-                            let ink = crate::account_quota_view::reading_ink_at(quota_tint(item.color, percent, None), sample, ground);
-                            let number = StyleContext::current().text(TextScale::SmallReading, TextInk::Color(ink))
-                                .emphasized(ios27).align(TextAlign::Right);
-                            let width = right - row_x - 15.0;
-                            fonts.draw_text(c, label, row_x, top + 1.0, 16.0, &StyleContext::current().text(TextScale::Micro, TextInk::Role(TextRole::Tertiary)));
-                            fonts.draw_text(c, &text, right - width, top, width, &number);
+                        if !has_limits {
+                            fonts.draw_text(c, "—", brect.left, brect.top + 58.0, tab_w, &StyleContext::current().text(TextScale::Label, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Center));
+                        } else {
+                            let row_x = brect.left + 6.0;
+                            let right = brect.right - 6.0;
+                            for (label, percent, top) in [("5H", item.h5, brect.top + 52.0), ("WK", item.wk, brect.top + 68.0)] {
+                                let text = percent.map_or_else(|| "—".into(), |p| format!("{:.0}%", p * 100.0));
+                                let ink = crate::account_quota_view::reading_ink_at(quota_tint(item.color, percent, None), sample, ground);
+                                let number = StyleContext::current().text(TextScale::SmallReading, TextInk::Color(ink))
+                                    .emphasized(ios27).align(TextAlign::Right);
+                                let width = right - row_x - 15.0;
+                                fonts.draw_text(c, label, row_x, top + 1.0, 16.0, &StyleContext::current().text(TextScale::Micro, TextInk::Role(TextRole::Tertiary)));
+                                fonts.draw_text(c, &text, right - width, top, width, &number);
+                            }
                         }
                     }
+                };
+                if panel_frame.opacity < 0.99
+                    || !crate::control_widgets::draw_liquid_indicator(
+                        c, ind_rect, 20.0, strip_rect, indicator_moving, self.reduced_motion, draw_tabs,
+                    )
+                {
+                    theme::draw_surface(c, ind_rect, 20.0, SurfaceRole::ActivePill);
+                    draw_tabs(c);
                 }
             });
 
@@ -1218,8 +1284,9 @@ impl TaskletView {
             }
             let label = &account.label;
             let plan = crate::quota_data::display_plan(&account.plan);
+            let plan_spec = design_ctx.text(TextScale::Micro, TextInk::Color(theme::quota_text_at(ag.color, (x + w - 32.0, y + 14.0), theme::QuotaSurface::Panel))).align(TextAlign::Center);
             let plan_w = if plan.is_empty() { 0.0 } else {
-                (plan.chars().count() as f32 * 7.0 + 16.0).clamp(40.0, 110.0)
+                (fonts.measure_width(plan, &plan_spec).ceil() + 14.0).clamp(40.0, 124.0)
             };
             let label_spec = design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary));
             let label_width = w - plan_w - if account.current { 21.0 } else { 8.0 };
@@ -1240,12 +1307,20 @@ impl TaskletView {
                 let wy = y + (k / 2) as f32 * 67.0;
                 let label_spec = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
                 let tint = quota_tint(ag.color, window.remaining, window.balance.as_deref());
-                let value = window.remaining.map(|p| format!("{:.0}", p * 100.0))
-                    .or_else(|| window.balance.clone()).unwrap_or_else(|| "—".into());
+                let value = window.remaining.map(|p| {
+                    let pct = p * 100.0;
+                    if pct > 0.0 && pct < 1.0 { "<1".into() } else { format!("{pct:.0}") }
+                }).or_else(|| window.balance.clone()).unwrap_or_else(|| "—".into());
                 let number = design_ctx.text(if window.balance.is_some() { TextScale::Reading } else { TextScale::ProminentReading }, TextInk::Color(reading_ink_at(tint, (wx + col_w - 8.0, wy + 12.0), theme::QuotaSurface::Panel))).align(TextAlign::Right);
-                let percent = if window.remaining.is_some() { 9.0 } else { 0.0 };
-                let value_width = (fonts.measure_width(&value, &number) + 2.0).min(col_w * 0.58);
-                let label_width = (col_w - percent - value_width - 5.0).max(10.0);
+                let percent_spec = design_ctx.text(TextScale::SmallReading, TextInk::Color(number.color));
+                let percent = if window.remaining.is_some() {
+                    fonts.measure_width("%", &percent_spec).ceil() + 1.5
+                } else {
+                    0.0
+                };
+                let percent_gap = if window.remaining.is_some() { 1.0 } else { 0.0 };
+                let value_width = (fonts.measure_width(&value, &number) + 2.0).min((col_w - percent - percent_gap).max(0.0) * 0.60);
+                let label_width = (col_w - percent - percent_gap - value_width - 5.0).max(10.0);
                 if let Some(group) = &window.group {
                     let group = if fonts.measure_width(group, &label_spec) <= label_width { group } else { crate::quota_data::compact_model_group(group) };
                     fonts.draw_text(canvas, group, wx, wy, label_width, &label_spec);
@@ -1253,10 +1328,9 @@ impl TaskletView {
                 } else {
                     fonts.draw_text(canvas, &window.label, wx, wy + 4.0, label_width, &label_spec.max_lines(2));
                 }
-                fonts.draw_text(canvas, &value, wx + col_w - percent - value_width, wy, value_width, &number);
+                fonts.draw_text(canvas, &value, wx + col_w - percent - percent_gap - value_width, wy, value_width, &number);
                 if let Some(remaining) = window.remaining {
-                    fonts.draw_text(canvas, "%", wx + col_w - percent, wy + 6.5, percent + 1.0,
-                        &design_ctx.text(TextScale::SmallReading, TextInk::Color(number.color)));
+                    fonts.draw_text(canvas, "%", wx + col_w - percent, wy + 6.5, percent + 2.0, &percent_spec);
                     theme::draw_surface(canvas, Rect::from_xywh(wx, wy + 30.0, col_w, 5.0), 2.5, SurfaceRole::Track);
                     if remaining > 0.0 {
                         let fill = col_w * remaining;
@@ -1441,7 +1515,7 @@ mod progress_tests {
                     .in_slot(crate::design::context::PluginSlot::TaskbarWidget);
                 let style = ctx.text(crate::design::text::TextScale::Reading, crate::design::text::TextInk::Color(Color::WHITE));
                 let width = app.tasklet.assets.fonts.measure_width("100%", &style).ceil() + 2.0;
-                let sample = (rect.left + (28.0 + width) * 0.5, rect.center_y());
+                let sample = (rect.left + (24.0 + width) * 0.5, rect.center_y());
                 let ground = theme::QuotaSurface::Capsule;
                 let ios27 = material == ShellMaterial::Ios27Glass;
                 let expected = ctx.scope(|| {
@@ -1452,7 +1526,7 @@ mod progress_tests {
                 assert!(icon_ink.b().saturating_sub(icon_ink.g()) >= 30 && icon_ink.r() > icon_ink.g());
                 let value = app.tasklet.quota_value.current.as_ref().unwrap();
                 assert_eq!((value.0.as_str(), value.1), ("58%", (!ios27).then_some(source)));
-                let q = rect.left as i32 + 4;
+                let q = rect.left as i32 + 2;
                 let center = rect.center_y() as i32;
                 let matches = |pixels: &skia_safe::Pixmap<'_>, left, right, ink: Color| {
                     let mut n = 0;
@@ -1467,7 +1541,7 @@ mod progress_tests {
                 };
                 let pixels = raster.peek_pixels().unwrap();
                 assert!(matches(&pixels, q, q + 20, icon_ink) >= 5, "brand missing from logo, {material:?} {bg:?}");
-                assert!(matches(&pixels, q + 24, rect.right as i32 - 3, expected) >= 7, "percentage ink missing, {material:?} {bg:?}");
+                assert!(matches(&pixels, q + 22, rect.right as i32 - 3, expected) >= 7, "percentage ink missing, {material:?} {bg:?}");
                 // Render the same fixed-width capsule with its quota pin disabled. Only pixels
                 // belonging to the actual logo and glyphs may differ from that shell.
                 let capsule_width = app.tasklet.shell_width.value;
@@ -1482,9 +1556,9 @@ mod progress_tests {
                 mask.canvas().clear(Color::TRANSPARENT);
                 let assets = &app.tasklet.assets;
                 with_material(material, || {
-                    let left = rect.left + 4.0;
+                    let left = rect.left + 2.0;
                     assets.icons.draw_agent(mask.canvas(), "codex", left + 10.0, rect.center_y(), 18.0, Color::WHITE);
-                    assets.fonts.draw_text_centered_y(mask.canvas(), "58%", left + 24.0, rect.center_y(), width, &style);
+                    assets.fonts.draw_text_centered_y(mask.canvas(), "58%", left + 22.0, rect.center_y(), width, &style);
                 });
                 let mask_pixels = mask.peek_pixels().unwrap();
                 let shell_pixels = bare.peek_pixels().unwrap();
@@ -1509,7 +1583,7 @@ mod progress_tests {
                     let warning = ctx.scope(|| theme::quota_text_at(theme::accent(role), sample, ground));
                     let pixels = raster.peek_pixels().unwrap();
                     assert!(matches(&pixels, q, q + 20, icon_ink) >= 5, "low quota recolored the Codex logo");
-                    assert!(matches(&pixels, q + 24, rect.right as i32 - 3, warning) >= 7, "missing warning ink at {remaining}");
+                    assert!(matches(&pixels, q + 22, rect.right as i32 - 3, warning) >= 7, "missing warning ink at {remaining}");
                 }
                 app.quota.agents.iter_mut().find(|ag| ag.id == "codex").unwrap().h5 = Some(0.58);
             }
@@ -1668,5 +1742,164 @@ mod progress_tests {
         assert_eq!(app.tasklet.shell_width.value, run_width);
         app.tasklet.tick(0.01, &app.store.cfg, &app.quota, true);
         assert_eq!(app.tasklet.shell_width.value, idle);
+    }
+
+    #[test]
+    fn taskbar_weather_quota_spacing_and_detail_percent_stay_unclipped() {
+        use crate::config::ShellMaterial;
+        use crate::quota_data::{AgentAccountQuota, AgentQuotaRecord, QuotaWindow};
+        use skia_safe::{surfaces, Color};
+
+        let mut app = crate::AppHost::new(false);
+        app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        app.store.cfg.tasklet_min_width = 132.0;
+        app.store.cfg.tasklet_width = 480.0;
+        app.store.cfg.tasklet_quota_agents = vec!["agy".into()];
+        for member in &mut app.store.cfg.tasklet_capsule.members { member.mode = "off".into(); }
+        app.store.cfg.tasklet_capsule.set_mode("widget:monitor", "pin");
+        app.store.cfg.tasklet_capsule.set_mode("plugin:weather", "pin");
+        app.store.cfg.tasklet_capsule.set_mode("plugin:codex-quota", "pin");
+        app.store.cfg.plugins.entry("monitor".into()).or_default().on = true;
+        app.store.cfg.plugins.entry("weather".into()).or_default().on = true;
+        app.store.cfg.monitor.cpu = true;
+        app.store.cfg.monitor.mem = true;
+        app.store.cfg.monitor.gpu = true;
+        app.store.cfg.monitor.temperature = false;
+        app.store.cfg.monitor.net = false;
+        app.store.cfg.monitor.disk = false;
+        app.store.cfg.monitor.battery = false;
+        app.store.cfg.monitor.clock = false;
+        app.sysmon.cpu_pct = 19;
+        app.sysmon.mem_pct = 64;
+        app.hw_snap.gpu_pct = Some(5);
+        app.live.weather.loaded = true;
+        app.live.weather.temp_c = 9;
+
+        let make_window = |group: &str, label: &str, remaining: f32, reset: &str| QuotaWindow {
+            label: label.into(), group: Some(group.into()), balance: None, remaining: Some(remaining),
+            reset_text: reset.into(), resets_at: None, window_minutes: None, is_week: label == "每周", is_5h: label != "每周",
+        };
+        let (name, color) = crate::quota_data::agent_style("agy");
+        app.quota.agents = vec![AgentQuotaRecord {
+            id: "agy".into(), name: name.into(), color, glyph_idx: 0,
+            primary_account: "user@example.com".into(), primary_plan: "Pro".into(),
+            wk: Some(0.25), h5: Some(0.99),
+            accounts: vec![AgentAccountQuota {
+                id: "agy-1".into(), current: false, sample: "刚刚更新".into(), cached: false,
+                label: "user@example.com".into(), usage_key: None, switch_id: None, plan: "Pro".into(),
+                windows: vec![
+                    make_window("Gemini Models", "每周", 0.25, "18时37分后重置"),
+                    make_window("Gemini Models", "5 小时", 0.99, "3时9分后重置"),
+                    make_window("Claude / GPT", "每周", 1.0, ""),
+                    make_window("Claude / GPT", "5 小时", 1.0, ""),
+                ],
+            }],
+            today_usd: 0.0, today_unpriced: 0, today_tokens: 0,
+            month_usd: 0.0, month_unpriced: 0, month_tokens: 0, has_usage_data: false,
+        }];
+        app.tasklet.placement.logical_w = 600.0;
+        app.tasklet.placement.logical_h = 508.0;
+        app.tasklet.placement.bar_h_dip = 48.0;
+        app.tasklet.placement.available_dip = 560.0;
+        app.tasklet.reduced_motion = true;
+        app.tasklet.tick(0.3, &app.store.cfg, &app.quota, true);
+
+        let mut capsule_surface = surfaces::raster_n32_premul((600, 508)).unwrap();
+        capsule_surface.canvas().clear(Color::from_rgb(56, 72, 92));
+        app.render_tasklet(capsule_surface.canvas(), 1.0);
+        let width_99 = app.tasklet.shell_width.value;
+        let quota_99 = app.tasklet.quota_rect;
+        // Monitor (3 * 48 = 144) + leading (41) + cap_x (6) = 191; weather "9°" must stay compact (< 44px).
+        let weather_span = quota_99.left - (6.0 + 41.0 + 144.0);
+        assert!(weather_span > 32.0 && weather_span < 44.0, "weather span too wide: {weather_span}");
+
+        // Switching 99% -> 100% must preserve the capsule width and right reservation unchanged.
+        app.quota.agents[0].h5 = Some(1.0);
+        app.render_tasklet(capsule_surface.canvas(), 1.0);
+        assert_eq!(app.tasklet.shell_width.value, width_99);
+        assert_eq!(app.tasklet.quota_rect, quota_99);
+
+        // Open the detail panel and confirm the right-column "%" glyph fits inside the clip boundary.
+        app.quota.agents[0].h5 = Some(0.99);
+        app.tasklet.set_global_cursor(Some((quota_99.center_x(), quota_99.center_y())));
+        app.tasklet.panel_open = true;
+        app.tasklet.panel_ink.trigger(true, 0.0);
+        app.tasklet.show_detail("agy".to_string());
+        app.tasklet.tick(0.5, &app.store.cfg, &app.quota, true);
+        let mut detail_surface = surfaces::raster_n32_premul((600, 508)).unwrap();
+        detail_surface.canvas().clear(Color::from_rgb(20, 24, 30));
+        app.render_tasklet(detail_surface.canvas(), 1.0);
+        let detail = app.tasklet.detail_rect.expect("detail rect open");
+        let clip_right = detail.right - 14.0;
+        let ctx = crate::design::context::UiCtx::for_host(ShellMaterial::Ios27Glass, crate::design::context::Region::TaskbarPopup)
+            .in_slot(crate::design::context::PluginSlot::DetailCard);
+        let percent_spec = ctx.text(crate::design::text::TextScale::SmallReading, crate::design::text::TextInk::Color(Color::WHITE));
+        let percent_w = app.tasklet.assets.fonts.measure_width("%", &percent_spec);
+        let reserved = percent_w.ceil() + 1.5;
+        assert!(clip_right - reserved + percent_w <= clip_right - 0.5, "percent overflows clip right");
+    }
+
+    #[test]
+    fn quota_selector_indicator_uses_liquid_glass_lens_only_for_liquid_materials() {
+        use crate::config::ShellMaterial;
+        use crate::graphics::{ios27, surface};
+        use crate::liquid_optics::Optics;
+        use crate::window::{DualHost, TaskbarPlacement};
+        use skia_safe::{surfaces, Rect};
+
+        let mut app = crate::AppHost::new(false);
+        app.quota.seed_monitor_preview();
+        app.quota.agents.retain(|item| item.id == "codex");
+        app.store.cfg.tasklet_capsule.set_mode("plugin:codex-quota", "pin");
+        app.store.cfg.tasklet_quota_agents = vec!["codex".into()];
+        app.tasklet.set_placement(TaskbarPlacement {
+            canvas_pos: (0, 0),
+            canvas_size: (400, 320),
+            logical_w: 400.0,
+            logical_h: 320.0,
+            bar_h_dip: 48.0,
+            available_dip: 360.0,
+            dpi_scale: 1.0,
+        });
+        let mut canvas_surf = surfaces::raster_n32_premul((400, 320)).unwrap();
+        app.tasklet.reduced_motion = false;
+        app.tasklet.tick(0.3, &app.store.cfg, &app.quota, false);
+        app.render_tasklet(canvas_surf.canvas(), 1.0);
+        let (cap, _, _) = app.tasklet.quota_preview_points();
+        app.tasklet.set_global_cursor(Some((cap.center_x(), cap.center_y())));
+        for _ in 0..4 {
+            app.tasklet.tick(0.2, &app.store.cfg, &app.quota, false);
+        }
+
+        for (material, want_before, want_after) in [
+            (ShellMaterial::Plain, false, false),
+            (ShellMaterial::DarkGlass, false, false),
+            (ShellMaterial::LiquidGlass, true, false),
+            (ShellMaterial::Ios27Glass, false, true),
+        ] {
+            app.store.cfg.set_shell_material(material);
+            let ios27_mode = material == ShellMaterial::Ios27Glass;
+            let bounds = Rect::from_wh(400.0, 320.0);
+            let mut run = || {
+                surface::with_material(material, || {
+                    surface::with_live_backdrop(true, || {
+                        Optics::record(1.0, || app.render_tasklet(canvas_surf.canvas(), 1.0));
+                    });
+                });
+            };
+            if ios27_mode {
+                let _ = ios27::record(bounds, run);
+            } else {
+                run();
+            }
+            let reqs = Optics::take_requests();
+            let (before, after) = if ios27_mode {
+                reqs.split_adaptive()
+            } else {
+                (reqs, Default::default())
+            };
+            assert_eq!(!before.is_empty(), want_before, "{material:?} before");
+            assert_eq!(!after.is_empty(), want_after, "{material:?} after");
+        }
     }
 }

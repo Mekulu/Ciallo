@@ -4,12 +4,230 @@ use crate::design::{
     colors::{self as design_colors, ColorRole}, context::{PluginSlot, UiCtx},
     motion::{ArtworkFrame, WeatherBeat}, text::{TextInk, TextScale},
 };
-use crate::weather_api::degrees;
+use crate::weather_api::{degrees, search_places, subdivisions, WeatherError, WeatherPlace};
 use crate::live_sources::{wmo_code_zh, WeatherState};
-use crate::primitives::{draw_notice_icon, linear_color_gradient};
+use crate::primitives::{
+    draw_icon_check, draw_icon_chevron_right, draw_icon_close, draw_icon_gear, draw_icon_search,
+    draw_icon_star, draw_notice_icon, linear_color_gradient,
+};
 use crate::weather_icons::{glow, WeatherIcon, WeatherKind};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 pub(super) const WEATHER_CARD_H: f32 = 446.0;
+const PICKER_TYPING_PAUSE: Duration = Duration::from_millis(360);
+const QUICK_CITIES: [(&str, &str); 8] = [
+    ("昆明", "25.0389,102.7183"), ("北京", "39.9042,116.4074"),
+    ("上海", "31.2304,121.4737"), ("广州", "23.1291,113.2644"),
+    ("深圳", "22.5431,114.0579"), ("杭州", "30.2741,120.1551"),
+    ("成都", "30.5728,104.0668"), ("西安", "34.3416,108.9398"),
+];
+
+#[derive(Default)]
+pub(super) struct WeatherPicker {
+    pub(super) open: bool,
+    pub(super) progress: f32,
+    pub(super) focused: bool,
+    query: String,
+    composing: String,
+    caret: usize,
+    select_all: bool,
+    anchor: Option<(f32, f32)>,
+    due: Option<Instant>,
+    request: Option<Receiver<Result<Vec<WeatherPlace>, WeatherError>>>,
+    result: Option<Result<Vec<WeatherPlace>, WeatherError>>,
+    expanded: Vec<u32>,
+    pub(super) scroll: f32,
+    pub(super) scroll_max: f32,
+}
+
+impl WeatherPicker {
+    pub(super) fn toggle(&mut self) {
+        if self.open {
+            self.dismiss();
+        } else {
+            self.open = true;
+            self.focused = false;
+            self.scroll = 0.0;
+        }
+    }
+
+    pub(super) fn dismiss(&mut self) {
+        self.open = false;
+        self.blur();
+        self.clear_query();
+    }
+
+    pub(super) fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn blur(&mut self) {
+        self.focused = false;
+        self.select_all = false;
+        self.composing.clear();
+        self.anchor = None;
+    }
+
+    pub(super) fn focus(&mut self) {
+        self.focused = true;
+        self.caret = self.query.len();
+        self.select_all = false;
+    }
+
+    pub(super) fn clear_query(&mut self) {
+        self.query.clear();
+        self.composing.clear();
+        self.caret = 0;
+        self.select_all = false;
+        self.expanded.clear();
+        self.request = None;
+        self.result = None;
+        self.due = None;
+        self.scroll = 0.0;
+    }
+
+    pub(super) fn toggle_districts(&mut self, code: u32) {
+        if self.expanded.contains(&code) { self.expanded.retain(|id| *id != code); }
+        else { self.expanded.push(code); }
+    }
+
+    pub(super) fn ime_anchor(&self) -> Option<(f32, f32)> {
+        (self.open && self.focused).then_some(self.anchor).flatten()
+    }
+
+    fn can_search(&self) -> bool {
+        self.query.trim().chars().count() >= 2 && self.composing.is_empty()
+    }
+
+    fn query_changed(&mut self) {
+        self.expanded.clear();
+        self.request = None;
+        self.result = None;
+        self.scroll = 0.0;
+        self.due = self.can_search().then(|| Instant::now() + PICKER_TYPING_PAUSE);
+    }
+
+    fn insert(&mut self, text: &str) {
+        let retained = if self.select_all { 0 } else { self.query.chars().count() };
+        let input: String = text.chars().filter(|ch| !ch.is_control())
+            .take(80_usize.saturating_sub(retained)).collect();
+        if input.is_empty() { return; }
+        if self.select_all {
+            self.query.clear();
+            self.caret = 0;
+            self.select_all = false;
+        }
+        self.query.insert_str(self.caret, &input);
+        self.caret += input.len();
+        self.query_changed();
+    }
+
+    fn erase(&mut self) {
+        if self.select_all {
+            self.query.clear();
+            self.caret = 0;
+            self.select_all = false;
+        } else {
+            let Some((prev, _)) = self.query[..self.caret].char_indices().next_back() else { return; };
+            self.query.drain(prev..self.caret);
+            self.caret = prev;
+        }
+        self.query_changed();
+    }
+
+    fn move_caret(&mut self, right: bool) {
+        if self.select_all {
+            self.select_all = false;
+            self.caret = if right { self.query.len() } else { 0 };
+        } else if right {
+            if let Some(ch) = self.query[self.caret..].chars().next() { self.caret += ch.len_utf8(); }
+        } else if let Some((prev, _)) = self.query[..self.caret].char_indices().next_back() {
+            self.caret = prev;
+        }
+    }
+
+    pub(super) fn submit(&mut self) -> bool {
+        if !self.can_search() || self.request.is_some() { return false; }
+        self.expanded.clear();
+        self.due = None;
+        self.result = None;
+        self.scroll = 0.0;
+        let query = self.query.trim().to_string();
+        let (send, recv) = mpsc::channel();
+        std::thread::spawn(move || { let _ = send.send(search_places(&query)); });
+        self.request = Some(recv);
+        true
+    }
+
+    pub(super) fn tick(&mut self, dt: f32, reduced: bool) -> bool {
+        let old = self.progress;
+        self.progress = if reduced {
+            if self.open { 1.0 } else { 0.0 }
+        } else if self.open {
+            (old + dt / 0.28).min(1.0)
+        } else {
+            (old - dt / 0.18).max(0.0)
+        };
+        let mut changed = old != self.progress;
+        if self.open {
+            if let Some(rx) = &self.request {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        self.request = None;
+                        self.result = Some(result);
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.request = None;
+                        self.result = Some(Err(WeatherError::Network));
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            } else if self.due.is_some_and(|due| Instant::now() >= due) && self.submit() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(super) fn on_key(&mut self, event: &InputEvent) -> bool {
+        if !self.open { return false; }
+        if matches!(event, InputEvent::KeyEscape) {
+            if self.focused { self.blur(); } else { self.dismiss(); }
+            return true;
+        }
+        if !self.focused { return false; }
+        match event {
+            InputEvent::TextInput(text) => {
+                self.composing.clear();
+                self.insert(text);
+            }
+            InputEvent::ImeComposing(text) => self.composing.clone_from(text),
+            InputEvent::KeyBackspace if self.composing.is_empty() => self.erase(),
+            InputEvent::KeyHorizontal(right) if self.composing.is_empty() => self.move_caret(*right),
+            InputEvent::KeyEnter if self.composing.is_empty() => {
+                if self.due.is_some() || !matches!(self.result, Some(Ok(_))) { self.submit(); }
+            }
+            InputEvent::KeyChar('A') if crate::window::shelf_modifiers().0 => self.select_all = true,
+            InputEvent::KeyChar('V') if crate::window::shelf_modifiers().0 => {
+                if let Some((kind, text, _, _)) = crate::clipboard_store::read_system_clipboard() {
+                    if kind == "text" { self.insert(text.trim()); }
+                }
+            }
+            InputEvent::WindowBlur => { self.blur(); return false; }
+            InputEvent::KeyChar(_) | InputEvent::KeySpace | InputEvent::KeyEnter | InputEvent::KeyBackspace
+            | InputEvent::KeyHorizontal(_) => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn short_region_label(region: &str) -> String {
+    region.split('/').map(str::trim).filter(|s| !s.is_empty() && *s != "中国").next().unwrap_or("").to_owned()
+}
 
 fn gradient<const N: usize>(start: (f32, f32), end: (f32, f32), colors: [Color; N]) -> Paint {
     let mut paint = Paint::default();
@@ -301,21 +519,74 @@ impl IslandView {
         &mut self,
         canvas: &Canvas,
         body: Rect,
+        store: &ConfigStore,
         live: &LiveSources,
         interactive: bool,
     ) {
         let weather = &live.weather;
-        if !weather.loaded {
-            self.render_weather_unloaded(canvas, body, live, interactive);
-            return;
+        let anchor = if !weather.loaded {
+            self.render_weather_unloaded(canvas, body, store, live, interactive)
+        } else {
+            self.render_loaded_weather_inner(canvas, body, Some(store), weather, live.weather_loading(), interactive)
+        };
+        if self.weather_picker.open || self.weather_picker.progress > 0.0 {
+            self.draw_weather_select_popover(canvas, body, anchor, store, interactive);
         }
-
-        self.render_loaded_weather(canvas, body, weather, live.weather_loading(), interactive);
     }
 
     pub(crate) fn render_loaded_weather(
         &mut self, canvas: &Canvas, body: Rect, weather: &WeatherState, loading: bool, interactive: bool,
     ) {
+        self.render_loaded_weather_inner(canvas, body, None, weather, loading, interactive);
+    }
+
+    fn draw_weather_select_trigger(
+        &mut self,
+        canvas: &Canvas,
+        back: Rect,
+        right_limit: f32,
+        city: &str,
+        sky: Option<WeatherSky>,
+        interactive: bool,
+    ) -> Rect {
+        let assets = self.assets.clone();
+        let fonts = &assets.fonts;
+        let p = self.weather_picker.progress;
+        let pulse = (p * std::f32::consts::PI).sin();
+        let title_spec = match sky {
+            Some(s) => s.text((back.right + 40.0, back.center_y()), TextScale::Title, TextInk::Role(TextRole::Primary)),
+            None => detail().text(TextScale::Title, TextInk::Role(TextRole::Primary)),
+        };
+        let max_city_w = (right_limit - back.right - 52.0).clamp(48.0, 220.0);
+        let city_w = fonts.measure_width(city, &title_spec).ceil().clamp(24.0, max_city_w);
+        let anchor = Rect::from_xywh(back.right + 8.0, back.top, (city_w + 48.0).min(right_limit - back.right - 12.0), 28.0);
+        let face = anchor.with_outset((1.4 * pulse, 0.8 * pulse));
+        let hovered = self.hovered == Some(ClickTarget::WeatherTogglePicker);
+        let style = if self.weather_picker.open || hovered {
+            ButtonStyle::themed(ButtonRole::Glass)
+        } else {
+            ButtonStyle::ghost()
+        };
+        self.liquid.button_with(canvas, ClickTarget::WeatherTogglePicker, face, face.height() * 0.5, style, hovered, interactive, |c, r| {
+            let primary_ink = sky.map_or_else(|| theme::text(TextRole::Primary), |s| s.ink((r.left + 13.0, r.center_y()), theme::text(TextRole::Primary)));
+            let chev_ink = sky.map_or_else(|| theme::text(TextRole::Secondary), |s| s.ink((r.right - 13.0, r.center_y()), theme::text(TextRole::Secondary)));
+            draw_notice_icon(c, "location", r.left + 13.0, r.center_y(), 13.5, primary_ink);
+            fonts.draw_text_centered_y(c, city, r.left + 24.0, r.center_y(), (r.width() - 46.0).max(16.0), &title_spec);
+            c.save();
+            c.translate((r.right - 13.0, r.center_y()));
+            c.rotate(180.0 * p, None);
+            crate::ui::draw_chevron(c, 0.0, 0.0, 11.0, 1.0, chev_ink);
+            c.restore();
+        });
+        if interactive {
+            self.register_btn(anchor, 14.0, ClickTarget::WeatherTogglePicker);
+        }
+        anchor
+    }
+
+    fn render_loaded_weather_inner(
+        &mut self, canvas: &Canvas, body: Rect, store: Option<&ConfigStore>, weather: &WeatherState, loading: bool, interactive: bool,
+    ) -> Rect {
         // 天气背景按材质混合，标题、预报与操作按钮沿用当前外壳的文字层级。
         let shell = Rect::new(body.left - 18.0, body.top - 14.0, body.right + 18.0, body.bottom + 16.0);
         let icon = WeatherIcon::current(weather);
@@ -328,36 +599,53 @@ impl IslandView {
         let assets = self.assets.clone();
         let fonts = &assets.fonts;
 
-        // 顶栏：极简漂浮在天色之上，仅在刷新中或异常时轻提示
+        // 顶栏：极简漂浮在天色之上（返回 + 地区下拉选择胶囊 + 星标/刷新/设置）
         let back = Rect::from_xywh(body.left, body.top, 28.0, 28.0);
         let back_center = (back.center_x(), back.center_y());
         let back_fill = theme::button_style(ButtonRole::Icon).fill;
         let back_ink = WeatherSky { card: Some(back_fill), ..sky }.ink(back_center, theme::text(TextRole::Primary));
         self.draw_back_icon_with_ink(canvas, back, ClickTarget::OverviewBack, interactive, back_ink);
-        let title = sky.text((back.right + 40.0, back.center_y()), TextScale::Title, TextInk::Role(TextRole::Primary));
-        let city_w = fonts.measure_width(&weather.city, &title).ceil().clamp(24.0, 280.0);
-        fonts.draw_text_centered_y(
-            canvas,
-            &weather.city,
-            back.right + 10.0,
-            back.center_y(),
-            city_w + 2.0,
-            &title,
-        );
+
+        let current_place = store.and_then(|s| s.current_weather_place(&weather.city));
+        let is_saved = current_place.as_ref().zip(store)
+            .is_some_and(|(p, s)| s.is_weather_place_saved(&p.coords));
+        let right_controls_left = body.right - if current_place.is_some() { 96.0 } else { 64.0 };
+        let anchor = self.draw_weather_select_trigger(canvas, back, right_controls_left, &weather.city, Some(sky), interactive);
+
         if loading || weather.error.is_some() {
             let status = if loading { "更新中" } else { "上次天气" };
-            fonts.draw_text_centered_y(
-                canvas,
-                status,
-                back.right + 18.0 + city_w,
-                back.center_y(),
-                96.0,
-                &sky.text((back.right + city_w + 38.0, back.center_y()), TextScale::Caption, TextInk::Role(TextRole::Tertiary)),
-            );
+            let status_x = anchor.right + 8.0;
+            if status_x + 52.0 <= right_controls_left {
+                fonts.draw_text_centered_y(
+                    canvas,
+                    status,
+                    status_x,
+                    back.center_y(),
+                    right_controls_left - status_x,
+                    &sky.text((status_x + 20.0, back.center_y()), TextScale::Caption, TextInk::Role(TextRole::Tertiary)),
+                );
+            }
+        }
+
+        if let Some(place) = current_place {
+            let star_btn = Rect::from_xywh(body.right - 92.0, body.top, 28.0, 28.0);
+            let action = ClickTarget::WeatherToggleFavorite(place);
+            let hovered = self.hovered.as_ref() == Some(&action);
+            self.liquid.button_with(canvas, action.clone(), star_btn, 14.0, ButtonStyle::ghost(), hovered, interactive, |c, r| {
+                let color = if is_saved {
+                    sky.ink((r.center_x(), r.center_y()), theme::accent(AccentRole::Orange))
+                } else {
+                    sky.ink((r.center_x(), r.center_y()), theme::text(TextRole::Secondary))
+                };
+                draw_icon_star(c, r.center_x(), r.center_y(), 14.5, is_saved, color);
+            });
+            if interactive {
+                self.register_btn(star_btn, 14.0, action);
+            }
         }
 
         for (offset, action) in [
-            (62.0, ClickTarget::WeatherRefresh),
+            (60.0, ClickTarget::WeatherRefresh),
             (28.0, ClickTarget::WeatherSettings),
         ] {
             let button = Rect::from_xywh(body.right - offset, body.top, 28.0, 28.0);
@@ -377,7 +665,7 @@ impl IslandView {
                         let ink = sky.ink((x, y), theme::text(role));
                         draw_icon_refresh(c, x, y, 14.0, ink);
                     } else {
-                        draw_notice_icon(c, "location", x, y, 16.5, sky.ink((x, y), theme::text(TextRole::Primary)));
+                        draw_icon_gear(c, x, y, 14.5, sky.ink((x, y), theme::text(TextRole::Primary)));
                     }
                 },
             );
@@ -406,31 +694,27 @@ impl IslandView {
         };
         let daily = Rect::new(body.left, daily_top, body.right, body.bottom);
         self.draw_weather_days(canvas, daily, weather, sky.on_card(), ios27);
+        anchor
     }
 
     fn render_weather_unloaded(
         &mut self,
         canvas: &Canvas,
         body: Rect,
+        store: &ConfigStore,
         live: &LiveSources,
         interactive: bool,
-    ) {
+    ) -> Rect {
         let assets = self.assets.clone();
         let fonts = &assets.fonts;
         let weather = &live.weather;
         let loading = live.weather_loading();
         let back = Rect::from_xywh(body.left, body.top, 28.0, 28.0);
         self.draw_back_icon_btn(canvas, back, ClickTarget::OverviewBack, interactive);
-        fonts.draw_text_centered_y(
-            canvas,
-            &weather.city,
-            back.right + 10.0,
-            back.center_y(),
-            240.0,
-            &detail().text(TextScale::Title, TextInk::Role(TextRole::Primary)),
-        );
+        let _ = store;
+        let anchor = self.draw_weather_select_trigger(canvas, back, body.right - 68.0, &weather.city, None, interactive);
         for (offset, action) in [
-            (62.0, ClickTarget::WeatherRefresh),
+            (60.0, ClickTarget::WeatherRefresh),
             (28.0, ClickTarget::WeatherSettings),
         ] {
             let button = Rect::from_xywh(body.right - offset, body.top, 28.0, 28.0);
@@ -449,7 +733,7 @@ impl IslandView {
                         let ink = if loading { theme::text(TextRole::Tertiary) } else { theme::text(TextRole::Primary) };
                         draw_icon_refresh(c, x, y, 14.0, ink);
                     } else {
-                        draw_notice_icon(c, "location", x, y, 16.5, theme::text(TextRole::Primary));
+                        draw_icon_gear(c, x, y, 14.5, theme::text(TextRole::Primary));
                     }
                 },
             );
@@ -497,6 +781,316 @@ impl IslandView {
             if interactive {
                 self.register_btn(retry, 14.0, ClickTarget::WeatherRefresh);
             }
+        }
+        anchor
+    }
+
+    fn draw_weather_select_popover(
+        &mut self,
+        canvas: &Canvas,
+        body: Rect,
+        anchor: Rect,
+        store: &ConfigStore,
+        interactive: bool,
+    ) {
+        let p = self.weather_picker.progress;
+        let open = self.weather_picker.open;
+        if p <= 0.0 { return; }
+
+        let _slot = detail().enter();
+        let assets = self.assets.clone();
+        let fonts = &assets.fonts;
+        let active_coords = store.cfg.plugins.get("weather").and_then(|e| e.at.as_deref());
+        let saved_places = store.weather_saved_places();
+        let empty_query = self.weather_picker.query.trim().is_empty() && self.weather_picker.composing.is_empty();
+
+        // 计算弹出选择框的目标尺寸（紧跟地区胶囊下方，绝不铺满整张卡片）
+        let max_h = (body.bottom - anchor.bottom - 13.0).max(120.0);
+        let target_w = 248.0_f32.min(body.width() - 8.0);
+        let row_h = 31.0;
+        let content_h = if empty_query {
+            let quick_count = QUICK_CITIES.iter().filter(|(_, c)| !store.is_weather_place_saved(c)).count();
+            let divider_h = if !saved_places.is_empty() && quick_count > 0 { 9.0 } else { 0.0 };
+            (saved_places.len() + quick_count) as f32 * row_h + divider_h
+        } else if let Some(places) = self.weather_picker.result.as_ref().and_then(|r| r.as_ref().ok()).filter(|r| !r.is_empty()) {
+            let mut total = 0usize;
+            for place in places {
+                total += 1;
+                if let Some(code) = place.code.filter(|id| self.weather_picker.expanded.contains(id)) {
+                    total += subdivisions(code).count();
+                }
+            }
+            total as f32 * row_h
+        } else {
+            36.0
+        };
+        let search_header_h = 42.0;
+        let full_h = (search_header_h + content_h + 12.0).clamp(88.0, max_h);
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let pop = (p * std::f32::consts::PI * 2.0).sin() * (1.0 - p);
+        let h = 16.0 + (full_h - 16.0) * ease;
+        let w = target_w * (0.92 + 0.08 * ease + pop * 0.035);
+        let left = anchor.left.clamp(body.left, (body.right - w).max(body.left));
+        let target_top = anchor.bottom + 7.0;
+        let top = anchor.bottom + (target_top - anchor.bottom) * ease - 2.5 * pop;
+        let rect = Rect::from_xywh(left, top, w, h);
+        let radius = 16.0_f32.min(rect.height() * 0.5);
+
+        // 点击空白关闭选择框，点击地区胶囊本身切换收起，点击弹出框内部空白不穿透
+        if open && interactive {
+            self.register_btn(body, 0.0, ClickTarget::WeatherDismissPicker);
+            self.register_btn(anchor, 14.0, ClickTarget::WeatherTogglePicker);
+            self.register_btn(rect, radius, ClickTarget::WeatherPickerSurface);
+        }
+
+        // 复用资产库 liquid select 的液态凹桥拉伸过渡
+        if p < 0.52 && rect.top > anchor.bottom {
+            let t = p / 0.52;
+            let a = anchor.center_x().clamp(rect.left + 20.0, rect.right - 20.0);
+            let span = (1.0 - t) * (anchor.width() * 0.34).min(38.0) + 8.0;
+            let waist = span * (1.0 - t);
+            let y0 = anchor.bottom - 1.0;
+            let y1 = rect.top + 1.0;
+            let mut path = PathBuilder::new();
+            path.move_to((a - span, y0)).line_to((a + span, y0))
+                .cubic_to((a + waist, y0), (a + waist, y1), (a + span, y1))
+                .line_to((a - span, y1))
+                .cubic_to((a - waist, y1), (a - waist, y0), (a - span, y0)).close();
+            let mut paint = Paint::default();
+            let bridge_fill = {
+                let f = theme::surface_style(SurfaceRole::Popup).fill;
+                if f.a() > 0 { f } else { theme::surface_style(SurfaceRole::ActivePill).fill }
+            };
+            paint.set_anti_alias(true).set_color(theme::opacity(bridge_fill, (1.0 - t) * 0.95));
+            canvas.draw_path(&path.detach(), &paint);
+        }
+
+        crate::control_widgets::draw_liquid_popover(canvas, rect, radius, p, self.reduced_motion, |canvas| {
+            // 顶部精简搜索框
+            let field = Rect::from_xywh(rect.left + 8.0, rect.top + 8.0, rect.width() - 16.0, 28.0);
+            if p > 0.25 && field.bottom <= rect.bottom {
+                self.draw_weather_picker_field(canvas, &assets, field, open && interactive);
+            }
+
+            let list_vp = Rect::new(rect.left + 6.0, field.bottom + 6.0, rect.right - 6.0, rect.bottom - 6.0);
+            if list_vp.height() > 6.0 {
+                let mut sep = Paint::default();
+                sep.set_color(theme::divider());
+                canvas.draw_rect(Rect::from_xywh(rect.left + 10.0, field.bottom + 3.0, rect.width() - 20.0, 0.75), &sep);
+
+                canvas.save();
+                canvas.clip_rect(list_vp, ClipOp::Intersect, true);
+                let _optics = crate::graphics::ios27::clip_rect(canvas, list_vp, ClipOp::Intersect, true);
+                let mut y = list_vp.top - self.weather_picker.scroll;
+                let start_y = y;
+                let mut row_idx = 0usize;
+
+                if empty_query {
+                    for place in &saved_places {
+                        self.draw_popover_place_row(canvas, &assets, list_vp, store, active_coords, place, y, row_h, 0.0, p, row_idx, open && interactive);
+                        y += row_h;
+                        row_idx += 1;
+                    }
+                    let quick: Vec<WeatherPlace> = QUICK_CITIES.into_iter()
+                        .filter(|(_, coords)| !store.is_weather_place_saved(coords))
+                        .map(|(name, coords)| WeatherPlace { code: None, name: name.into(), region: String::new(), coords: coords.into() })
+                        .collect();
+                    if !saved_places.is_empty() && !quick.is_empty() {
+                        if y + 4.0 >= list_vp.top && y + 4.0 <= list_vp.bottom {
+                            canvas.draw_rect(Rect::from_xywh(list_vp.left + 6.0, y + 4.0, list_vp.width() - 12.0, 0.75), &sep);
+                        }
+                        y += 9.0;
+                    }
+                    for place in &quick {
+                        self.draw_popover_place_row(canvas, &assets, list_vp, store, active_coords, place, y, row_h, 0.0, p, row_idx, open && interactive);
+                        y += row_h;
+                        row_idx += 1;
+                    }
+                } else if let Some(places) = self.weather_picker.result.as_ref().and_then(|r| r.as_ref().ok()).filter(|r| !r.is_empty()).cloned() {
+                    for place in &places {
+                        self.draw_popover_place_row(canvas, &assets, list_vp, store, active_coords, place, y, row_h, 0.0, p, row_idx, open && interactive);
+                        y += row_h;
+                        row_idx += 1;
+                        if let Some(code) = place.code.filter(|id| self.weather_picker.expanded.contains(id)) {
+                            for child in subdivisions(code) {
+                                self.draw_popover_place_row(canvas, &assets, list_vp, store, active_coords, child, y, row_h, 14.0, p, row_idx, open && interactive);
+                                y += row_h;
+                                row_idx += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let msg = match &self.weather_picker.result {
+                        Some(Ok(_)) => "无匹配结果",
+                        Some(Err(_)) => "搜索失败",
+                        None if self.weather_picker.request.is_some() || self.weather_picker.due.is_some() => "查找中…",
+                        None => "输入城市或区县",
+                    };
+                    fonts.draw_text_centered_y(canvas, msg, list_vp.left, y + 16.0, list_vp.width(),
+                        &detail().text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Center));
+                    y += 32.0;
+                }
+                drop(_optics);
+                canvas.restore();
+                let content_h = (y - start_y).max(0.0);
+                self.weather_picker.scroll_max = (content_h - list_vp.height()).max(0.0);
+                self.weather_picker.scroll = self.weather_picker.scroll.clamp(0.0, self.weather_picker.scroll_max);
+                self.scrollbars.draw(canvas, ScrollArea::WeatherPicker, list_vp, content_h, self.weather_picker.scroll, open && interactive);
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_popover_place_row(
+        &mut self,
+        canvas: &Canvas,
+        assets: &AssetLibrary,
+        viewport: Rect,
+        store: &ConfigStore,
+        active_coords: Option<&str>,
+        place: &WeatherPlace,
+        y: f32,
+        row_h: f32,
+        indent: f32,
+        p: f32,
+        index: usize,
+        interactive: bool,
+    ) {
+        let row = Rect::from_xywh(viewport.left + indent, y, (viewport.width() - indent).max(40.0), row_h);
+        if row.bottom <= viewport.top || row.top >= viewport.bottom { return; }
+        let arrival = ((p - 0.08 - 0.035 * index.min(8) as f32) / 0.55).clamp(0.0, 1.0);
+        if arrival <= 0.0 { return; }
+
+        let selected = active_coords == Some(place.coords.as_str());
+        let saved = store.is_weather_place_saved(&place.coords);
+        let branch = place.code.filter(|id| subdivisions(*id).next().is_some());
+        let pick_action = ClickTarget::WeatherPickPlace(place.clone());
+        let fav_action = ClickTarget::WeatherToggleFavorite(place.clone());
+
+        let arrow_w = if branch.is_some() { 24.0 } else { 0.0 };
+        let star_w = 26.0;
+        let star_rect = Rect::from_xywh(row.right - arrow_w - star_w - 2.0, row.top + 2.0, star_w, row.height() - 4.0);
+        let hot = self.hovered.as_ref() == Some(&pick_action);
+        let cy = row.center_y() - (1.0 - arrival) * 3.5;
+
+        if hot || selected {
+            let role = if self.pressed.as_ref() == Some(&pick_action) || selected {
+                SurfaceRole::ActivePill
+            } else {
+                SurfaceRole::HoverSurface
+            };
+            theme::draw_surface(canvas, row.with_inset((0.0, 1.0)), 10.0, role);
+        }
+
+        if selected {
+            draw_icon_check(canvas, row.left + 12.0, cy, 13.5, theme::opacity(theme::accent(AccentRole::Blue), arrival));
+        }
+
+        let note = short_region_label(&place.region);
+        let note_w = if note.is_empty() { 0.0 } else { 52.0 };
+        let mut label_spec = detail().text(TextScale::Body, TextInk::Role(TextRole::Primary)).emphasized(selected);
+        label_spec.color = theme::opacity(label_spec.color, arrival);
+        let label_left = row.left + 25.0;
+        let label_w = (star_rect.left - note_w - label_left - 4.0).max(24.0);
+        assets.fonts.draw_text_centered_y(canvas, &place.name, label_left, cy, label_w, &label_spec);
+
+        if !note.is_empty() {
+            let mut note_spec = detail().text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Right);
+            note_spec.color = theme::opacity(note_spec.color, arrival);
+            assets.fonts.draw_text_centered_y(canvas, &note, star_rect.left - note_w - 2.0, cy, note_w, &note_spec);
+        }
+
+        let star_hov = self.hovered.as_ref() == Some(&fav_action);
+        if star_hov {
+            theme::draw_surface(canvas, star_rect, 8.0, SurfaceRole::HoverSurface);
+        }
+        let star_color = if saved {
+            theme::opacity(theme::accent(AccentRole::Orange), arrival)
+        } else {
+            theme::opacity(theme::text(if star_hov { TextRole::Primary } else { TextRole::Tertiary }), arrival)
+        };
+        draw_icon_star(canvas, star_rect.center_x(), cy, 12.5, saved, star_color);
+
+        self.register_visible_row(Rect::new(row.left, row.top, star_rect.left - 1.0, row.bottom), viewport, 10.0, pick_action, interactive);
+        self.register_visible_row(star_rect, viewport, 8.0, fav_action, interactive);
+
+        if let Some(code) = branch {
+            let expanded = self.weather_picker.expanded.contains(&code);
+            let arrow_rect = Rect::from_xywh(row.right - arrow_w, row.top + 2.0, arrow_w, row.height() - 4.0);
+            let toggle = ClickTarget::WeatherToggleDistricts(code);
+            let arrow_hov = self.hovered.as_ref() == Some(&toggle);
+            if arrow_hov {
+                theme::draw_surface(canvas, arrow_rect, 8.0, SurfaceRole::HoverSurface);
+            }
+            canvas.save();
+            if expanded { canvas.rotate(90.0, Some(Point::new(arrow_rect.center_x(), cy))); }
+            draw_icon_chevron_right(canvas, arrow_rect.center_x(), cy, 10.0, theme::opacity(theme::text(TextRole::Secondary), arrival));
+            canvas.restore();
+            self.register_visible_row(arrow_rect, viewport, 8.0, toggle, interactive);
+        }
+    }
+
+    fn draw_weather_picker_field(&mut self, canvas: &Canvas, assets: &AssetLibrary, field: Rect, interactive: bool) {
+        let ctx = detail();
+        let fonts = &assets.fonts;
+        let mut style = theme::surface_style(SurfaceRole::ControlWell);
+        if self.weather_picker.focused {
+            style.stroke = design_colors::color(ctx, ColorRole::FocusRing);
+            style.width = 1.2;
+        }
+        theme::draw_styled_surface(canvas, field, 10.0, style);
+        draw_icon_search(canvas, field.left + 13.0, field.center_y(), 12.0, theme::text(TextRole::Secondary));
+
+        let has_text = !self.weather_picker.query.is_empty() || !self.weather_picker.composing.is_empty();
+        let clear_rect = Rect::from_xywh(field.right - 22.0, field.center_y() - 9.0, 18.0, 18.0);
+        let text_right = if has_text { clear_rect.left - 3.0 } else { field.right - 8.0 };
+        let area = Rect::new(field.left + 25.0, field.top, text_right, field.bottom);
+
+        let selected = self.weather_picker.focused && self.weather_picker.select_all && !self.weather_picker.query.is_empty();
+        let text_ink = if selected { TextInk::Color(design_colors::color(ctx, ColorRole::SelectionText)) }
+            else { TextInk::Role(TextRole::Primary) };
+        let spec = ctx.text(TextScale::Caption, text_ink);
+        let caret = if self.weather_picker.select_all { 0 } else { self.weather_picker.caret };
+        let display = format!("{}{}{}", &self.weather_picker.query[..caret], self.weather_picker.composing, &self.weather_picker.query[caret..]);
+        let prefix = &display[..caret + self.weather_picker.composing.len()];
+        let caret_x = if prefix.is_empty() { 0.0 } else { fonts.measure_width(prefix, &spec) };
+        let shift = (caret_x - area.width() + 3.0).max(0.0);
+        let origin = area.left - shift;
+        let mark_x = origin + caret_x;
+        if interactive && self.weather_picker.focused {
+            self.weather_picker.anchor = Some((mark_x, area.bottom));
+        }
+
+        canvas.save();
+        canvas.clip_rect(area, ClipOp::Intersect, true);
+        if display.is_empty() && !self.weather_picker.focused {
+            fonts.draw_text_centered_y(canvas, "搜索地区", origin, area.center_y(), area.width(),
+                &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Placeholder)));
+        } else {
+            let width = fonts.measure_width(&display, &spec).ceil() + 3.0;
+            let mut ink = Paint::default();
+            if selected {
+                ink.set_color(design_colors::color(ctx, ColorRole::SelectionFill));
+                canvas.draw_rect(Rect::from_xywh(origin, area.center_y() - 7.5, width, 15.0), &ink);
+            }
+            fonts.draw_text_centered_y(canvas, &display, origin, area.center_y(), width.max(2.0), &spec);
+            if self.weather_picker.focused && !self.weather_picker.select_all && ((self.time_s * 2.0) as u32).is_multiple_of(2) {
+                ink.set_color(design_colors::color(ctx, ColorRole::FocusRing));
+                canvas.draw_rect(Rect::from_xywh(mark_x, area.center_y() - 6.5, 1.0, 13.0), &ink);
+            }
+        }
+        canvas.restore();
+
+        if interactive {
+            let hit = if has_text { Rect::new(field.left, field.top, clear_rect.left - 2.0, field.bottom) } else { field };
+            self.register_btn(hit, 10.0, ClickTarget::WeatherPickerField);
+        }
+        if has_text {
+            let hov = self.hovered == Some(ClickTarget::WeatherPickerClear);
+            if hov { theme::draw_surface(canvas, clear_rect, 9.0, SurfaceRole::HoverSurface); }
+            draw_icon_close(canvas, clear_rect.center_x(), clear_rect.center_y(), 8.0,
+                theme::text(if hov { TextRole::Primary } else { TextRole::Secondary }));
+            if interactive { self.register_btn(clear_rect, 9.0, ClickTarget::WeatherPickerClear); }
         }
     }
 
@@ -801,6 +1395,105 @@ mod tests {
                     }
                 });
             }
+        }
+    }
+
+    #[test]
+    fn weather_select_popover_floats_below_trigger_and_toggles_favorites() {
+        let mut app = crate::AppHost::new(false);
+        app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        let weather_cfg = app.store.cfg.plugins.entry("weather".into()).or_default();
+        weather_cfg.city = Some("呈贡区".into());
+        weather_cfg.at = Some("24.8893,102.8214".into());
+        weather_cfg.region = Some("昆明市  /  云南省  /  中国".into());
+        weather_cfg.saved_places = vec![
+            crate::config::SavedWeatherPlace {
+                name: "北京".into(), region: String::new(), coords: "39.9042,116.4074".into(), code: Some(110100),
+            },
+            crate::config::SavedWeatherPlace {
+                name: "呈贡区".into(), region: "昆明市  /  云南省  /  中国".into(), coords: "24.8893,102.8214".into(), code: Some(530114),
+            },
+        ];
+        app.live.weather.loaded = true;
+        app.live.weather.city = "呈贡区".into();
+        app.live.weather.condition = "阴".into();
+        app.live.weather.temp_c = 9;
+        app.live.weather.high_c = 9;
+        app.live.weather.low_c = 3;
+        app.live.weather.weather_code = 3;
+        app.live.weather.is_day = true;
+        app.island.reduced_motion = true;
+        app.island.weather_picker.toggle();
+        app.island.weather_picker.tick(0.5, true);
+        assert!(app.island.weather_picker.open);
+        assert_eq!(app.island.weather_picker.progress, 1.0);
+
+        let mut surface = skia_safe::surfaces::raster_n32_premul((1160, 920)).unwrap();
+        surface.canvas().scale((2.0, 2.0));
+        surface.canvas().clear(colors::rgb(18, 24, 34));
+        let body = Rect::from_xywh(24.0, 20.0, 532.0, 420.0);
+        let ctx = UiCtx::for_host(ShellMaterial::Ios27Glass, Region::WorkspacePanel);
+        ctx.scope(|| {
+            app.island.buttons.clear();
+            app.island.render_overview_weather(surface.canvas(), body, &app.store, &app.live, true);
+        });
+        assert!(app.island.buttons.iter().any(|b| b.target == ClickTarget::WeatherDismissPicker));
+        assert!(app.island.buttons.iter().any(|b| b.target == ClickTarget::WeatherPickerField));
+        assert!(app.island.buttons.iter().any(|b| matches!(b.target, ClickTarget::WeatherPickPlace(_))));
+        assert!(app.island.buttons.iter().any(|b| matches!(b.target, ClickTarget::WeatherToggleFavorite(_))));
+        if let Some(dir) = std::env::var_os("CIALLO_WEATHER_BUTTON_PREVIEW") {
+            let png = surface.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, 100).unwrap();
+            std::fs::write(std::path::PathBuf::from(dir).join("weather-card-popover.png"), png.as_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn weather_select_popover_adapts_to_all_four_materials() {
+        use crate::graphics::{ios27, surface};
+        use crate::liquid_optics::Optics;
+
+        let mut app = crate::AppHost::new(false);
+        app.live.weather.loaded = true;
+        app.live.weather.city = "呈贡区".into();
+        app.island.reduced_motion = false;
+        app.island.weather_picker.toggle();
+        app.island.weather_picker.tick(1.0, true);
+        let body = Rect::from_xywh(24.0, 20.0, 532.0, 420.0);
+        let mut canvas_surf = skia_safe::surfaces::raster_n32_premul((600, 480)).unwrap();
+
+        for (material, want_before, want_after) in [
+            (ShellMaterial::Plain, false, false),
+            (ShellMaterial::DarkGlass, false, false),
+            (ShellMaterial::LiquidGlass, true, false),
+            (ShellMaterial::Ios27Glass, false, true),
+        ] {
+            app.store.cfg.set_shell_material(material);
+            let ios27_mode = material == ShellMaterial::Ios27Glass;
+            let bounds = Rect::from_wh(600.0, 480.0);
+            let mut run = || {
+                surface::with_material(material, || {
+                    surface::with_live_backdrop(true, || {
+                        UiCtx::for_host(material, Region::WorkspacePanel).scope(|| {
+                            Optics::record(1.0, || {
+                                app.island.render_overview_weather(canvas_surf.canvas(), body, &app.store, &app.live, true);
+                            });
+                        });
+                    });
+                });
+            };
+            if ios27_mode {
+                let _ = ios27::record(bounds, run);
+            } else {
+                run();
+            }
+            let reqs = Optics::take_requests();
+            let (before, after) = if ios27_mode {
+                reqs.split_adaptive()
+            } else {
+                (reqs, Default::default())
+            };
+            assert_eq!(!before.is_empty(), want_before, "{material:?} before");
+            assert_eq!(!after.is_empty(), want_after, "{material:?} after");
         }
     }
 }

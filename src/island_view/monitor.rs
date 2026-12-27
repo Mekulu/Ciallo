@@ -598,7 +598,7 @@ impl IslandView {
             let tile = Rect::from_xywh(ix, y, iw, CPU_TILE_H);
             let selected = layout.chart && active == MonitorChannel::Cpu;
             let target = ClickTarget::MonitorChannel(MonitorChannel::Cpu);
-            let hovered = self.hovered.as_ref() == Some(&target);
+            let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
             draw_spine_tile_bg(canvas, tile, 12.0, selected, hovered);
 
             let cpu_col = load_accent_color(AccentRole::Cyan, Some(mon.cpu_pct));
@@ -712,7 +712,7 @@ impl IslandView {
             };
             draw_core_equalizer(canvas, eq_rect, &binned, AccentRole::Cyan);
 
-            if interactive {
+            if interactive && layout.chart {
                 let mut hit = tile;
                 if hit.intersect(viewport) {
                     self.register_btn(hit, 12.0, target);
@@ -731,7 +731,7 @@ impl IslandView {
             let tile = Rect::from_xywh(ix, y, iw, GPU_TILE_H);
             let selected = layout.chart && active == MonitorChannel::Gpu;
             let target = ClickTarget::MonitorChannel(MonitorChannel::Gpu);
-            let hovered = self.hovered.as_ref() == Some(&target);
+            let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
             draw_spine_tile_bg(canvas, tile, 12.0, selected, hovered);
 
             let gpu_col = load_accent_color(AccentRole::Purple, hw.gpu_pct);
@@ -817,7 +817,7 @@ impl IslandView {
             let bar = Rect::from_xywh(tile.left + 8.0, tile.top + 59.0, tile.width() - 16.0, 4.5);
             draw_slim_bar(canvas, bar, vram_pct, gpu_col);
 
-            if interactive {
+            if interactive && layout.chart {
                 let mut hit = tile;
                 if hit.intersect(viewport) {
                     self.register_btn(hit, 12.0, target);
@@ -836,7 +836,7 @@ impl IslandView {
             let tile = Rect::from_xywh(ix, y, iw, MEM_TILE_H);
             let selected = layout.chart && active == MonitorChannel::Memory;
             let target = ClickTarget::MonitorChannel(MonitorChannel::Memory);
-            let hovered = self.hovered.as_ref() == Some(&target);
+            let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
             draw_spine_tile_bg(canvas, tile, 12.0, selected, hovered);
 
             let mem_col = load_accent_color(AccentRole::Blue, Some(mon.mem_pct));
@@ -896,7 +896,7 @@ impl IslandView {
             let bar = Rect::from_xywh(tile.left + 8.0, tile.top + 59.0, tile.width() - 16.0, 4.5);
             draw_slim_bar(canvas, bar, mon.mem_pct, mem_col);
 
-            if interactive {
+            if interactive && layout.chart {
                 let mut hit = tile;
                 if hit.intersect(viewport) {
                     self.register_btn(hit, 12.0, target);
@@ -916,7 +916,7 @@ impl IslandView {
                 let row = Rect::from_xywh(ix, y, iw, IO_ROW_H);
                 let selected = layout.chart && active == MonitorChannel::Disk;
                 let target = ClickTarget::MonitorChannel(MonitorChannel::Disk);
-                let hovered = self.hovered.as_ref() == Some(&target);
+                let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
                 draw_spine_tile_bg(canvas, row, 9.0, selected, hovered);
 
                 let cy = row.center_y();
@@ -960,7 +960,7 @@ impl IslandView {
                         .text(TextScale::SmallReading, act_ink)
                         .align(TextAlign::Right),
                 );
-                if interactive {
+                if interactive && layout.chart {
                     let mut hit = row;
                     if hit.intersect(viewport) {
                         self.register_btn(hit, 9.0, target);
@@ -973,7 +973,7 @@ impl IslandView {
                 let row = Rect::from_xywh(ix, y, iw, IO_ROW_H);
                 let selected = layout.chart && active == MonitorChannel::Network;
                 let target = ClickTarget::MonitorChannel(MonitorChannel::Network);
-                let hovered = self.hovered.as_ref() == Some(&target);
+                let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
                 draw_spine_tile_bg(canvas, row, 9.0, selected, hovered);
 
                 let cy = row.center_y();
@@ -1039,7 +1039,7 @@ impl IslandView {
                         .align(TextAlign::Right),
                 );
 
-                if interactive {
+                if interactive && layout.chart {
                     let mut hit = row;
                     if hit.intersect(viewport) {
                         self.register_btn(hit, 9.0, target);
@@ -1339,10 +1339,12 @@ impl IslandView {
             );
             images::raster_from_data(&info, Data::new_copy(&raw), ICON_SIZE as usize * 4)
         });
-        if self.proc_icon_images.len() >= 96 {
-            self.proc_icon_images.clear();
+        if let Some(img) = decoded.as_ref() {
+            if self.proc_icon_images.len() >= 96 {
+                self.proc_icon_images.clear();
+            }
+            self.proc_icon_images.insert(key.to_string(), Some(img.clone()));
         }
-        self.proc_icon_images.insert(key.to_string(), decoded.clone());
         decoded
     }
 }

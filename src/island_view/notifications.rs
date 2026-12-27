@@ -4,7 +4,7 @@ use super::*;
 use crate::activity_engine::TodoDueEntry;
 use crate::todo::{self as todo_data, Snooze, TodoPriority};
 use crate::activity_engine::AgentReceipt;
-use crate::messenger::{conversations, time_label, Avatar, Message};
+use crate::messenger::{conversations, time_label, Avatar, Conversation, Message};
 use crate::assets::icons::icon_sampling;
 use crate::primitives::{draw_device_icon, draw_notice_icon};
 use skia_safe::{BlurStyle, MaskFilter};
@@ -12,7 +12,7 @@ use super::devices::{draw_battery_bar, draw_device_badge, BatteryReading, Device
 mod agent_body;
 use agent_body::AgentBody;
 
-const QQ_ROW: f32 = 61.5;
+const MESSAGE_ROW: f32 = 61.5;
 const AGENT_ROW: f32 = 58.0;
 const MAIL_ROW: f32 = 70.0;
 const TODO_NOTICE_ROW: f32 = 64.0;
@@ -38,6 +38,7 @@ const AGENT_CARD_EDGE: f32 = 10.0;
 const AGENT_GROUP_HEADER: f32 = 36.0;
 
 pub(super) struct AgentCardLayout {
+    ctx: StyleContext,
     row: AgentReceipt,
     width: f32,
     expanded: bool,
@@ -55,6 +56,7 @@ pub(super) struct AgentCardLayout {
 
 impl AgentCardLayout {
     fn new(fonts: &crate::assets::fonts::FontSystem, row: &AgentReceipt, width: f32, expanded: bool) -> Self {
+        let ctx = StyleContext::current();
         let body = AgentBody::new(fonts, &row.summary, width, row.error.is_some());
         let headline_height = row.error.as_ref().map_or(0.0, |text| fonts.text_height(text, width, &agent_error_spec()));
         let reply_top = headline_height + if headline_height > 0.0 && body.height > 0.0 { 5.0 } else { 0.0 };
@@ -75,7 +77,7 @@ impl AgentCardLayout {
         let steps_height = if step_count > 0 { 8.0 + step_count as f32 * 19.0 } else { 0.0 };
         let files_top = footer_top + steps_height + if step_count > 0 && chip_height > 0.0 { 6.0 } else { 0.0 };
         let content_height = files_top + chip_height;
-        Self { row: row.clone(), width, expanded, body, headline_height, reply_top, footer_top,
+        Self { ctx, row: row.clone(), width, expanded, body, headline_height, reply_top, footer_top,
             files_top, chips_height: chip_height, chips, content_height, usage_label, usage_beside_files }
     }
 
@@ -268,21 +270,10 @@ impl IslandView {
                 }
                 fonts.draw_text_centered_y(canvas, &banner.summary, value_x, cy, value_w, &value);
             }
-            ActivityKind::QqNotice => {
+            ActivityKind::QqNotice | ActivityKind::WeChatAttention => {
                 if let NoticePayload::Messages(messages) = &banner.payload {
                     if let Some(group) = conversations(messages).first() {
-                        let sender = if detailed { group.latest.title.as_str() } else { "QQ" };
-                        let body = if !detailed { "有新消息待查看" } else if group.latest.body.is_empty() { "新消息" } else { &group.latest.body };
-                        let time = time_label(group.latest.at);
-                        let time_spec = design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Right);
-                        let time_w = fonts.measure_width(&time, &time_spec).ceil() + 1.0;
-                        let left = rect.left + 57.0;
-                        let right = rect.right - 16.0 - time_w;
-                        self.draw_qq_avatar(canvas, rect.left + 29.0, cy, group.avatar.filter(|_| detailed));
-                        self.draw_qq_heading(canvas, sender, group.count, left, cy - 8.0, right - left - 10.0, true);
-                        fonts.draw_text_centered_y(canvas, body, left, cy + 9.0, right - left - 10.0,
-                            &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
-                        fonts.draw_text_centered_y(canvas, &time, right, cy - 8.0, time_w, &time_spec);
+                        self.draw_message_row(canvas, rect, group, detailed, true);
                     }
                 }
             }
@@ -390,10 +381,6 @@ impl IslandView {
                 (banner.title.as_str(), if detailed { agent_preview.as_deref().unwrap_or("") } else { &row.status },
                     row.elapsed.clone(), status.to_owned(), agent_tone(row))
             }
-            NoticePayload::Messages(rows) => {
-                let Some(row) = rows.first() else { return; };
-                ("微信", "点击打开微信", time_label(row.at), banner.summary.clone(), theme::accent(AccentRole::Green))
-            }
             NoticePayload::Mail(rows) => {
                 let Some(row) = rows.first() else { return; };
                 let (title, body) = if detailed { (row.from_name.as_str(), row.subject.as_str()) } else { ("新邮件", "有新内容待查看") };
@@ -419,7 +406,42 @@ impl IslandView {
         fonts.draw_text_centered_y(canvas, &status, rect.right - 16.0 - status_w, cy, status_w, &status_spec);
     }
 
-    fn draw_qq_avatar(&self, canvas: &Canvas, x: f32, y: f32, avatar: Option<&Avatar>) {
+    fn draw_message_row(&self, canvas: &Canvas, row: Rect, group: &Conversation<'_>, detailed: bool, preview: bool) {
+        let ctx = StyleContext::current();
+        let fonts = &self.assets.fonts;
+        let wechat = group.latest.source == "wechat";
+        let title = match (wechat, detailed, preview) {
+            (true, _, true) => "微信",
+            (true, _, false) => "微信消息",
+            (false, true, _) => group.latest.title.as_str(),
+            (false, false, true) => "QQ",
+            (false, false, false) => "QQ 消息",
+        };
+        let body = if !detailed {
+            if preview { "有新消息待查看" } else { "有新内容待查看" }
+        } else if group.latest.body.is_empty() { "新消息" } else { &group.latest.body };
+        let time = time_label(group.latest.at);
+        let time_spec = ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Right);
+        let time_w = fonts.measure_width(&time, &time_spec).ceil() + 1.0;
+        let (icon, left, right, top, bottom, gap) = if preview {
+            (29.0, 57.0, 16.0, row.center_y() - 8.0, row.center_y() + 9.0, 10.0)
+        } else {
+            (30.0, 60.0, 14.0, row.top + 20.0, row.top + 38.0, 12.0)
+        };
+        let x = row.left + left;
+        let tx = row.right - right - time_w;
+        let width = (tx - x - gap).max(1.0);
+        self.draw_message_avatar(canvas, row.left + icon, row.center_y(), wechat, group.avatar.filter(|_| detailed));
+        self.draw_message_heading(canvas, title, group.count, x, top, width, preview, wechat);
+        fonts.draw_text_centered_y(canvas, body, x, bottom, width, &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
+        fonts.draw_text_centered_y(canvas, &time, tx, top, time_w, &time_spec);
+    }
+
+    fn draw_message_avatar(&self, canvas: &Canvas, x: f32, y: f32, wechat: bool, avatar: Option<&Avatar>) {
+        if wechat {
+            draw_notice_icon(canvas, "wechat", x, y, 31.0, theme::accent(AccentRole::Green));
+            return;
+        }
         if let Some(Avatar(image)) = avatar {
             let dest = Rect::from_xywh(x - 18.0, y - 18.0, 36.0, 36.0);
             canvas.save();
@@ -441,12 +463,14 @@ impl IslandView {
         }
     }
 
-    fn draw_qq_heading(&self, canvas: &Canvas, title: &str, count: usize, x: f32, y: f32, width: f32, preview: bool) {
+    fn draw_message_heading(&self, canvas: &Canvas, title: &str, count: usize, x: f32, y: f32, width: f32, preview: bool, wechat: bool) {
         let design_ctx = StyleContext::current();
         let fonts = &self.assets.fonts;
         let title_spec = design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary));
-        let count_spec = design_ctx.text(TextScale::SmallReading, TextInk::Accent(AccentRole::Blue));
-        let count = if count <= 1 { String::new() } else if preview { format!("{count} 条新消息") } else { count.to_string() };
+        let accent = if wechat { AccentRole::Green } else { AccentRole::Blue };
+        let count_spec = design_ctx.text(TextScale::SmallReading, TextInk::Accent(accent));
+        let count = if count <= 1 { String::new() } else if !preview { count.to_string() }
+            else if wechat { format!("{count} 条新提醒") } else { format!("{count} 条新消息") };
         let count_w = if count.is_empty() { 0.0 } else { fonts.measure_width(&count, &count_spec).ceil() + 8.0 };
         let title_w = fonts.measure_width(title, &title_spec).ceil().min((width - count_w).max(1.0));
         fonts.draw_text_centered_y(canvas, title, x, y, title_w + 1.0, &title_spec);
@@ -517,9 +541,8 @@ impl IslandView {
 
     pub(super) fn notice_pose(&self, item: Option<&ActivityItem>) -> ShellPose {
         let (w, h) = match item.map(|item| &item.payload) {
-            Some(NoticePayload::Messages(rows)) if item.is_some_and(|item| item.kind == ActivityKind::QqNotice) =>
-                (424.0, 16.0 + (QQ_ROW * conversations(rows).len().max(1) as f32).min(MAX_LIST_HEIGHT)),
-            Some(NoticePayload::Messages(_)) => (316.0, 78.0),
+            Some(NoticePayload::Messages(rows)) =>
+                (424.0, 16.0 + (MESSAGE_ROW * conversations(rows).len().max(1) as f32).min(MAX_LIST_HEIGHT)),
             Some(NoticePayload::Agents(rows)) if item.is_some_and(|item| item.kind == ActivityKind::AgentGroup) => (
                 424.0_f32.min((self.viewport.1 - self.viewport.0).max(1.0)),
                 self.selected_agent_receipt(rows).map_or_else(
@@ -551,14 +574,7 @@ impl IslandView {
             NoticePayload::Device { .. } if item.kind == ActivityKind::DeviceCharging =>
                 self.render_charging_card(canvas, rect, &item, interactive),
             NoticePayload::Device { .. } => self.render_device_card(canvas, rect, &item),
-            NoticePayload::Messages(rows) if item.kind == ActivityKind::QqNotice => self.render_qq_card(canvas, rect, rows, interactive),
-            NoticePayload::Messages(rows) => {
-                if let Some(row) = rows.first() {
-                    let area = rect.with_inset((8.0, 8.0));
-                    self.rich_row(canvas, area, &item, "微信", &item.summary, &time_label(row.at),
-                        "点击打开微信", ClickTarget::OpenActivitySource, interactive);
-                }
-            }
+            NoticePayload::Messages(rows) => self.render_message_card(canvas, rect, rows, interactive),
             NoticePayload::Agents(rows) if item.kind == ActivityKind::AgentGroup => {
                 if let Some(row) = self.selected_agent_receipt(rows) {
                     let back = Rect::from_xywh(rect.left + 16.0, rect.top + 9.0, 28.0, 28.0);
@@ -707,30 +723,20 @@ impl IslandView {
         }
     }
 
-    fn render_qq_card(&mut self, canvas: &Canvas, rect: Rect, messages: &[Message], interactive: bool) {
-        let design_ctx = StyleContext::current();
+    fn render_message_card(&mut self, canvas: &Canvas, rect: Rect, messages: &[Message], interactive: bool) {
         let cards = conversations(messages);
-        let actions: Vec<_> = cards.iter().map(|group| ClickTarget::OpenQqConversation(group.target.unwrap_or(&group.latest.id).into())).collect();
+        let actions: Vec<_> = cards.iter().map(|group| {
+            if group.latest.source == "wechat" { ClickTarget::OpenActivitySource }
+            else { ClickTarget::OpenQqConversation(group.target.unwrap_or(&group.latest.id).into()) }
+        }).collect();
         let hover = actions.iter().position(|target| self.hovered.as_ref() == Some(target));
         let inside = rect.with_inset((8.0, 8.0));
-        self.notice_list(canvas, inside, cards.len() as f32 * QQ_ROW, interactive, |view, visible| {
+        self.notice_list(canvas, inside, cards.len() as f32 * MESSAGE_ROW, interactive, |view, visible| {
             for (i, group) in cards.iter().enumerate() {
-                let row = Rect::from_xywh(inside.left, inside.top + i as f32 * QQ_ROW - view.notice_scroll, inside.width(), QQ_ROW);
+                let row = Rect::from_xywh(inside.left, inside.top + i as f32 * MESSAGE_ROW - view.notice_scroll, inside.width(), MESSAGE_ROW);
                 if !row.intersects(visible) { continue; }
-            if Some(i) == hover { theme::draw_surface(canvas, row, 24.0, SurfaceRole::HoverSurface); }
-                let fonts = &view.assets.fonts;
-                let detailed = view.detailed_notifications;
-                view.draw_qq_avatar(canvas, row.left + 30.0, row.center_y(), group.avatar.filter(|_| detailed));
-                let title = if detailed { &group.latest.title } else { "QQ 消息" };
-                let body = if !detailed { "有新内容待查看" } else if group.latest.body.is_empty() { "新消息" } else { &group.latest.body };
-                let time = time_label(group.latest.at);
-                let time_spec = design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Right);
-                let time_w = fonts.measure_width(&time, &time_spec).ceil() + 1.0;
-                let x = row.left + 60.0;
-                let tx = row.right - 14.0 - time_w;
-                view.draw_qq_heading(canvas, title, group.count, x, row.top + 20.0, tx - x - 12.0, false);
-                fonts.draw_text_centered_y(canvas, body, x, row.top + 38.0, tx - x - 12.0, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
-                fonts.draw_text_centered_y(canvas, &time, tx, row.top + 20.0, time_w, &time_spec);
+                if Some(i) == hover { theme::draw_surface(canvas, row, 24.0, SurfaceRole::HoverSurface); }
+                view.draw_message_row(canvas, row, group, view.detailed_notifications, false);
                 view.register_visible_row(row, visible, 24.0, actions[i].clone(), interactive);
             }
         });
@@ -834,7 +840,8 @@ impl IslandView {
     fn agent_card_layout(&self, row: &AgentReceipt, card_width: f32) -> Rc<AgentCardLayout> {
         let width = (card_width - 2.0 * AGENT_CARD_EDGE - AGENT_BODY_LEFT - AGENT_BODY_RIGHT).max(1.0);
         let mut cache = self.agent_card_layout.borrow_mut();
-        if let Some(layout) = cache.as_ref().filter(|layout| layout.width == width
+        let ctx = StyleContext::current();
+        if let Some(layout) = cache.as_ref().filter(|layout| layout.ctx == ctx && layout.width == width
             && layout.expanded == self.notice_files_expanded && &layout.row == row)
         {
             return layout.clone();
@@ -979,8 +986,8 @@ impl IslandView {
                     if interactive { view.register_context_row(mail_hit, action.clone()); }
                     let title = if detailed && !mail.from_name.trim().is_empty() { mail.from_name.as_str() } else { "新邮件" };
                     let subject = if !detailed { "有新内容待查看" } else if mail.subject.trim().is_empty() { "无主题" } else { &mail.subject };
-                    view.rich_row(canvas, row, item, title, "邮件", &time_label(mail.date_ms), subject, action.clone(),
-                        interactive && visible.left <= row.left && visible.right >= row.right && visible.top <= row.top && visible.bottom >= row.bottom);
+                    view.rich_row(canvas, row, item, title, "邮件", &time_label(mail.date_ms), subject, action.clone(), false);
+                    view.register_visible_row(row, visible, 22.0, action.clone(), interactive);
                 }
                 y = row.bottom;
                 if let Some(code) = mail.otp.as_ref().filter(|_| detailed) {
@@ -1426,6 +1433,41 @@ mod tests {
         let ids: Vec<_> = view.active_charging_rows(&ended).map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["charging"]);
         assert_eq!(view.notice_pose(Some(&ended)).h, 46.0 + DEVICE_ROW_H);
+    }
+
+    #[test]
+    fn messenger_cards_share_geometry_and_keep_wechat_attention_grouped() {
+        let mut view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((848, 560)).unwrap();
+        surface.canvas().scale((2.0, 2.0));
+        surface.canvas().clear(Color::BLACK);
+        for (i, (kind, source, title, body)) in [
+            (ActivityKind::QqNotice, "qq", "设计讨论组", "下午一起核对通知样式。"),
+            (ActivityKind::WeChatAttention, "wechat", "微信有新提醒", "点击打开微信查看"),
+        ].into_iter().enumerate() {
+            let messages: Vec<_> = ["1", "2"].into_iter().map(|id| crate::messenger::preview_message(
+                id, source, title, body, 1_800_000_000_000, (source == "qq").then_some("group"))).collect();
+            let groups = conversations(&messages);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].count, 2);
+            let mut item = event_fixture(kind, "", None);
+            item.payload = NoticePayload::Messages(messages.clone());
+            let pose = view.notice_pose(Some(&item));
+            assert_eq!((pose.w, pose.h), (424.0, 16.0 + MESSAGE_ROW));
+            let CompactNotice::Activity(mut banner) = activity(kind) else { unreachable!() };
+            banner.payload = item.payload.clone();
+            let y = 140.0 * i as f32;
+            view.render_notification_banner(surface.canvas(), Rect::from_xywh(0.0, y, 348.0, 58.0), &banner, true);
+            view.detailed_notifications = true;
+            view.render_message_card(surface.canvas(), Rect::from_xywh(0.0, y + 60.0, pose.w, pose.h), &messages, true);
+            let target = if source == "wechat" { ClickTarget::OpenActivitySource }
+                else { ClickTarget::OpenQqConversation("1".into()) };
+            assert_eq!(view.hit_test_buttons(100.0, y + 98.0), Some(target));
+        }
+        if let Some(path) = std::env::var_os("CIALLO_MESSAGE_PREVIEW") {
+            let data = surface.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, 100).unwrap();
+            std::fs::write(path, data.as_bytes()).unwrap();
+        }
     }
 
     #[test]

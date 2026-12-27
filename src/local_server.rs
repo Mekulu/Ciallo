@@ -116,6 +116,31 @@ fn is_local_host(host: &str) -> bool {
     )
 }
 
+fn normalize_opencode(event: &mut Value) {
+    let hook = match event["type"].as_str() {
+        Some("permission.asked") => "PermissionRequest",
+        Some("permission.replied") => "PermissionReplied",
+        Some("form.created") => "NeedsInput",
+        Some("form.replied" | "form.cancelled") => "ElicitationResult",
+        Some("session.execution.started") => "UserPromptSubmit",
+        Some("session.execution.succeeded") => "Stop",
+        Some("session.execution.failed") => "Error",
+        Some("session.execution.interrupted") => "Rest",
+        Some("session.deleted") => "SessionEnd",
+        Some("session.tool.called") => "PreToolUse",
+        Some("session.tool.success") => "PostToolUse",
+        Some("session.tool.failed") => "PostToolUseFailure",
+        _ => return,
+    };
+    event["hook_event_name"] = json!(hook);
+    event["session_id"] = event["sessionID"].clone();
+    event["cwd"] = event["directory"].clone();
+    event["tool_name"] = event["tool"].as_str().map(|s| json!(s)).unwrap_or_else(|| event["permission"].clone());
+    event["tool_input"] = event["input"].clone();
+    event["tool_use_id"] = event["requestID"].as_str().map(|s| json!(s)).unwrap_or_else(|| event["id"].clone());
+    if hook == "Stop" { event["reply"] = event["text"].clone(); }
+}
+
 fn parse_agent_query(url: &str) -> &'static str {
     let Some((_, q)) = url.split_once('?') else {
         return "claude";
@@ -264,6 +289,29 @@ fn handle_conn(
                 return;
             };
             let agent = parse_agent_query(raw_url);
+            let mut event = event;
+            if agent == "opencode" { normalize_opencode(&mut event); }
+            if agent == "agy"
+                && event["hook_event_name"] == "PreToolUse"
+                && event["toolCall"]["name"] == "ask_question"
+            {
+                event["tool_name"] = json!("ask_question");
+                event["tool_input"] = event["toolCall"]["args"].clone();
+                if !event["toolCall"]["id"].is_null() {
+                    event["tool_use_id"] = event["toolCall"]["id"].clone();
+                }
+                if event["session_id"].is_null() && !event["conversationId"].is_null() {
+                    event["session_id"] = event["conversationId"].clone();
+                }
+                if event["cwd"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                    if let Some(ws) = crate::antigravity::workspace_path(&event["workspacePaths"]) {
+                        event["cwd"] = json!(ws.to_string_lossy());
+                    }
+                }
+            }
+            if let Some(name) = event["toolName"].as_str().filter(|_| event["tool_name"].is_null()).map(str::to_owned) {
+                event["tool_name"] = Value::String(name);
+            }
             // 解析进程链（优先使用 hook 携带的 wakuwaku_chain，否则反查回环 TCP 对端 PID）
             let brought = jump_native::chain_from_json(event.get("wakuwaku_chain"));
             let chain = if !brought.is_empty() {
@@ -276,17 +324,25 @@ fn handle_conn(
             };
 
             if agent == "codex" && event["hook_event_name"] == "PermissionRequest"
-                && (crate::agent_hook_cli::delegated_review(&event)
-                    || hub.is_codex_delegated_review(&event))
+                && crate::agent_hook_cli::delegated_review(&event)
+                    .unwrap_or_else(|| hub.is_codex_delegated_review(&event))
             {
                 send_json(&mut stream, 200, "OK", &json!({}));
                 return;
             }
-            let is_permission = event["hook_event_name"] == "PermissionRequest"
+            let is_permission = (event["hook_event_name"] == "PermissionRequest"
+                && (!event["tool_name"].as_str().is_some_and(crate::agent_hub::question_tool)
+                    || crate::agent_hub::direct_questions(agent, &event))
                 && agent != "reasonix"
-                && !(agent == "dsh" && event.get("answerable") != Some(&Value::Bool(true)));
+                && !(agent == "dsh" && event.get("answerable") != Some(&Value::Bool(true))))
+                || (agent == "agy" && crate::agent_hub::direct_questions(agent, &event));
 
             if is_permission {
+                let fallback = if agent == "agy" {
+                    json!({ "decision": "allow" })
+                } else {
+                    json!({})
+                };
                 let timeout_s = if agent == "codex" {
                     CODEX_ASK_S
                 } else {
@@ -296,14 +352,14 @@ fn handle_conn(
                 if hub.add_pending_ask(agent, &event, tx, timeout_s).is_none() {
                     // 灵动岛未启用审批接管（如手动隐藏/勿扰/全屏）时直接交回终端，
                     // 避免把会话误置为“等待批准”导致左下角卡死或唤醒空岛。
-                    send_json(&mut stream, 200, "OK", &json!({}));
+                    send_json(&mut stream, 200, "OK", &fallback);
                     return;
                 }
                 hub.ingest_hook(agent, &event, chain);
                 let _ = stream.set_read_timeout(None);
                 match rx.recv_timeout(Duration::from_secs(timeout_s + 2)) {
                     Ok(Some(val)) => send_json(&mut stream, 200, "OK", &val),
-                    _ => send_json(&mut stream, 200, "OK", &json!({})),
+                    _ => send_json(&mut stream, 200, "OK", &fallback),
                 }
             } else {
                 hub.ingest_hook(agent, &event, chain);

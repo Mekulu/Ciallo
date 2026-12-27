@@ -129,6 +129,26 @@ fn shelf_drop_prompt_also_clears_the_expanded_lyric_area() {
 }
 
 #[test]
+fn prompts_expand_once_and_close_when_resolved() {
+    let mut app = compact_host(false);
+    app.hub.set_approval_visible(true);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let id = app.hub.add_pending_ask("codex", &serde_json::json!({"tool_name":"Read"}), tx, 60).unwrap();
+    island_frame(&mut app);
+    assert_eq!(app.island.mode, IslandMode::AgentAsk);
+    app.hub.resolve_ask(id, "dismiss");
+    island_frame(&mut app);
+    assert_eq!(app.island.mode, IslandMode::Archipelago);
+    app.hub.ingest_hook("claude", &serde_json::json!({"hook_event_name":"PreToolUse",
+        "tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"继续？"}]}}), None);
+    island_frame(&mut app);
+    assert_eq!(app.island.mode, IslandMode::AgentAsk);
+    app.island.set_mode(IslandMode::Archipelago, 264.0);
+    island_frame(&mut app);
+    assert_eq!(app.island.mode, IslandMode::Archipelago);
+}
+
+#[test]
 fn approval_preview_displays_the_second_command_line() {
     let mut island = IslandView::new(AssetLibrary::load(), 264.0);
     let mut surface = surfaces::raster_n32_premul((424, 174)).unwrap();

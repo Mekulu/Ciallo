@@ -180,6 +180,34 @@ pub(crate) fn draw_tooltip_surface(canvas: &Canvas, rect: Rect, radius: f32, fal
     }
 }
 
+/// Material-aware floating popover surface (shadow + optional Skia backdrop blur + Popup role).
+pub(crate) fn draw_popover_backdrop(canvas: &Canvas, rect: Rect, radius: f32, blur_sigma: f32) {
+    use skia_safe::{canvas::SaveLayerRec, image_filters, BlendMode, BlurStyle, ClipOp, MaskFilter};
+
+    let path = outline(rect, radius);
+    let mut shadow = Paint::default();
+    shadow.set_anti_alias(true).set_color(opacity(Color::BLACK, 0.28))
+        .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 7.0, false));
+    canvas.save();
+    canvas.clip_path(&path, ClipOp::Difference, true);
+    canvas.translate((0.0, 3.0));
+    canvas.draw_path(&path, &shadow);
+    canvas.restore();
+
+    if blur_sigma > 0.0 {
+        canvas.save();
+        canvas.clip_path(&path, ClipOp::Intersect, true);
+        if let Some(filter) = image_filters::blur((blur_sigma, blur_sigma), TileMode::Clamp, None, None) {
+            let mut restore = Paint::default();
+            restore.set_blend_mode(BlendMode::Src);
+            canvas.save_layer(&SaveLayerRec::default().bounds(&rect).backdrop(&filter).paint(&restore));
+            canvas.restore();
+        }
+        canvas.restore();
+    }
+    draw_surface(canvas, rect, radius, SurfaceRole::Popup);
+}
+
 pub fn draw_styled_surface(canvas: &Canvas, rect: Rect, radius: f32, style: SurfaceStyle) {
     record_text_face(canvas, rect, style.fill);
     let mut paint = Paint::default();

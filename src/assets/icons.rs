@@ -254,6 +254,7 @@ mod tests {
         assert_eq!(icons.agents.len(), 15);
         assert_eq!(icons.workspace.len(), 4);
         assert!(icons.zcode.is_some());
+        assert!(icons.qq.is_some());
         for (id, svg) in &icons.agents {
             assert!(svg.bounds_fit_viewbox(), "agent icon `{id}` overflows its viewBox");
         }

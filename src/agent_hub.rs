@@ -1,3 +1,6 @@
+mod questions;
+mod native_reply;
+pub(crate) use questions::{Answer, Question, direct_questions, parse_questions};
 use crate::agent_tasks::TaskProgress;
 use crate::jump_native::{self, ProcessChain};
 use serde_json::{json, Value};
@@ -118,6 +121,12 @@ pub struct AgentSession {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAskView {
     pub ask_id: u64,
+    pub question: bool,
+    pub questions: Arc<Vec<Question>>,
+    pub direct: bool,
+    pub sending: bool,
+    pub reply_error: &'static str,
+    pub can_decide: bool,
     pub session_id: String,
     pub agent: String,
     pub project: String,
@@ -128,7 +137,34 @@ pub struct PendingAskView {
     pub timeout_s: u64,
 }
 
+pub(crate) fn question_tool(tool: &str) -> bool {
+    matches!(tool.rsplit('.').next(), Some("AskUserQuestion" | "ask_user_question" | "ask_question" | "question" | "ask" | "request_user_input" | "request_user_input_async"))
+}
+
+pub(crate) fn question_detail(input: &Value) -> String {
+    let parsed = input["questions"].as_str().and_then(|s|
+        serde_json::from_str::<Value>(&s.replace(['\n', '\r', '\t'], " ")).ok());
+    let first = &parsed.as_ref().unwrap_or(&input["questions"])[0];
+    let title = first["title"].as_str().or_else(|| first["question"].as_str())
+        .or_else(|| input["question"].as_str()).or_else(|| input["message"].as_str())
+        .unwrap_or("请在原会话中查看问题");
+    let mut text: String = title.chars().take(240).collect();
+    if let Some(options) = first["options"].as_array() {
+        let labels: Vec<_> = options.iter().filter_map(|o| o.as_str().or_else(|| o["label"].as_str()))
+            .take(5).map(|s| s.chars().take(48).collect::<String>()).collect();
+        if !labels.is_empty() { text.push_str(&format!(" · {}", labels.join(" / "))); }
+    }
+    text
+}
+
 struct PendingAskEntry {
+    original: Value,
+    presented: bool,
+    focus: Option<(isize, Instant)>,
+    opened: Option<Instant>,
+    call: Option<String>,
+    asynchronous: bool,
+    desktop_at: Option<u64>,
     view: PendingAskView,
     tx: Option<Sender<Option<Value>>>,
 }
@@ -154,8 +190,10 @@ struct Inner {
     sessions: BTreeMap<String, AgentSession>,
     asks: Vec<PendingAskEntry>,
     next_ask_id: u64,
+    question_cursor: BTreeMap<String, u64>,
     seen_agents: BTreeMap<String, u64>,
     last_fg_key: Option<(isize, String)>,
+    last_user_fg: Option<isize>,
     result_timers: BTreeMap<String, (u64, Option<Instant>)>,
     last_fg_poll: Option<Instant>,
     last_liveness_poll: Option<Instant>,
@@ -189,8 +227,10 @@ impl AgentHub {
                 sessions: BTreeMap::new(),
                 asks: Vec::new(),
                 next_ask_id: 1,
+                question_cursor: BTreeMap::new(),
                 seen_agents: BTreeMap::new(),
                 last_fg_key: None,
+                last_user_fg: None,
                 result_timers: BTreeMap::new(),
                 last_fg_poll: None,
                 last_liveness_poll: None,
@@ -368,7 +408,8 @@ impl AgentHub {
             "toolStart" => "PreToolUse",
             "toolDone" => "PostToolUse",
             "toolFailed" => "PostToolUseFailure",
-            "waiting" => "PermissionRequest",
+            "waiting" | "ApprovalRequested" => "PermissionRequest",
+            "PermissionReplied" | "ApprovalResolved" | "ElicitationResult" => "PostToolUse",
             "working" => "Working",
             "done" => "Stop",
             "failed" | "StopFailure" | "TurnFailed" | "turn_failed" | "TaskFailed" | "task_failed" | "StreamError" | "error" => "Error",
@@ -382,7 +423,9 @@ impl AgentHub {
             .map(str::to_ascii_lowercase);
         let hook_name = match (hook_name, state.as_deref()) {
             ("", Some("idle")) => "Rest",
-            ("", Some("working" | "running" | "thinking" | "waiting" | "approval" | "done" | "completed" | "review" | "error")) => "",
+            ("", Some("waiting")) => "NeedsInput",
+            ("", Some("approval")) => "PermissionRequest",
+            ("", Some("working" | "running" | "thinking" | "done" | "completed" | "review" | "error")) => "",
             ("UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
                 | "Working" | "TaskCompleted" | "Stop" | "Completed" | "Error" | "SessionStart" | "SessionEnd" | "Rest" | "NeedsInput", _) => hook_name,
             _ => return,
@@ -428,12 +471,25 @@ impl AgentHub {
                 .flatten().map(|path| path.to_string_lossy().into_owned()))
             .unwrap_or_default();
 
+        if hook_name == "Working" || hook_name.is_empty() {
+            st.asks.retain(|a| a.view.session_id != session_id || a.view.agent != agent || a.view.can_decide || a.asynchronous);
+        }
         // 若收到终端已继续运行的事件，自动结束该会话挂起的审批卡片
         if matches!(
             hook_name,
-            "PostToolUse" | "PostToolUseFailure" | "Stop" | "SessionEnd" | "UserPromptSubmit" | "Rest" | "Error"
+            "PostToolUse" | "PostToolUseFailure" | "Stop" | "Completed" | "SessionEnd" | "UserPromptSubmit" | "Rest" | "Error"
         ) {
-            st.asks.retain(|a| a.view.session_id != session_id);
+            let post = matches!(hook_name, "PostToolUse" | "PostToolUseFailure");
+            let call = event["tool_use_id"].as_str().or_else(|| event["call_id"].as_str());
+            st.asks.retain(|a| {
+                if a.view.session_id != session_id || a.view.agent != agent { return true; }
+                if !post { return false; }
+                if a.asynchronous && hook_name == "PostToolUse" { return true; }
+                if event["hook_event_name"] == "PermissionReplied" && a.call.is_none() { return false; }
+                if event["hook_event_name"] == "ElicitationResult" { return !a.view.question; }
+                if let Some((old, new)) = a.call.as_deref().zip(call) { return old != new; }
+                event["tool_name"].as_str().is_some_and(|name| name != a.view.tool_name)
+            });
         }
 
         if hook_name == "SessionEnd" {
@@ -483,6 +539,9 @@ impl AgentHub {
                 turn: None,
             });
 
+        let mut question = None;
+        let mut form = Vec::new();
+        let mut notice = None;
         let same_agy_turn = agent == "agy" && turn.is_some() && entry.turn.as_deref() == turn
             && entry.phase == SessionPhase::Running;
         if agent == "agy" && (hook_name == "UserPromptSubmit" || hook_name == "Working") {
@@ -561,12 +620,16 @@ impl AgentHub {
                 entry.step_label = command.or_else(|| call["intent"].as_str().filter(|intent| !intent.is_empty()).map(str::to_owned))
                     .unwrap_or_else(|| if step == "运行命令" { "干活中…".into() } else { step });
                 entry.detail = detail;
-                if matches!(tool, "AskUserQuestion" | "request_user_input") {
+                if question_tool(tool) {
+                    form = parse_questions(input);
+                    question = Some((tool, question_detail(input), call_id));
                     entry.phase = SessionPhase::Waiting;
                     entry.step_label = "等待回答".into();
                 }
             }
             "NeedsInput" => {
+                form = parse_questions(event);
+                question = Some(("NeedsInput", question_detail(event), None));
                 entry.phase = SessionPhase::Waiting;
                 entry.step_label = "等待输入".into();
             }
@@ -591,12 +654,24 @@ impl AgentHub {
                 entry.step_label = "处理异常".into();
                 entry.detail = event["error"].as_str().unwrap_or("").to_string();
             }
+            "PermissionRequest" if event["tool_name"].as_str().is_some_and(question_tool) => {
+                entry.phase = SessionPhase::Waiting;
+                entry.step_label = "等待回答".into();
+                form = parse_questions(&event["tool_input"]);
+                question = Some((event["tool_name"].as_str().unwrap(), question_detail(&event["tool_input"]),
+                    event["tool_use_id"].as_str()));
+            }
             "PermissionRequest" => {
                 entry.phase = SessionPhase::Waiting;
                 let tool = event["tool_name"].as_str().or_else(|| event["toolName"].as_str()).unwrap_or("操作");
                 let (step, detail) = Self::describe_tool(tool, &event["tool_input"]);
                 entry.step_label = format!("等待批准 · {step}");
                 entry.detail = detail;
+                if agent == "reasonix" || (agent == "dsh" && event["answerable"] != true)
+                    || event["hook_event_name"] != "PermissionRequest" {
+                    notice = Some((tool, if entry.detail.is_empty() { event["reason"].as_str().unwrap_or(tool).into() }
+                        else { entry.detail.clone() }, event["tool_use_id"].as_str()));
+                }
             }
             "TaskCompleted" => entry.tasks.complete(event["task_id"].as_str().unwrap_or("")),
             "Stop" | "Completed" => {
@@ -688,6 +763,81 @@ impl AgentHub {
                 }
             }
         }
+        let is_question = question.is_some();
+        if let Some((tool, detail, call)) = question.or(notice) {
+            let project = entry.project.clone();
+            let session_id = entry.id.clone();
+            if !direct_questions(agent, event) {
+                Self::queue_notice(st, agent, &session_id, project, tool, detail, call, None, is_question, form);
+            }
+        }
+    }
+
+    fn queue_notice(st: &mut Inner, agent: &str, sid: &str, project: String, tool: &str,
+        detail: String, call: Option<&str>, desktop_at: Option<u64>, question: bool, form: Vec<Question>) {
+        if !st.approval_visible { return; }
+        if let Some(old) = st.asks.iter_mut().find(|a| !a.view.can_decide && a.view.question == question && a.view.agent == agent
+            && a.view.session_id == sid && a.view.detail == detail
+            && a.call.as_deref().zip(call).is_none_or(|(a,b)| a == b)) {
+            if !old.view.direct {
+                old.desktop_at = desktop_at.or(old.desktop_at);
+            }
+            return;
+        }
+        let ask_id = st.next_ask_id;
+        st.next_ask_id += 1;
+        st.asks.push(PendingAskEntry {
+            presented: false, original: Value::Null, focus: None, opened: None,
+            call: call.map(str::to_owned), asynchronous: tool.ends_with("_async"), desktop_at, tx: None,
+            view: PendingAskView {
+                ask_id, session_id: sid.into(), agent: agent.into(), project, tool_name: tool.into(),
+                sending: false, reply_error: "", direct: false, questions: Arc::new(form),
+                summary: if question { "等待回答" } else { "等待批准" }.into(), detail, question, can_decide: false,
+                created_at: Instant::now(), timeout_s: if question { 3600 } else { 300 },
+            },
+        });
+    }
+
+    pub(crate) fn observe_questions(&self, questions: &[crate::token_usage::DesktopQuestion]) {
+        let mut st = self.inner.lock().unwrap();
+        st.asks.retain(|a| a.desktop_at.is_none_or(|at|
+            questions.iter().any(|q| q.agent == a.view.agent && q.session == a.view.session_id && q.at == at)));
+        for q in questions {
+            let cursor = st.question_cursor.entry(q.session.clone()).or_default();
+            if q.at <= *cursor { continue; }
+            *cursor = q.at;
+            if q.at < self.started_ms || (q.agent == "codex" && st.ended_codex.get(&q.session).is_some_and(|at| *at >= q.at)) { continue; }
+            Self::queue_notice(&mut st, q.agent, &q.session, q.project.clone(),
+                if q.agent == "agy" { "ask_question" } else { "request_user_input_async" },
+                q.detail.clone(), q.call.as_deref(), Some(q.at), true, q.questions.clone());
+        }
+    }
+
+    pub(crate) fn pending_id(&self) -> Option<u64> {
+        self.inner.lock().unwrap().asks.first().map(|a| a.view.ask_id)
+    }
+
+    pub(crate) fn open_notice(&self, id: u64) -> bool {
+        let ask = self.inner.lock().unwrap().asks.iter()
+            .find(|a| a.view.ask_id == id && !a.view.can_decide).map(|a| a.view.clone());
+        let Some(ask) = ask else { return false };
+        let chain = self.inner.lock().unwrap().sessions.get(&ask.session_id)
+            .map(|s| s.chain.clone()).unwrap_or_default();
+        let opened = jump_native::jump_to_session(&chain, &[ask.project], &ask.agent, jump_native::SessionWindow::BestEffort);
+        if opened && ask.direct && ask.agent == "agy" {
+            let mut st = self.inner.lock().unwrap();
+            if let Some(pos) = st.asks.iter().position(|a| a.view.ask_id == id) {
+                let mut entry = st.asks.remove(pos);
+                if let Some(tx) = entry.tx.take() {
+                    let _ = tx.send(Some(json!({"decision": "allow"})));
+                }
+            }
+        } else if opened && ask.question {
+            if let Some(entry) = self.inner.lock().unwrap().asks.iter_mut().find(|a| a.view.ask_id == id) {
+                entry.opened = Some(Instant::now());
+            }
+        } else if opened { self.resolve_ask(id, "dismiss"); }
+        opened
     }
 
     /// 登记阻塞式审批请求，返回 ask_id；用户点击按钮或超时后通过 tx 回复 HTTP 钩子
@@ -700,7 +850,7 @@ impl AgentHub {
     ) -> Option<u64> {
         let mut st = self.inner.lock().unwrap();
         if !st.approval_visible { return None; }
-        let ask_id = st.next_ask_id;
+        let mut ask_id = st.next_ask_id;
         st.next_ask_id += 1;
 
         let session_id = event["session_id"]
@@ -713,9 +863,30 @@ impl AgentHub {
         let tool_name = event["tool_name"].as_str().or_else(|| event["toolName"].as_str()).unwrap_or("Tool").to_string();
         let (summary, detail) = Self::describe_tool(&tool_name, &event["tool_input"]);
 
-        st.asks.push(PendingAskEntry {
+        let direct = direct_questions(agent, event);
+        let call = event["tool_use_id"].as_str().or_else(|| event["call_id"].as_str());
+        let questions = if direct { parse_questions(&event["tool_input"]) } else { Vec::new() };
+        let mut presented = false;
+        let (summary, detail) = if direct {
+            let text = question_detail(&event["tool_input"]);
+            // A PreToolUse preview can become an answerable permission request.
+            if let Some(pos) = st.asks.iter().position(|a| a.view.question && !a.view.direct
+                && a.view.agent == agent && a.view.session_id == session_id
+                && a.call.as_deref().zip(call).map_or(a.view.detail == text, |(a,b)| a == b)) {
+                let old = st.asks.remove(pos);
+                ask_id = old.view.ask_id;
+                presented = old.presented;
+            }
+            ("等待回答".into(), text)
+        } else { (summary, detail) };
+        // A blocking approval must not wait behind a non-blocking notification.
+        let index = st.asks.iter().position(|a| !a.view.can_decide).unwrap_or(st.asks.len());
+        st.asks.insert(index, PendingAskEntry {
+            call: event["tool_use_id"].as_str().or_else(|| event["call_id"].as_str()).map(str::to_owned),
+            presented, original: if direct { event["tool_input"].clone() } else { Value::Null },
+            opened: None, focus: None, asynchronous: false, desktop_at: None,
             view: PendingAskView {
-                ask_id,
+                sending: false, reply_error: "", ask_id, question: direct, can_decide: !direct, direct, questions: Arc::new(questions),
                 session_id,
                 agent: agent.to_string(),
                 project,
@@ -737,15 +908,23 @@ impl AgentHub {
         let Some(pos) = st.asks.iter().position(|a| a.view.ask_id == ask_id) else {
             return false;
         };
+        if !st.asks[pos].view.can_decide {
+            if decision != "dismiss" { return false; }
+            st.asks.remove(pos);
+            return true;
+        }
         let mut entry = st.asks.remove(pos);
-        let payload = match decision {
-            "allow" => Some(json!({
+        let payload = match (entry.view.agent.as_str(), decision) {
+            ("opencode", "allow") => Some(json!({"decision":"once"})),
+            ("opencode", "deny") => Some(json!({"decision":"reject"})),
+            ("dsh", "allow" | "deny") => Some(json!({"decision":decision})),
+            (_, "allow") => Some(json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PermissionRequest",
                     "decision": { "behavior": "allow" }
                 }
             })),
-            "deny" => Some(json!({
+            (_, "deny") => Some(json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PermissionRequest",
                     "decision": { "behavior": "deny", "message": "已在灵动岛拒绝此操作" }
@@ -864,7 +1043,7 @@ impl AgentHub {
         // 1. 审批超时交回终端，同时解除对应会话卡在“等待批准”的状态
         let mut expired_indices = Vec::new();
         for (i, a) in st.asks.iter().enumerate() {
-            if now.duration_since(a.view.created_at).as_secs() >= a.view.timeout_s {
+            if now.saturating_duration_since(a.view.created_at).as_secs() >= a.view.timeout_s {
                 expired_indices.push(i);
             }
         }
@@ -873,7 +1052,12 @@ impl AgentHub {
             let mut entry = st.asks.remove(i);
             expired_sessions.push(entry.view.session_id.clone());
             if let Some(tx) = entry.tx.take() {
-                let _ = tx.send(Some(json!({})));
+                let fallback = if entry.view.agent == "agy" {
+                    json!({"decision": "allow"})
+                } else {
+                    json!({})
+                };
+                let _ = tx.send(Some(fallback));
             }
         }
         for sid in expired_sessions {
@@ -936,6 +1120,10 @@ impl AgentHub {
         if st.last_fg_poll.is_some_and(|at| now.duration_since(at).as_millis() < 200) { return; }
         st.last_fg_poll = Some(now);
         let Some((fg_hwnd, fg_pid, fg_exe, fg_title)) = jump_native::foreground_info() else { return; };
+        if fg_pid != std::process::id() {
+            st.last_user_fg = Some(fg_hwnd);
+        }
+        Self::foreground_questions(st, now, fg_hwnd, &fg_exe, fg_pid, &fg_title);
         Self::observe_foreground(st, now, fg_hwnd, &fg_title, |session| {
             jump_native::foreground_matches_session(fg_pid, &fg_exe, &session.chain, &session.agent)
         });
@@ -1037,7 +1225,7 @@ impl AgentHub {
             _ => jump_native::SessionWindow::BestEffort,
         };
         let opened = jump_native::jump_to_session(&chain, &hints, &agent, policy);
-        if let Some(at) = result_at.filter(|_| opened) {
+        if let Some(at) = result_at.filter(|_| opened && agent != "agy") {
             self.mark_result_seen(session_id, Some(at));
         }
         opened
@@ -1049,9 +1237,9 @@ impl AgentHub {
 
     // Activity reconciliation needs no running-session transcripts, task lists,
     // elapsed clocks or delegated turn history. Capture both inputs under one lock.
-    pub(crate) fn notice_snapshot(&self) -> (Option<PendingAskView>, Vec<AgentSession>) {
+    pub(crate) fn notice_snapshot(&self) -> (Vec<PendingAskView>, Vec<AgentSession>) {
         let st = self.inner.lock().unwrap();
-        (st.asks.first().map(|a| a.view.clone()), Self::unseen_sessions(&st))
+        (st.asks.iter().map(|a| a.view.clone()).collect(), Self::unseen_sessions(&st))
     }
 
     fn unseen_sessions(st: &Inner) -> Vec<AgentSession> {
@@ -1270,6 +1458,29 @@ mod tests {
 #[cfg(test)]
 mod approval_tests {
     use super::*;
+
+    #[test]
+    fn async_question_survives_tool_completion_and_cannot_approve() {
+        let hub = AgentHub::new(0);
+        hub.set_approval_visible(true);
+        let mut e = json!({"session_id":"a","tool_name":"request_user_input_async","tool_use_id":"q",
+            "hook_event_name":"PreToolUse","tool_input":{"questions":[{"title":"选择颜色","options":["红","蓝"]}]}});
+        hub.ingest_hook("codex", &e, None);
+        e["hook_event_name"] = json!("PostToolUse");
+        hub.ingest_hook("codex", &e, None);
+        let q = hub.summary().top_ask.unwrap();
+        assert!(q.question && q.detail.contains("红 / 蓝"));
+        assert!(!hub.resolve_ask(q.ask_id, "allow"));
+        assert!(!hub.resolve_ask(q.ask_id, "deny"));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let id = hub.add_pending_ask("codex", &json!({"session_id":"a","tool_use_id":"other"}), tx, 60).unwrap();
+        hub.ingest_hook("codex", &e, None);
+        assert_eq!(hub.pending_id(), Some(id));
+        assert!(hub.resolve_ask(id, "dismiss"));
+        assert_eq!(hub.pending_id(), Some(q.ask_id));
+        hub.ingest_hook("codex", &json!({"session_id":"a","hook_event_name":"Stop"}), None);
+        assert!(!hub.has_pending_ask());
+    }
 
     #[test]
     fn only_a_visible_pending_request_can_return_a_decision() {

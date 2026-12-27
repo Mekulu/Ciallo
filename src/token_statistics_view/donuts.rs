@@ -305,7 +305,7 @@ fn draw_center(canvas: &Canvas, assets: &AssetLibrary, layout: &Layout, ring: &R
     if let Some(row) = active {
         line(row.key.name(), -13.0, caption);
         let exact = match metric {
-            UsageMetric::Tokens => row.tokens.to_string(),
+            UsageMetric::Tokens => crate::token_prefs::count(row.tokens),
             UsageMetric::Cost => value(metric, row.amount, row.tokens, row.unpriced, display),
         };
         reading(&exact, 0.0, 14.0);

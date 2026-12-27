@@ -1851,6 +1851,32 @@ impl<'a> HtmlBuilder<'a> {
                                         link: ctx.link.clone(),
                                     });
                                 }
+                            } else if lower.starts_with("http://") || lower.starts_with("https://") {
+                                let tiny = ["width", "height"].into_iter().any(|k| {
+                                    attrs.get(k)
+                                        .and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok())
+                                        .is_some_and(|n| n <= 4)
+                                });
+                                if !tiny {
+                                    let alt = attrs.get("alt").map(|s| clean_inline_text(s)).unwrap_or_default();
+                                    let alt = alt.trim();
+                                    let label = if !alt.is_empty() {
+                                        let short: String = alt.chars().take(36).collect();
+                                        let suffix = if alt.chars().count() > 36 { "…" } else { "" };
+                                        format!("[图片: {short}{suffix}]")
+                                    } else {
+                                        "[远程图片已屏蔽]".to_owned()
+                                    };
+                                    self.pending_runs.push(InlineRun {
+                                        text: label,
+                                        bold: false,
+                                        italic: false,
+                                        mono: false,
+                                        strike: false,
+                                        muted: true,
+                                        link: ctx.link.clone(),
+                                    });
+                                }
                             }
                         }
                     }

@@ -10,6 +10,7 @@ use crate::controls::motion::{mix as liquid_mix, smooth as liquid_smooth, Spring
 #[path = "island_usage_views.rs"]
 mod usage_views;
 mod notifications;
+mod questions;
 mod context_menu;
 mod devices;
 mod weather;
@@ -179,6 +180,7 @@ enum ClickTarget {
     LinkOpenClient,
     LinkOpenBrowser,
     AgentAskDecision(u64, &'static str),
+    Question(u64, questions::Action),
     AgentJumpSession(String),
     DownloadFilter(String),
     DownloadTaskAction(String, String, &'static str),
@@ -219,6 +221,14 @@ enum ClickTarget {
     MonitorSettings,
     WeatherRefresh,
     WeatherSettings,
+    WeatherTogglePicker,
+    WeatherDismissPicker,
+    WeatherPickerSurface,
+    WeatherPickerField,
+    WeatherPickerClear,
+    WeatherPickPlace(crate::weather_api::WeatherPlace),
+    WeatherToggleFavorite(crate::weather_api::WeatherPlace),
+    WeatherToggleDistricts(u32),
     OverviewDeviceRow,
     OverviewMailRow,
     OverviewBack,
@@ -358,7 +368,7 @@ impl ShelfDropHint {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScrollArea {
-    Overview, Todo, Monitor, Today, Mail, MailBody, Notice, Clipboard, ClipBody, Shelf, Drawer, Devices, Download, Quota, Account,
+    Overview, Todo, Monitor, Today, Mail, MailBody, Notice, Clipboard, ClipBody, Shelf, Drawer, Devices, Download, Quota, Account, WeatherPicker,
 }
 
 pub struct IslandView {
@@ -385,6 +395,11 @@ pub struct IslandView {
 
     hover_open_timer: f32,
     hover_close_timer: f32,
+    shown_ask: Option<u64>,
+    question_height: f32,
+    question_status: (bool, &'static str),
+    question_anchor: Option<(f32,f32)>,
+    question_drafts: HashMap<u64, questions::Draft>,
     workspace_opened_by_hover: bool,
     hover_open_blocked_until_leave: bool,
 
@@ -509,6 +524,7 @@ pub struct IslandView {
     mail_copy_toast: Option<(String, f32)>,
     time_s: f32,
     weather_time_s: f32,
+    weather_picker: weather::WeatherPicker,
     window_focused: bool,
 
     // 资产库动效内核
@@ -582,6 +598,8 @@ impl IslandView {
             original_progress: None,
             hover_open_timer: 0.0,
             hover_close_timer: 0.0,
+            shown_ask: None,
+            question_height: 174.0, question_status: (false, ""), question_anchor: None, question_drafts: HashMap::new(),
             workspace_opened_by_hover: false,
             hover_open_blocked_until_leave: false,
             lyrics: Default::default(),
@@ -705,6 +723,7 @@ impl IslandView {
             mail_copy_toast: None,
             time_s: 0.0,
             weather_time_s: 0.0,
+            weather_picker: weather::WeatherPicker::default(),
             window_focused: false,
             shell: ShellMotion::new(ShellPose {
                 w: init_main_w,
@@ -755,6 +774,7 @@ impl IslandView {
 
     pub fn set_process_icons(&mut self, cache: crate::proc_monitor::ProcessIconCache) {
         self.proc_icons = cache;
+        self.proc_icon_images.clear();
     }
 
     fn workspace_width(&self) -> f32 {
@@ -834,7 +854,7 @@ impl IslandView {
                 h: self.link_card_height,
                 r: 32.0,
             },
-            IslandMode::AgentAsk => ShellPose { w: 424.0, h: 174.0, r: 32.0 },
+            IslandMode::AgentAsk => ShellPose { w: 424.0, h: self.question_height, r: 32.0 },
             IslandMode::DownloadCard => ShellPose { w: 444.0, h: 268.0, r: 36.0 },
             IslandMode::ActivityCard => self.notice_pose(self.activity_detail()),
             IslandMode::Drawer => {
@@ -1220,6 +1240,7 @@ impl IslandView {
         self.active_tab = idx;
         self.timer_wheel = Default::default();
         self.todo.blur();
+        self.weather_picker.close();
         self.music_seek = None;
         if let Some(image) = self.workspace_picture.take() {
             self.workspace_push = Some(PageExchange::new(Some(image), previous, idx));
@@ -1251,8 +1272,14 @@ impl IslandView {
     }
 
     pub fn ime_anchor(&self) -> Option<(f32, f32)> {
+        if self.viewing(IslandMode::AgentAsk) && self.question_anchor.is_some() { return self.question_anchor; }
         if self.todo.focused() && self.overview_sub == OverviewSubView::Todo && self.mode == IslandMode::Workspace && self.active_tab == 0 {
             return self.todo.anchor;
+        }
+        if self.mode == IslandMode::Workspace && self.active_tab == 0 && self.overview_sub == OverviewSubView::Weather {
+            if let Some(anchor) = self.weather_picker.ime_anchor() {
+                return Some(anchor);
+            }
         }
         if self.mode == IslandMode::Settings {
             return self.settings.general_ime_anchor().or_else(|| self.settings.weather_ime_anchor())
@@ -1471,6 +1498,7 @@ impl IslandView {
         }
         if sub == OverviewSubView::Monitor { self.monitor_scroll = 0.0; }
         self.todo.blur();
+        self.weather_picker.close();
         self.timer_wheel = Default::default();
         self.timer_detail = Default::default();
         self.overview_sub = sub;
@@ -1604,6 +1632,9 @@ impl IslandView {
             return true;
         }
         match self.active_tab {
+            0 if self.overview_sub == OverviewSubView::Weather && self.weather_picker.open => {
+                self.weather_picker.close();
+            }
             0 if self.overview_sub != OverviewSubView::Main => {
                 let parent = if matches!(self.overview_sub, OverviewSubView::MailReader { .. }) {
                     OverviewSubView::MailInbox
@@ -1793,11 +1824,16 @@ impl IslandView {
                 self.notice_scroll = 0.0;
             }
             ClickTarget::OpenAgentResult(id, epoch) => {
-                hub.jump_to_result(&id, epoch);
+                if !hub.jump_to_result(&id, epoch) { return; }
+                // Antigravity hands off asynchronously. Its receipt is consumed
+                // by the foreground observer, not by the launch request.
+                let deferred = self.activity_detail().is_some_and(|item|
+                    matches!(&item.payload, NoticePayload::Agents(rows) if rows.iter().any(|r|
+                        r.id == id && r.epoch == epoch && r.agent == "agy")));
                 if self.activity_detail().is_some_and(|item| item.kind == ActivityKind::AgentResult)
                     || self.notice_agent.as_ref().is_some_and(|(selected, at)| selected == &id && *at == epoch)
                 {
-                    self.finish_notice(engine, sources, hub);
+                    if !deferred { self.finish_notice(engine, sources, hub); }
                     if self.mode == IslandMode::Drawer { self.close_drawer_detail(main_w); }
                     else { self.set_mode(IslandMode::Archipelago, main_w); }
                 }
@@ -1856,12 +1892,13 @@ impl IslandView {
                     self.sync_link_card_height(links, main_w);
                 }
             }
+            ClickTarget::Question(id, action) => self.question_action(id, action, hub, main_w),
             ClickTarget::AgentAskDecision(ask_id, decision) => {
-                hub.resolve_ask(ask_id, decision);
+                let handled = if decision == "answer" { hub.open_notice(ask_id) }
+                    else { hub.resolve_ask(ask_id, decision) };
+                if !handled { return; }
                 if self.mode == IslandMode::Drawer { self.close_drawer_detail(main_w); }
-                else if self.side_focus.is_some() || !hub.has_pending_ask() {
-                    self.set_mode(IslandMode::Archipelago, main_w);
-                }
+                else { self.set_mode(IslandMode::Archipelago, main_w); }
             }
             ClickTarget::AgentJumpSession(sid) => {
                 hub.jump_to_session(&sid);
@@ -1991,8 +2028,26 @@ impl IslandView {
             }
             ClickTarget::WeatherRefresh => live.refresh_weather(),
             ClickTarget::WeatherSettings => {
+                self.weather_picker.close();
                 self.settings.open_plugin_settings("weather");
                 self.set_mode(IslandMode::Settings, main_w);
+            }
+            ClickTarget::WeatherTogglePicker => self.weather_picker.toggle(),
+            ClickTarget::WeatherDismissPicker => self.weather_picker.dismiss(),
+            ClickTarget::WeatherPickerSurface => {}
+            ClickTarget::WeatherPickerField => self.weather_picker.focus(),
+            ClickTarget::WeatherPickerClear => self.weather_picker.clear_query(),
+            ClickTarget::WeatherToggleDistricts(code) => self.weather_picker.toggle_districts(code),
+            ClickTarget::WeatherToggleFavorite(place) => { store.toggle_weather_saved_place(&place); }
+            ClickTarget::WeatherPickPlace(place) => {
+                let same = store.cfg.plugins.get("weather").and_then(|e| e.at.as_deref()) == Some(place.coords.as_str());
+                store.set_weather_city(&place.name, &place.coords, &place.region);
+                if same && live.weather.error.is_some() {
+                    live.refresh_weather();
+                } else {
+                    live.configure_weather(&place.name, &place.coords);
+                }
+                self.weather_picker.dismiss();
             }
             ClickTarget::OverviewDeviceRow => {
                 self.set_overview_sub(OverviewSubView::Devices, main_w);
@@ -2231,6 +2286,7 @@ impl IslandView {
     ) {
         self.sync_control_mode(store.cfg.liquid_controls, self.reduced_motion);
         let main_w = store.main_island_width_dip();
+        if !self.context_menu.is_open() && self.question_input(&event, hub, main_w) { return; }
         if self.overview_input(&event, store) { return; }
         if self.timer_wheel.captured() && matches!(event, InputEvent::PointerCaptureLost | InputEvent::WindowBlur
             | InputEvent::ExternalDrag(true) | InputEvent::RightClick(..)) {
@@ -2258,6 +2314,7 @@ impl IslandView {
                     ScrollArea::Download => self.download_scroll = offset,
                     ScrollArea::Quota => self.quota_board_scroll = offset,
                     ScrollArea::Account => self.board_detail_scroll = offset,
+                    ScrollArea::WeatherPicker => self.weather_picker.scroll = offset,
                 }
                 self.pressed = None;
                 self.hovered = None;
@@ -2269,6 +2326,11 @@ impl IslandView {
         if self.mode == IslandMode::Workspace && self.active_tab == 0
             && self.overview_sub == OverviewSubView::Todo && store.plugin_on(crate::todo::ID)
             && self.todo.on_key(&event, store, self.hovered.as_ref().and_then(todo::todo_row)) {
+            return;
+        }
+        if self.mode == IslandMode::Workspace && self.active_tab == 0
+            && self.overview_sub == OverviewSubView::Weather
+            && self.weather_picker.on_key(&event) {
             return;
         }
         if self.timer_input(&event, store, live) { return; }
@@ -2319,7 +2381,8 @@ impl IslandView {
                 use crate::shortcuts::Action;
                 match action {
                     Action::Approve | Action::Deny => {
-                        if let Some(ask) = hub.summary().top_ask {
+                        let target = if self.viewing(IslandMode::AgentAsk) { self.active_ask(hub) } else { hub.summary().top_ask };
+                        if let Some(ask) = target.filter(|a| a.can_decide) {
                             let decision = if action == Action::Approve { "allow" } else { "deny" };
                             if hub.resolve_ask(ask.ask_id, decision) && self.viewing(IslandMode::AgentAsk) {
                                 if self.mode == IslandMode::Drawer { self.close_drawer_detail(main_w); }
@@ -2537,6 +2600,9 @@ impl IslandView {
                     return;
                 }
                 self.pressed = self.hit_test_buttons(x, y);
+                if self.weather_picker.focused && self.pressed != Some(ClickTarget::WeatherPickerField) {
+                    self.weather_picker.blur();
+                }
                 self.begin_overview_press(x, y, store, live.music.active);
                 if let Some(hit) = &self.pressed { self.todo.checkbox_down(hit); }
                 if let Some(hit) = &self.pressed { self.liquid.down([x, y], hit); }
@@ -2723,7 +2789,8 @@ impl IslandView {
                     Release::Tab([x, y]) => {
                         self.pressed = None;
                         if let Some(target @ (ClickTarget::WorkspaceTab(_) | ClickTarget::BoardMode(_)
-                            | ClickTarget::MonitorProcSort(_) | ClickTarget::Todo(todo::Action::Filter(_)))) = self.hit_test_buttons(x, y) {
+                            | ClickTarget::MonitorProcSort(_) | ClickTarget::Todo(todo::Action::Filter(_))
+                            | ClickTarget::TodayMetric(_) | ClickTarget::DownloadFilter(_))) = self.hit_test_buttons(x, y) {
                             self.handle_click(target, store, quota, clipboard, shelf, live, engine, links, sources, hub, downloads, mail);
                         }
                         return;
@@ -2768,6 +2835,9 @@ impl IslandView {
                         0 => match &self.overview_sub {
                             OverviewSubView::Main => self.overview_scroll = (self.overview_scroll + step).clamp(0.0, self.overview_scroll_max),
                             OverviewSubView::Todo => self.todo.scroll = (self.todo.scroll + step).clamp(0.0, self.todo.scroll_max),
+                            OverviewSubView::Weather if self.weather_picker.open => {
+                                self.weather_picker.scroll = (self.weather_picker.scroll + step).clamp(0.0, self.weather_picker.scroll_max);
+                            }
                             OverviewSubView::Monitor => {
                                 self.monitor_scroll = (self.monitor_scroll + step).clamp(0.0, self.monitor_scroll_max);
                             }
@@ -2885,7 +2955,9 @@ impl IslandView {
                 }
             }
             InputEvent::KeyEnter => {
-                if self.mode == IslandMode::Workspace && self.active_tab == 2 && self.clip_image_preview.is_none() {
+                if self.mode == IslandMode::Workspace && self.active_tab == 2 && self.clip_image_preview.is_none()
+                    && self.clip_ime_composing.is_empty()
+                {
                     let indices = clipboard.filtered_indices(&self.clip_query);
                     if let Some(&idx) = indices.get(self.clip_selected_idx) {
                         if let Some(it) = clipboard.items.get(idx) {
@@ -2898,14 +2970,18 @@ impl IslandView {
                 }
             }
             InputEvent::KeyArrowUp => {
-                if self.mode == IslandMode::Workspace && self.active_tab == 2 && self.clip_image_preview.is_none() {
+                if self.mode == IslandMode::Workspace && self.active_tab == 2 && self.clip_image_preview.is_none()
+                    && self.clip_ime_composing.is_empty()
+                {
                     self.clip_kbd_active = true;
                     self.clip_selected_idx = self.clip_selected_idx.saturating_sub(1);
                     self.clip_scroll_to_selected = true;
                 }
             }
             InputEvent::KeyArrowDown => {
-                if self.mode == IslandMode::Workspace && self.active_tab == 2 && self.clip_image_preview.is_none() {
+                if self.mode == IslandMode::Workspace && self.active_tab == 2 && self.clip_image_preview.is_none()
+                    && self.clip_ime_composing.is_empty()
+                {
                     let count = clipboard.filtered_indices(&self.clip_query).len();
                     if count > 0 {
                         self.clip_kbd_active = true;
@@ -2932,7 +3008,10 @@ impl IslandView {
                     self.clip_ime_composing = s;
                 }
             }
-            InputEvent::KeySpace => {}
+            InputEvent::KeySpace
+            | InputEvent::KeyDelete
+            | InputEvent::KeyHome
+            | InputEvent::KeyEnd => {}
             InputEvent::KeyChar(ch) => {
                 if ch == 'C'
                     && crate::window::shelf_modifiers().0
@@ -3364,6 +3443,32 @@ impl IslandView {
             }
         }
 
+        // Present each new request once, without taking over a panel being edited.
+        if !self.question_drafts.is_empty() {
+            let ids = hub.live_ids();
+            self.question_drafts.retain(|id,_| ids.contains(id));
+        }
+        let mut ask_changed = false;
+        if self.mode == IslandMode::AgentAsk || (self.mode == IslandMode::Drawer && self.viewing(IslandMode::AgentAsk)) {
+            if let Some(ask) = self.active_ask(hub) {
+                self.shown_ask = Some(ask.ask_id);
+                let height = self.form_height(&ask);
+                let status = (ask.sending, ask.reply_error);
+                ask_changed = self.question_height != height || self.question_status != status;
+                self.question_height = height;
+                self.question_status = status;
+            } else if self.mode == IslandMode::Drawer { self.close_drawer_detail(main_w); }
+            else { self.set_mode(IslandMode::Archipelago, main_w); }
+        } else if !suppressed && !self.is_busy() && !self.context_menu.is_open()
+            && !self.external_drag && self.pressed.is_none() && self.notice_press.is_none()
+        {
+            if let Some(id) = hub.popup() {
+                self.shown_ask = Some(id);
+                self.question_height = hub.ask(id).map_or(174.0,|ask| self.form_height(&ask));
+                self.set_mode(IslandMode::AgentAsk, main_w);
+                ask_changed = true;
+            }
+        }
         let busy = self.is_busy();
         let awaiting_home = self.awaiting_home_arrival();
         let defer_notice = busy || awaiting_home;
@@ -3421,7 +3526,7 @@ impl IslandView {
                 self.shell.transition(target, ShellIntent::Settle(0.225));
             }
         }
-        if self.mode == IslandMode::ActivityCard || (self.mode == IslandMode::Drawer && self.drawer_detail.is_some()) {
+        if matches!(self.mode, IslandMode::ActivityCard | IslandMode::AgentAsk) || (self.mode == IslandMode::Drawer && self.drawer_detail.is_some()) {
             let mut target = self.pose_for_mode(self.mode, main_w);
             if let Some(flight) = &self.side_focus { target.w = flight.card_width; }
             if (self.shell.to.h - target.h).abs() > 0.5 {
@@ -3622,7 +3727,9 @@ impl IslandView {
         }
         let seek_controls = self.step_liquid_seek(live, dt, reduced);
         let mail_changed = self.settings.tick_mail(self.mode == IslandMode::Settings, dt, mail.engine());
-        let weather_changed = self.mode == IslandMode::Settings && self.settings.tick_weather_search();
+        let weather_changed = (self.mode == IslandMode::Settings && self.settings.tick_weather_search())
+            || (self.mode == IslandMode::Workspace && self.active_tab == 0
+                && self.overview_sub == OverviewSubView::Weather && self.weather_picker.tick(dt, reduced));
         let general_changed = self.settings.tick_general() && self.mode == IslandMode::Settings;
         let token_changed = self.update_token_rounds();
         let stats_motion = self.statistics_view.tick(dt, reduced);
@@ -3650,7 +3757,7 @@ impl IslandView {
         };
         let weather_motion = self.tick_weather_animation(dt, live.weather.loaded,
             store.cfg.capsule.mode_of("plugin:weather") != "off", store.cfg.hide_in_fullscreen && mon.is_fullscreen);
-        translation_changed || menu_changed || liquid_mode_changed || settings_controls || workspace_controls || clip_search_motion || clip_clear_motion || seek_controls || clear_hold_changed || toast_changed || mail_changed || weather_changed || drop_changed || token_changed || stats_motion || today_motion || motion_before || motion_requested || peek_changed || effects_changed || side_motion_changed || notice_changed || returned || mode_before != self.mode
+        ask_changed || translation_changed || menu_changed || liquid_mode_changed || settings_controls || workspace_controls || clip_search_motion || clip_clear_motion || seek_controls || clear_hold_changed || toast_changed || mail_changed || weather_changed || drop_changed || token_changed || stats_motion || today_motion || motion_before || motion_requested || peek_changed || effects_changed || side_motion_changed || notice_changed || returned || mode_before != self.mode
             || workspace_entry_changed
             || weather_motion || music_motion || compact_music_motion || greeting_changed || general_changed || todo_motion
             || (self.mode == IslandMode::Archipelago && widget_changed)
@@ -3659,7 +3766,7 @@ impl IslandView {
             || (self.mode == IslandMode::Workspace && self.active_tab == 2 && !clipboard.status_msg.is_empty())
             || (self.mode == IslandMode::Settings && self.settings.tracking_refresh_due())
             || (devices_visible && old_battery != self.host_battery)
-            || ((self.clip_search_focused || self.todo.focused())
+            || ((self.clip_search_focused || self.todo.focused() || self.weather_picker.focused)
                 && caret_before != (self.time_s * 2.0) as u32)
 
     }
@@ -4312,8 +4419,10 @@ impl IslandView {
                 &design_ctx.text(TextScale::Body, TextInk::Role(TextRole::Secondary)).align(TextAlign::Center));
             return;
         }
+        let clip = Rect::new(viewport.left - 10.0, viewport.top - 4.0, viewport.right + 10.0, viewport.bottom + 6.0);
         canvas.save();
-        canvas.clip_rect(Rect::new(viewport.left - 10.0, viewport.top - 4.0, viewport.right + 10.0, viewport.bottom + 6.0), ClipOp::Intersect, true);
+        canvas.clip_rect(clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
         let mut y = viewport.top - self.drawer_scroll;
         let rows = self.drawer_rows.clone();
         for (hidden, heading) in [(false, "空间收纳"), (true, "已隐藏")] {
@@ -4342,12 +4451,11 @@ impl IslandView {
                     &design_ctx.text(TextScale::Reading, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
                 if hidden { self.draw_frameless_btn(canvas, action, "恢复显示", theme::accent(AccentRole::Blue), self.hovered.as_ref() == Some(&restore)); }
                 else { draw_icon_chevron_right(canvas, row.right - 7.0, row.center_y(), 8.0, theme::text(TextRole::Tertiary)); }
-                if interactive && row.top >= viewport.top && row.bottom <= viewport.bottom {
-                    self.register_btn(row, 10.0, open);
-                    if hidden { self.register_btn(action, 13.0, restore); }
-                }
+                self.register_visible_row(row, viewport, 10.0, open, interactive);
+                if hidden { self.register_visible_row(action, viewport, 13.0, restore, interactive); }
             }
         }
+        drop(_optics);
         canvas.restore();
         self.scrollbars.draw(canvas, ScrollArea::Drawer, viewport, height, self.drawer_scroll, interactive);
     }
@@ -4945,7 +5053,7 @@ impl IslandView {
                 return;
             }
             OverviewSubView::Weather => {
-                self.render_overview_weather(canvas, body, live, interactive);
+                self.render_overview_weather(canvas, body, store, live, interactive);
                 return;
             }
             OverviewSubView::Monitor => {
@@ -5348,8 +5456,10 @@ impl IslandView {
         let max_scroll = (content_h - list_rect.height()).max(0.0);
         self.mail_scroll = self.mail_scroll.clamp(0.0, max_scroll);
 
+        let clip = Rect::new(list_rect.left - 10.0, list_rect.top, list_rect.right + 10.0, list_rect.bottom + 6.0);
         canvas.save();
-        canvas.clip_rect(Rect::new(list_rect.left - 10.0, list_rect.top, list_rect.right + 10.0, list_rect.bottom + 6.0), ClipOp::Intersect, true);
+        canvas.clip_rect(clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
 
         for (i, m) in items.iter().enumerate() {
             let ry = list_rect.top + i as f32 * row_h - self.mail_scroll;
@@ -5430,13 +5540,12 @@ impl IslandView {
             if interactive && visible_row.intersect(list_rect) {
                 self.register_context_row(visible_row, open_letter.clone());
             }
-            if interactive && ry + 4.0 >= list_rect.top && ry + row_h - 4.0 <= list_rect.bottom {
-                self.register_btn(r, 12.0, open_letter);
-                if let Some((otp_r, otp_tgt)) = otp_hit {
-                    self.register_btn(otp_r, 11.0, otp_tgt);
-                }
+            self.register_visible_row(r, list_rect, 12.0, open_letter, interactive);
+            if let Some((otp_r, otp_tgt)) = otp_hit {
+                self.register_visible_row(otp_r, list_rect, 11.0, otp_tgt, interactive);
             }
         }
+        drop(_optics);
         canvas.restore();
         self.scrollbars.draw(canvas, ScrollArea::Mail, list_rect, content_h, self.mail_scroll, interactive);
     }
@@ -5635,7 +5744,7 @@ impl IslandView {
         &mut self,
         canvas: &Canvas,
         toolbar: Rect,
-        mut body: Rect,
+        body: Rect,
         shelf: &FileShelfStore,
         interactive: bool,
     ) {
@@ -5674,24 +5783,28 @@ impl IslandView {
         }
         button(self, 55.0, "+ 添加", ClickTarget::ShelfAddFiles);
 
-        let count_w = if chosen > 0 { (right - toolbar.left - 26.0).clamp(55.0, 90.0) } else { 78.0 };
-        fonts.draw_text_centered_y(canvas, &count, toolbar.left, toolbar.center_y(), count_w,
-            &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
+        let show_status = !shelf.status_msg.is_empty();
+        let status_label = if show_status { shelf.status_msg.as_str() } else { count.as_str() };
+        let status_w = if chosen > 0 {
+            (right - toolbar.left - 28.0).max(55.0)
+        } else {
+            (right - toolbar.left - 6.0).max(78.0)
+        };
+        let status_role = if show_status { TextInk::Accent(AccentRole::Blue) } else { TextInk::Role(TextRole::Secondary) };
+        fonts.draw_text_centered_y(canvas, status_label, toolbar.left, toolbar.center_y(), status_w,
+            &design_ctx.text(TextScale::Caption, status_role));
         if chosen > 0 {
-            let cancel = Rect::from_xywh(toolbar.left + count_w, toolbar.center_y() - 12.0, 24.0, 24.0);
+            let cancel_x = (toolbar.left + fonts.measure_width(status_label, &design_ctx.text(TextScale::Caption, status_role)).min(status_w) + 4.0)
+                .min(right - 26.0);
+            let cancel = Rect::from_xywh(cancel_x, toolbar.center_y() - 12.0, 24.0, 24.0);
             let target = ClickTarget::ShelfClearSelection;
             self.liquid.button_with(canvas, target.clone(), cancel, 12.0, ButtonStyle::themed(ButtonRole::Icon),
                 self.hovered.as_ref() == Some(&target), interactive, |c, r| {
                     draw_icon_close(c, r.center_x(), r.center_y(), 9.0, theme::text(TextRole::Secondary));
                 });
-            if interactive { self.register_btn(cancel, 12.0, target); }
+            if interactive { self.register_btn(cancel.with_outset((2.0, 2.0)), 14.0, target); }
         }
 
-        if !shelf.status_msg.is_empty() {
-            fonts.draw_text_centered_y(canvas, &shelf.status_msg, body.left + 4.0, body.top + 8.0, body.width() - 8.0,
-                &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
-            body.top += 22.0;
-        }
         if shelf.entries.is_empty() {
             let cy = body.center_y();
             theme::draw_surface(canvas, body, 14.0, SurfaceRole::NestedCard);
@@ -5703,8 +5816,10 @@ impl IslandView {
             return;
         }
 
+        let clip = Rect::new(body.left - 10.0, body.top, body.right + 10.0, body.bottom + 6.0);
         canvas.save();
-        canvas.clip_rect(Rect::new(body.left - 10.0, body.top, body.right + 10.0, body.bottom + 6.0), ClipOp::Intersect, true);
+        canvas.clip_rect(clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
         let row_h = 52.0;
         let max_scroll = (shelf.entries.len() as f32 * row_h - body.height()).max(0.0);
         self.shelf_scroll = self.shelf_scroll.clamp(0.0, max_scroll);
@@ -5791,6 +5906,7 @@ impl IslandView {
                 &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
 
         }
+        drop(_optics);
         canvas.restore();
         self.scrollbars.draw(canvas, ScrollArea::Shelf, body, max_scroll + body.height(), self.shelf_scroll, interactive);
     }
@@ -6262,12 +6378,10 @@ impl IslandView {
         let muted_hint_ink = theme::text(TextRole::Muted);
 
         // 无框平铺流列表：去掉逐行外框，仅靠极细内缩发丝线分隔；左右预留 6px 供液态按钮果冻溢出。
+        let clip = Rect::new(list_rect.left - 6.0, list_rect.top, list_rect.right + 6.0, list_rect.bottom);
         canvas.save();
-        canvas.clip_rect(
-            Rect::new(list_rect.left - 6.0, list_rect.top, list_rect.right + 6.0, list_rect.bottom),
-            ClipOp::Intersect,
-            true,
-        );
+        canvas.clip_rect(clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
         let mut cursor_y = list_rect.top - self.clip_scroll;
         let mut prev_highlighted = false;
         let mut prev_is_image = false;
@@ -6633,6 +6747,7 @@ impl IslandView {
                 );
             }
         }
+        drop(_optics);
         canvas.restore();
 
         let track = Rect::new(list_rect.left, list_rect.top, list_rect.right + 10.0, list_rect.bottom);
@@ -6883,12 +6998,16 @@ impl IslandView {
         interactive: bool,
     ) {
         let design_ctx = StyleContext::current();
-        let ask = hub.summary().top_ask.filter(|ask| self.activity_detail().is_none_or(|item|
-            item.id.strip_prefix("agent:ask:").and_then(|id| id.parse().ok()) == Some(ask.ask_id)));
+        self.question_anchor = None;
+        let ask = self.active_ask(hub);
         let Some(ask) = ask else {
             self.render_activity_card(canvas, rect, false);
             return;
         };
+        if !ask.questions.is_empty() {
+            self.draw_questions(canvas, rect, &ask, interactive);
+            return;
+        }
         let assets = self.assets.clone();
         let fonts = &assets.fonts;
         let icons = &assets.icons;
@@ -6901,13 +7020,13 @@ impl IslandView {
             icon.center_x(),
             icon.center_y(),
             17.0,
-            theme::accent(AccentRole::Orange),
+            crate::quota_data::agent_style(&ask.agent).1,
         );
 
         let title = format!(
             "{} · {}",
             AgentHub::agent_display_name(&ask.agent),
-            ask.summary
+            if ask.question && !ask.questions.is_empty() { "提问" } else { &ask.summary }
         );
         fonts.draw_text(
             canvas,
@@ -6917,7 +7036,9 @@ impl IslandView {
             rect.width() - pad * 2.0 - 96.0,
             &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)),
         );
-        let sub = if ask.project.is_empty() {
+        let sub = if ask.question {
+            if ask.project.is_empty() { "请在原会话中选择或输入回答".into() } else { ask.project.clone() }
+        } else if ask.project.is_empty() {
             format!("工具 {}", ask.tool_name)
         } else {
             format!("{} · {}", ask.project, ask.tool_name)
@@ -6932,11 +7053,11 @@ impl IslandView {
         );
         fonts.draw_text(
             canvas,
-            "待批准",
+            if ask.question { "待回答" } else { "待批准" },
             rect.right - pad - 56.0,
             rect.top + 18.0,
             56.0,
-            &design_ctx.text(TextScale::Label, TextInk::Accent(AccentRole::Orange)).align(TextAlign::Right),
+            &design_ctx.text(TextScale::Label, TextInk::Accent(if ask.question { AccentRole::Blue } else { AccentRole::Orange })).align(TextAlign::Right),
         );
 
         // 命令或文件路径预览条
@@ -6975,7 +7096,12 @@ impl IslandView {
             (allow_r, "允许执行", "allow", ButtonRole::Solid),
         ];
 
-        for (r, label, dec, role) in defs {
+        let question_defs = [
+            (deny_r, "忽略", "dismiss", ButtonRole::Glass),
+            (Rect::new(term_r.left, term_r.top, allow_r.right, term_r.bottom), if ask.question { "前往回答" } else { "前往批准" }, "answer", ButtonRole::Solid),
+        ];
+        let buttons = if !ask.can_decide { &question_defs[..] } else { &defs[..] };
+        for &(r, label, dec, role) in buttons {
             let tgt = ClickTarget::AgentAskDecision(ask.ask_id, dec);
             let hov = self.hovered == Some(tgt.clone());
             let style = ButtonStyle::themed(role);
@@ -7044,7 +7170,7 @@ impl IslandView {
             render_liquid_tabs(canvas, &pose, Some((bar_r, 15.0)), |c, i, fr, focus| {
                 let (key, label) = filters[i];
                 let hov = !pose.moving && hovered == Some(ClickTarget::DownloadFilter(key.into()));
-                let base = if hov { theme::text(TextRole::Secondary) } else { theme::text(TextRole::Secondary) };
+                let base = if hov { theme::text(TextRole::Primary) } else { theme::text(TextRole::Secondary) };
                 let col = crate::ui::lerp_color(base, theme::text(TextRole::Primary), focus);
                 fonts.draw_text_centered_y(
                     c,
@@ -7124,8 +7250,10 @@ impl IslandView {
             return;
         }
 
+        let clip = Rect::new(viewport.left - 10.0, viewport.top, viewport.right + 10.0, viewport.bottom + 6.0);
         canvas.save();
-        canvas.clip_rect(Rect::new(viewport.left - 10.0, viewport.top, viewport.right + 10.0, viewport.bottom + 6.0), ClipOp::Intersect, true);
+        canvas.clip_rect(clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
         for (index, task) in filtered.iter().enumerate() {
             let y = top + index as f32 * step - self.download_scroll;
             if y + row_h <= viewport.top || y >= viewport.bottom { continue; }
@@ -7136,7 +7264,6 @@ impl IslandView {
                     self.register_context_row(hit, ClickTarget::DownloadTaskReveal(task.source.clone(), task.id.clone()));
                 }
             }
-            let interactive = interactive && row.top + 8.0 >= viewport.top && row.top + 34.0 <= viewport.bottom;
             theme::draw_surface(canvas, row, 16.0, SurfaceRole::GroupCard);
 
             let pct = if task.total > 0 {
@@ -7161,34 +7288,26 @@ impl IslandView {
                 let br = Rect::from_xywh(right_cursor - 42.0, row.top + 10.0, 42.0, 22.0);
                 let tgt = ClickTarget::DownloadTaskAction(task.source.clone(), task.id.clone(), "cancel");
                 self.draw_frameless_btn(canvas, br, "取消", theme::accent(AccentRole::Red), self.hovered == Some(tgt.clone()));
-                if interactive {
-                    self.register_btn(br, 11.0, tgt);
-                }
+                self.register_visible_row(br, viewport, 11.0, tgt, interactive);
                 right_cursor = br.left - 4.0;
             }
             if task.capabilities.iter().any(|c| c == "pause") {
                 let br = Rect::from_xywh(right_cursor - 42.0, row.top + 10.0, 42.0, 22.0);
                 let tgt = ClickTarget::DownloadTaskAction(task.source.clone(), task.id.clone(), "pause");
                 self.draw_frameless_btn(canvas, br, "暂停", theme::text(TextRole::Primary), self.hovered == Some(tgt.clone()));
-                if interactive {
-                    self.register_btn(br, 11.0, tgt);
-                }
+                self.register_visible_row(br, viewport, 11.0, tgt, interactive);
                 right_cursor = br.left - 4.0;
             } else if task.capabilities.iter().any(|c| c == "resume") {
                 let br = Rect::from_xywh(right_cursor - 42.0, row.top + 10.0, 42.0, 22.0);
                 let tgt = ClickTarget::DownloadTaskAction(task.source.clone(), task.id.clone(), "resume");
                 self.draw_frameless_btn(canvas, br, "继续", theme::accent(AccentRole::Blue), self.hovered == Some(tgt.clone()));
-                if interactive {
-                    self.register_btn(br, 11.0, tgt);
-                }
+                self.register_visible_row(br, viewport, 11.0, tgt, interactive);
                 right_cursor = br.left - 4.0;
             } else if task.path.is_some() {
                 let br = Rect::from_xywh(right_cursor - 44.0, row.top + 10.0, 44.0, 22.0);
                 let tgt = ClickTarget::DownloadTaskReveal(task.source.clone(), task.id.clone());
                 self.draw_frameless_btn(canvas, br, "定位", theme::text(TextRole::Secondary), self.hovered == Some(tgt.clone()));
-                if interactive {
-                    self.register_btn(br, 11.0, tgt);
-                }
+                self.register_visible_row(br, viewport, 11.0, tgt, interactive);
                 right_cursor = br.left - 4.0;
             }
 
@@ -7256,6 +7375,7 @@ impl IslandView {
             }
 
         }
+        drop(_optics);
         canvas.restore();
         self.scrollbars.draw(canvas, ScrollArea::Download, viewport, self.download_scroll_max + viewport.height(), self.download_scroll, interactive);
     }
@@ -7796,6 +7916,8 @@ mod transition_tests {
 
     impl ClearFixture {
         fn new(app: &mut crate::AppHost) -> Self {
+            // Offscreen press tests should not depend on a fullscreen app on the host desktop.
+            app.store.cfg.hide_in_fullscreen = false;
             use std::sync::atomic::{AtomicUsize, Ordering};
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!("ciallo-press-hold-{}-{}",

@@ -56,6 +56,10 @@ impl ControlApi {
                     style.fill = dark(9);
                     style.stroke = dark(17);
                 }
+                SurfaceRole::HoverSurface => {
+                    style.fill = dark(15);
+                    style.stroke = dark(24);
+                }
                 _ => {}
             }
         }
@@ -121,6 +125,26 @@ impl ControlApi {
                 super::colors::dynamic_ink(ctx, ctx.text_color(TextRole::OnAccent), button.fill)
             }
         };
+        if ctx.ios27_dark_ink() {
+            let white = |alpha| Color::from_argb(alpha, 255, 255, 255);
+            let dark = |alpha| Color::from_argb(alpha, 0, 0, 0);
+            match role {
+                ButtonRole::Glass | ButtonRole::Icon => {
+                    let mut face = button.surface();
+                    face.fill = white(if role == ButtonRole::Glass { 68 } else { 52 });
+                    face.stroke = white(172);
+                    face.lower_stroke = Some(dark(36));
+                    button = ButtonColors::from_surface(face, button.foreground);
+                }
+                ButtonRole::Ghost => {
+                    button.fill = dark(if hovered { 22 } else { 14 });
+                }
+                ButtonRole::Solid => {
+                    button.stroke = dark(36);
+                }
+                ButtonRole::Accent(_) => {}
+            }
+        }
         if hovered {
             match role {
                 ButtonRole::Solid | ButtonRole::Accent(_) => {

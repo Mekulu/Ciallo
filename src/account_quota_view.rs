@@ -140,8 +140,24 @@ fn draw_tooltip(canvas: &Canvas, assets: &AssetLibrary, body: Rect, tooltip: Too
     }
 }
 
+fn uses_local_usage(card: &AccountCard<'_>, quota: &QuotaStore) -> bool {
+    let Some(account) = card.account else { return true; };
+    if account.current { return true; }
+    if account.usage_key.is_some() { return false; }
+    quota.agents.iter().find(|agent| agent.id == card.id)
+        .is_some_and(|agent| agent.accounts.len() == 1)
+}
+
 fn account_month<'a>(card: &AccountCard<'_>, quota: &'a QuotaStore) -> &'a Value {
-    card.stats_key().map_or(&Value::Null, |key| &quota.usage.statistics["month"]["accounts"][&key])
+    if let Some(key) = card.stats_key() {
+        let exact = &quota.usage.statistics["month"]["accounts"][&key];
+        if !exact.is_null() { return exact; }
+    }
+    if uses_local_usage(card, quota) && !matches!(card.id, "codex" | "claude") {
+        &quota.usage.statistics["month"]["agents"][card.id]
+    } else {
+        &Value::Null
+    }
 }
 
 fn subscription<'a>(card: &AccountCard<'_>, quota: &'a QuotaStore) -> &'a Value {
@@ -177,6 +193,12 @@ pub fn draw_rail(
     let mut tooltip = None;
     canvas.save();
     canvas.clip_rect(rail, ClipOp::Intersect, false);
+    let _optics = crate::graphics::ios27::clip_rect(canvas, rail, ClipOp::Intersect, false);
+    let fade_right = far - offset > 1.0 && peek > 0.0;
+    if fade_right {
+        let layer = skia_safe::canvas::SaveLayerRec::default().bounds(&rail);
+        canvas.save_layer(&layer);
+    }
     for (index, card) in cards.iter().enumerate() {
         let rect = Rect::from_xywh(rail.left + index as f32 * stride - offset, rail.top - scroll, stride - GAP, height);
         let mut visible = rect;
@@ -265,16 +287,19 @@ pub fn draw_rail(
         }
         canvas.restore();
     }
-    if far - offset > 1.0 && peek > 0.0 {
+    if fade_right {
         let fade = Rect::new(rail.right - peek, rail.top, rail.right, rail.bottom);
         let mut paint = Paint::default();
+        paint.set_blend_mode(skia_safe::BlendMode::DstOut);
         paint.set_shader(skia_safe::gradient_shader::linear(
             ((fade.left, fade.top), (fade.right, fade.top)),
             // design-allow: color alpha endpoints for the clipped fade mask
             [Color::TRANSPARENT, Color::BLACK].as_slice(), None, skia_safe::TileMode::Clamp, None, None,
         ));
         canvas.draw_rect(fade, &paint);
+        canvas.restore();
     }
+    drop(_optics);
     canvas.restore();
     if let Some(tooltip) = tooltip { draw_tooltip(canvas, assets, rail, tooltip); }
     hits
@@ -294,9 +319,15 @@ fn draw_window(canvas: &Canvas, assets: &AssetLibrary, rect: Rect, window: &Quot
     let mut numeric = design_ctx.text(scale, TextInk::Color(theme::text(TextRole::Secondary))).align(TextAlign::Right);
     let value_size = numeric.size;
     numeric.color = reading_ink_at(tint, (rect.right - 20.0, rect.top + value_size * 0.5), ground);
-    let suffix = if window.remaining.is_some() { 10.5 } else { 0.0 };
-    let value_width = (fonts.measure_width(&value, &numeric) + 3.0).min((rect.width() - suffix) * 0.60);
-    let label_width = (rect.width() - value_width - suffix - 5.0).max(14.0);
+    let suffix_spec = design_ctx.text(TextScale::SmallReading, TextInk::Color(numeric.color));
+    let suffix = if window.remaining.is_some() {
+        fonts.measure_width("%", &suffix_spec).ceil() + 1.5
+    } else {
+        0.0
+    };
+    let suffix_gap = if window.remaining.is_some() { 1.0 } else { 0.0 };
+    let value_width = (fonts.measure_width(&value, &numeric) + 3.0).min((rect.width() - suffix - suffix_gap).max(0.0) * 0.60);
+    let label_width = (rect.width() - value_width - suffix - suffix_gap - 5.0).max(14.0);
     let label = design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Secondary));
     if let Some(group) = &window.group {
         let group = if fonts.measure_width(group, &label) <= label_width { group } else { crate::quota_data::compact_model_group(group) };
@@ -305,9 +336,9 @@ fn draw_window(canvas: &Canvas, assets: &AssetLibrary, rect: Rect, window: &Quot
     } else {
         fonts.draw_text(canvas, &window.label, rect.left, rect.top + 5.0, label_width, &label.max_lines(2));
     }
-    fonts.draw_text(canvas, &value, rect.right - suffix - value_width, rect.top - 2.0, value_width, &numeric);
+    fonts.draw_text(canvas, &value, rect.right - suffix - suffix_gap - value_width, rect.top - 2.0, value_width, &numeric);
     if suffix != 0.0 {
-        fonts.draw_text(canvas, "%", rect.right - suffix, rect.top + 11.0, 12.0, &design_ctx.text(TextScale::SmallReading, TextInk::Color(numeric.color)));
+        fonts.draw_text(canvas, "%", rect.right - suffix, rect.top + 11.0, suffix + 2.0, &suffix_spec);
     }
     if let Some(fraction) = window.remaining {
         let y = rect.top + 34.0;
@@ -350,11 +381,15 @@ pub fn render_detail(
     }
     let logo = (back.right + 16.0, back.center_y());
     assets.icons.draw_agent(canvas, card.id, logo.0, logo.1, 18.0, theme::quota_icon_at(card.tone, logo, QuotaSurface::Panel));
-    let series = quota.usage.account_series(card.id, card.account.and_then(|account| account.usage_key.as_deref()),
-            card.account.is_none_or(|account| account.current));
+    let local_usage = uses_local_usage(card, quota);
+    let series = quota.usage.account_series(card.id, card.account.and_then(|account| account.usage_key.as_deref()), local_usage);
     let month = if series["local"] == true { &quota.usage.statistics["month"]["agents"][card.id] }
         else { account_month(card, quota) };
-    let today = card.stats_key().map_or(&Value::Null, |key| &quota.usage.statistics["today"]["accounts"][&key]);
+    let today = if series["local"] == true {
+        &quota.usage.statistics["today"]["agents"][card.id]
+    } else {
+        card.stats_key().map_or(&Value::Null, |key| &quota.usage.statistics["today"]["accounts"][&key])
+    };
     let fee = subscription(card, quota);
     let hit = token::percent_hit(if today["cacheHit"].as_f64().is_some() { today } else { month });
     fonts.draw_text(canvas, &hit, body.right - 62.0, body.top + 5.0, 62.0, &design_ctx.text(TextScale::ProminentReading, TextInk::Accent(AccentRole::Mint)).align(TextAlign::Right));
@@ -379,12 +414,18 @@ pub fn render_detail(
         let cost = token::value_money(month, &quota.token_display);
         let cost_spec = design_ctx.text(TextScale::Reading, TextInk::Accent(AccentRole::Orange));
         fonts.draw_text(canvas, &cost, label_x + 55.0, body.top + 31.0, 112.0, &cost_spec);
+        let speed_left = body.right - 143.0;
+        let cost_w = fonts.measure_width(&cost, &cost_spec).min(112.0);
         if fee["usd"].as_f64().is_some_and(|n| n > 0.0) {
-            let x = label_x + 67.0 + fonts.measure_width(&cost, &cost_spec);
-            fonts.draw_text(canvas, "回本倍数", x, body.top + 31.0, 53.0, &label_spec);
-            fonts.draw_text(canvas, &ratio(month, fee), x + 54.0, body.top + 31.0, 60.0, &design_ctx.text(TextScale::Reading, TextInk::Accent(AccentRole::Mint)));
+            let x = label_x + 67.0 + cost_w;
+            let avail = speed_left - x - 6.0;
+            if avail >= 76.0 {
+                fonts.draw_text(canvas, "回本倍数", x, body.top + 31.0, 53.0, &label_spec);
+                let val_w = (avail - 54.0).clamp(22.0, 60.0);
+                fonts.draw_text(canvas, &ratio(month, fee), x + 54.0, body.top + 31.0, val_w, &design_ctx.text(TextScale::Reading, TextInk::Accent(AccentRole::Mint)));
+            }
         }
-        fonts.draw_text(canvas, &format!("本月均速  {}", token::speed(month)), body.right - 143.0, body.top + 31.0, 143.0,
+        fonts.draw_text(canvas, &format!("本月均速  {}", token::speed(month)), speed_left, body.top + 31.0, 143.0,
             &label_spec.align(TextAlign::Right));
         header += 16.0;
     }
@@ -533,5 +574,30 @@ mod tests {
         assert_eq!(time_remaining_fraction(Some(90.0), Some(2.0), 100.0), Some(0.0));
         assert_eq!(time_remaining_fraction(None, Some(2.0), 100.0), None);
         assert_eq!(time_remaining_fraction(Some(200.0), Some(0.0), 100.0), None);
+    }
+
+    #[test]
+    fn sole_tracked_account_without_usage_key_falls_back_to_local_usage() {
+        let mut quota = QuotaStore::new(None);
+        let agy_acc = AgentAccountQuota {
+            id: "1".into(), current: false, usage_key: None, switch_id: None,
+            sample: String::new(), cached: false, label: "user@example.com".into(),
+            plan: "Google AI Pro".into(), windows: Vec::new(),
+        };
+        quota.agents.push(AgentQuotaRecord {
+            id: "agy".into(), name: "Antigravity".into(), color: crate::quota_data::agent_style("agy").1,
+            glyph_idx: 2, primary_account: agy_acc.label.clone(), primary_plan: agy_acc.plan.clone(),
+            wk: Some(0.9), h5: Some(0.4), accounts: vec![agy_acc.clone()],
+            today_usd: 0.0, today_unpriced: 0, today_tokens: 0, month_usd: 0.0, month_unpriced: 0,
+            month_tokens: 0, has_usage_data: true,
+        });
+        let card = AccountCard { id: "agy", name: "Antigravity", tone: quota.agents[0].color, account: Some(&quota.agents[0].accounts[0]) };
+        assert!(uses_local_usage(&card, &quota));
+
+        let mut agy_acc2 = agy_acc;
+        agy_acc2.id = "2".into();
+        quota.agents[0].accounts.push(agy_acc2);
+        let card = AccountCard { id: "agy", name: "Antigravity", tone: quota.agents[0].color, account: Some(&quota.agents[0].accounts[0]) };
+        assert!(!uses_local_usage(&card, &quota));
     }
 

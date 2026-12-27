@@ -475,10 +475,13 @@ pub enum SettingsAction {
     OpenPluginSettings(&'static str),
     ClosePluginSettings,
     WeatherSearchField,
+    WeatherClearSearch,
     SearchWeatherPlace,
     RetryWeather,
     ToggleWeatherDistricts(u32),
     SetWeatherPlace(WeatherPlace),
+    ToggleWeatherFavorite(WeatherPlace),
+    RemoveWeatherFavorite(String),
     ToggleLocalTitle,
     LocalPauseDelay(u64),
     SetPluginOffset(&'static str, i32),
@@ -997,13 +1000,17 @@ impl SettingsPanel {
 
     pub(crate) fn glass_select_key(&mut self, event: &crate::window::InputEvent) -> bool {
         use crate::window::InputEvent;
-        if self.active_tab != MATERIAL_TAB || self.glass_menu != Some(GlassMenu::Targets) { return false; }
+        if self.active_tab != MATERIAL_TAB || self.glass_menu.is_none() { return false; }
+        match event {
+            InputEvent::KeyEscape => { self.glass_menu = None; return true; }
+            InputEvent::WindowBlur => { self.glass_menu = None; return false; }
+            _ => {}
+        }
+        if self.glass_menu != Some(GlassMenu::Targets) { return false; }
         let n = GLASS_TARGETS.len();
         let index = self.glass_target_cursor.unwrap_or_else(||
             GLASS_TARGETS.iter().position(|item| item.0 == self.glass_target).unwrap_or(0));
         match event {
-            InputEvent::KeyEscape => self.glass_menu = None,
-            InputEvent::WindowBlur => { self.glass_menu = None; return false; }
             InputEvent::KeyArrowDown => self.glass_target_cursor = Some((index + 1) % n),
             InputEvent::KeyArrowUp => self.glass_target_cursor = Some((index + n - 1) % n),
             InputEvent::KeyEnter | InputEvent::KeySpace => self.select_glass_target(GLASS_TARGETS[index].0),
@@ -1606,6 +1613,7 @@ impl SettingsPanel {
                 self.back_from_plugin();
             }
             SettingsAction::WeatherSearchField => self.focus_weather_field(),
+            SettingsAction::WeatherClearSearch => self.reset_weather_search(),
             SettingsAction::SearchWeatherPlace => self.submit_weather_search(),
             SettingsAction::RetryWeather => live.refresh_weather(),
             SettingsAction::ToggleWeatherDistricts(code) => self.weather_search.toggle(code),
@@ -1615,6 +1623,12 @@ impl SettingsPanel {
                 store.set_weather_city(&place.name, &place.coords, &place.region);
                 self.reset_weather_search();
                 self.plugin_detail_scroll = 0.0;
+            }
+            SettingsAction::ToggleWeatherFavorite(place) => {
+                store.toggle_weather_saved_place(&place);
+            }
+            SettingsAction::RemoveWeatherFavorite(coords) => {
+                store.remove_weather_saved_place(&coords);
             }
             SettingsAction::ToggleLocalTitle => {
                 let e = store.cfg.plugins.entry("local-lyrics".into()).or_default();
@@ -3355,7 +3369,11 @@ impl SettingsPanel {
             let pair = semantic::accent_pair(design_ctx, if qq { AccentRole::Blue } else { AccentRole::Green });
             let icon = Rect::from_xywh(x + 13.0, top + 12.0, 30.0, 30.0);
             draw_swatch(canvas, icon, 15.0, pair.bg_tint);
-            crate::primitives::draw_notice_icon(canvas, &item.source, icon.center_x(), icon.center_y(), 21.0, pair.fg);
+            if qq {
+                assets.icons.draw_qq(canvas, icon.center_x(), icon.center_y(), 20.0);
+            } else {
+                crate::primitives::draw_notice_icon(canvas, &item.source, icon.center_x(), icon.center_y(), 21.0, pair.fg);
+            }
             let (title, body) = if qq && !store.cfg.detailed { ("QQ 消息", "有新内容待查看") }
                 else { (item.title.as_str(), item.body.as_str()) };
             fonts.draw_text(canvas, &format!("{label}  {}  {title}", time_label(item.at)), x + 52.0, top + 8.0, w - 148.0,
@@ -4056,7 +4074,7 @@ impl SettingsPanel {
                 self.collect_hits = false;
                 canvas.save_layer_alpha_f(sub_vp, leave_alpha);
                 canvas.translate((leave_dx, 0.0));
-                let prev_y = self.viewport_rect.top - if prev_detail.is_some() { self.plugin_detail_scroll } else { self.scroll_y[4] };
+                let prev_y = self.viewport_rect.top - if prev_detail.is_some() { self.plugin_detail_scroll } else { self.scroll_y[PLUGINS_TAB] };
                 if let Some(pid) = prev_detail {
                     let _ = self.draw_plugin_detail_page(canvas, assets, x, prev_y, w, store, live, quota, hub, hw, mon, pid);
                 } else {

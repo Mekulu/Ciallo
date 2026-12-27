@@ -8,8 +8,8 @@ pub use crate::graphics::shape::HitShape;
 use skia_safe::{surfaces, AlphaType, ColorType, Contains, ImageInfo, Surface};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
-use std::sync::{atomic::{AtomicU32, Ordering}, mpsc};
-use std::time::Instant;
+use std::sync::{atomic::{AtomicBool, AtomicU32, Ordering}, mpsc};
+use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR, PWSTR, Result as WinResult};
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
@@ -46,12 +46,13 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::Ime::{
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
-    CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
+    ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR,
+    GCS_RESULTSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE,
-    VK_CONTROL, VK_LBUTTON, VK_LEFT, VK_MENU, VK_SHIFT, VK_RIGHT, VK_RBUTTON, VK_RETURN, VK_SPACE, VK_UP,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_CONTROL, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_SHIFT, VK_RIGHT, VK_RBUTTON, VK_RETURN, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryPoint, Shell_NotifyIconW, HDROP, NIF_ICON, NIF_MESSAGE,
@@ -75,6 +76,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 #[path = "pet_window.rs"]
 pub mod pet;
 #[path = "window_menu.rs"]
@@ -83,6 +85,7 @@ pub(crate) mod menu;
 mod island_stow;
 const WM_TRAYICON: u32 = WM_USER + 42;
 static SHELLHOOK_MSG: AtomicU32 = AtomicU32::new(0);
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 const OVERLAY_CLASS: PCWSTR = w!("CialloNativeWnd");
 const ISLAND_TITLE: PCWSTR = w!("Ciallo · 灵动岛");
 
@@ -122,6 +125,9 @@ pub enum InputEvent {
     KeyHorizontal(bool),
     KeySpace,
     KeyBackspace,
+    KeyDelete,
+    KeyHome,
+    KeyEnd,
     KeyEnter,
     KeyArrowUp,
     KeyArrowDown,
@@ -593,7 +599,8 @@ struct DCompWindow {
     backdrop: Option<crate::graphics::backdrop::WindowBackdrop>,
     shell_requested: bool,
     shell_sampling: bool,
-    shell_failed: bool,
+    shell_retry_at: Option<Instant>,
+    shell_failures: u32,
     shell_frame: Option<shell::Frame>,
     glass_profiles: GlassConfigTable,
     glass_scope: &'static [GlassRegion],
@@ -736,7 +743,8 @@ impl DCompWindow {
             backdrop,
             shell_requested: false,
             shell_sampling: false,
-            shell_failed: false,
+            shell_retry_at: None,
+            shell_failures: 0,
             shell_frame: None,
             glass_profiles: GlassConfigTable::default(),
             glass_scope: &GlassRegion::ALL,
@@ -1076,22 +1084,35 @@ impl DCompWindow {
     fn set_shell_optics(&mut self, gpu: &SharedGpu, enabled: bool) {
         if self.shell_requested != enabled {
             self.shell_requested = enabled;
-            self.shell_failed = false;
+            self.shell_retry_at = None;
+            self.shell_failures = 0;
             self.needs_present = true;
             if !enabled { self.release_shell_optics(); }
         }
-        if !enabled || !self.visible || self.shell_sampling || self.shell_failed
+        if !enabled || !self.visible || self.shell_sampling
+            || self.shell_retry_at.is_some_and(|at| Instant::now() < at)
             || !gpu.hardware || !gpu.transparency_enabled.get() || !gpu.prepare_shell_pipeline() {
             return;
         }
+        self.shell_retry_at = None;
         self.shell_sampling = true;
         self.needs_present = true;
+    }
+
+    fn reset_shell_retry(&mut self) {
+        if self.shell_retry_at.is_some() || self.shell_failures > 0 {
+            self.shell_retry_at = None;
+            self.shell_failures = 0;
+            self.needs_present = true;
+        }
     }
 
     fn fail_shell_optics(&mut self, stage: &str, error: &windows::core::Error) {
         log_shell_error(stage, error);
         self.release_shell_optics();
-        self.shell_failed = true;
+        let delay = (1u64 << self.shell_failures.min(4)).min(30);
+        self.shell_failures = self.shell_failures.saturating_add(1);
+        self.shell_retry_at = Some(Instant::now() + Duration::from_secs(delay));
         self.needs_present = true;
     }
 
@@ -1300,6 +1321,10 @@ impl DCompWindow {
                 return Ok(false);
             }
             return Err(error);
+        }
+        if studio.is_some() {
+            self.shell_failures = 0;
+            self.shell_retry_at = None;
         }
         self.needs_present = false;
         Ok(true)
@@ -1617,6 +1642,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         b.pending_events.push(InputEvent::KeySpace);
                     } else if vk == VK_BACK.0 {
                         b.pending_events.push(InputEvent::KeyBackspace);
+                    } else if vk == VK_DELETE.0 {
+                        b.pending_events.push(InputEvent::KeyDelete);
+                    } else if vk == VK_HOME.0 {
+                        b.pending_events.push(InputEvent::KeyHome);
+                    } else if vk == VK_END.0 {
+                        b.pending_events.push(InputEvent::KeyEnd);
                     } else if vk == VK_RETURN.0 {
                         b.pending_events.push(InputEvent::KeyEnter);
                     } else if vk == VK_UP.0 {
@@ -1649,22 +1680,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let anchor = BRIDGES.with(|map| {
                 map.borrow()
                     .get(&key)
-                    .and_then(|b| b.ime_anchor.map(|(x, y)| (x * b.dpi_scale, y * b.dpi_scale)))
+                    .and_then(|b| b.ime_anchor.map(|(x, y)| (x * b.dpi_scale, y * b.dpi_scale, b.dpi_scale)))
             });
-            if let Some((px, py)) = anchor {
-                let himc = ImmGetContext(hwnd);
-                if !himc.0.is_null() {
-                    let cf = COMPOSITIONFORM {
-                        dwStyle: CFS_POINT,
-                        ptCurrentPos: POINT {
-                            x: px.round() as i32,
-                            y: py.round() as i32,
-                        },
-                        rcArea: RECT::default(),
-                    };
-                    let _ = ImmSetCompositionWindow(himc, &cf);
-                    let _ = ImmReleaseContext(hwnd, himc);
-                }
+            if let Some((px, py, dpi)) = anchor {
+                sync_ime_window(hwnd, px, py, dpi);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1767,6 +1786,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     }
                 });
             }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            DISPLAY_CHANGED.store(true, Ordering::Relaxed);
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -1886,12 +1909,41 @@ fn sync_pointer_capture(hwnd: HWND, wanted: bool) {
     }
 }
 
+unsafe fn sync_ime_window(hwnd: HWND, px: f32, py: f32, dpi: f32) {
+    let himc = ImmGetContext(hwnd);
+    if himc.0.is_null() {
+        return;
+    }
+    let x = px.round() as i32;
+    let y = py.round() as i32;
+    let cf = COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT { x, y },
+        rcArea: RECT::default(),
+    };
+    let _ = ImmSetCompositionWindow(himc, &cf);
+    let line_h = (22.0 * dpi).round() as i32;
+    let cand = CANDIDATEFORM {
+        dwIndex: 0,
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: POINT { x, y },
+        rcArea: RECT {
+            left: x,
+            top: (y - line_h).max(0),
+            right: x + 2,
+            bottom: y,
+        },
+    };
+    let _ = ImmSetCandidateWindow(himc, &cand);
+    let _ = ImmReleaseContext(hwnd, himc);
+}
+
 fn calc_island_pos(align: IslandAlign, screen_w: i32, phys_w: u32, sf: f32) -> (i32, i32) {
     let margin = (8.0 * sf).round() as i32;
     let x = match align {
         IslandAlign::Left => margin,
-        IslandAlign::Right => (screen_w - phys_w as i32 - margin).max(0),
-        IslandAlign::Center => ((screen_w - phys_w as i32) / 2).max(0),
+        IslandAlign::Right => screen_w - phys_w as i32 - margin,
+        IslandAlign::Center => (screen_w - phys_w as i32) / 2,
     };
     (x, (ISLAND_WINDOW_INSET * sf).round() as i32)
 }
@@ -2114,6 +2166,12 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
         }
         let cur_align = host.island_align();
         let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let display_changed = DISPLAY_CHANGED.swap(false, Ordering::Relaxed);
+        if display_changed || isl_dpi_upd.is_some() || screen_width != last_screen_width {
+            gpu.desktop.borrow_mut().reset_display_state();
+            island_win.reset_shell_retry();
+            tasklet_win.reset_shell_retry();
+        }
         if isl_dpi_upd.is_some() || cur_align != last_align || screen_width != last_screen_width {
             let sf = isl_dpi_upd.unwrap_or(island_win.dpi_scale);
             let pw = (isl_lw * sf).round() as u32;
@@ -2236,11 +2294,20 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
         }).unwrap_or(false);
         let interactive = shown && island_win.accepts_input();
         let ime_anchor = host.island_ime_anchor().filter(|_| interactive);
+        let mut ime_moved = None;
         BRIDGES.with(|map| {
             if let Some(b) = map.borrow_mut().get_mut(&(island_win.hwnd.0 as isize)) {
-                b.ime_anchor = ime_anchor;
+                if b.ime_anchor != ime_anchor {
+                    b.ime_anchor = ime_anchor;
+                    if let Some((x, y)) = ime_anchor {
+                        ime_moved = Some((x * b.dpi_scale, y * b.dpi_scale, b.dpi_scale));
+                    }
+                }
             }
         });
+        if let Some((px, py, dpi)) = ime_moved {
+            unsafe { sync_ime_window(island_win.hwnd, px, py, dpi); }
+        }
         let isl_hits = if interactive { host.island_hits() } else { &[] };
         if interactive { island_win.sync_input(island_drawn.then_some(isl_hits), host.island_hand()); }
         let drop_targets = if interactive {

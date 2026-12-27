@@ -77,6 +77,7 @@ struct Session {
     desktop_activity: super::codex_activity::Reader,
     receipt_rounds: Vec<ReceiptRound>,
     agy_command: Option<crate::antigravity::CommandStep>,
+    agy_question: Option<super::DesktopQuestion>,
     model:String, previous:Amount, last: u64, started: u64,
     project:String, tools: Vec<String>,
     account:String, session_id:String, counted_turn:u64,
@@ -315,6 +316,19 @@ impl Ledger {
                 reader.session_id = crate::antigravity::transcript_session(path).unwrap_or_default().into();
             }
             match e["type"].as_str() {
+                Some("PLANNER_RESPONSE") => {
+                    reader.agy_question = e["tool_calls"].as_array().into_iter().flatten()
+                        .find(|c| c["name"] == "ask_question").map(|c| super::DesktopQuestion {
+                            agent: "agy", session: reader.session_id.clone(), project: reader.project.clone(),
+                            questions: crate::agent_hub::parse_questions(&c["args"]),
+                            at: stamp(&e), detail: crate::agent_hub::question_detail(&c["args"]),
+                            call: None, asynchronous: false,
+                        });
+                }
+                Some("USER_INPUT" | "GENERIC" | "ERROR_MESSAGE") => reader.agy_question = None,
+                _ => {}
+            }
+            match e["type"].as_str() {
                 Some("USER_INPUT") => reader.agy_command = None,
                 Some("PLANNER_RESPONSE") => reader.agy_command = crate::antigravity::CommandStep::from_response(&e, stamp(&e)),
                 _ => {}
@@ -433,6 +447,14 @@ impl Ledger {
             .collect();
         active.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.session.cmp(&b.session)));
         active
+    }
+
+    pub fn desktop_questions(&self, now: u64) -> Vec<super::DesktopQuestion> {
+        self.readers.values().filter_map(|reader|
+            reader.desktop_activity.question(&reader.session_id, &reader.project, now)
+                .or_else(|| reader.agy_question.as_ref().filter(|q|
+                    !q.session.is_empty() && now.saturating_sub(q.at) < 3_600_000).cloned())
+        ).collect()
     }
 
     pub fn desktop_results(&self, now: u64) -> Vec<super::DesktopResult> {
@@ -1512,6 +1534,22 @@ mod tests {
         ledger.line("claude",log,&response.to_string());
         assert_eq!(ledger.rates(now)["claude:session-a"]["rate"],48.0);
         assert!(ledger.rates(now+15_000)["claude:session-a"].is_null());
+    }
+
+    #[test]
+    fn antigravity_question_uses_encoded_options_until_response() {
+        let mut ledger = Ledger::default();
+        let path = Path::new("brain/abc/.system_generated/logs/transcript.jsonl");
+        let args = json!([{"question":"颜色","options":["红","蓝"]}]).to_string();
+        let now = crate::agent_hub::now_ms();
+        ledger.start(now - 1000, "2026-12-26");
+        ledger.line("agy", path, &json!({"type":"PLANNER_RESPONSE","time":now,"tool_calls":[
+            {"name":"ask_question","args":{"questions":args}}]}).to_string());
+        let list = ledger.desktop_questions(now);
+        assert_eq!(list[0].session, "abc");
+        assert_eq!(list[0].detail, "颜色 · 红 / 蓝");
+        ledger.line("agy", path, &json!({"type":"GENERIC","time":now+1}).to_string());
+        assert!(ledger.desktop_questions(now+1).is_empty());
     }
 
     #[test]
