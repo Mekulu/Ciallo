@@ -60,12 +60,12 @@ pub(crate) fn color(ctx: UiCtx, role: ColorRole) -> Color {
     match role {
         ColorRole::SelectionFill => s.selection_fill,
         ColorRole::SelectionText => s.selection_text,
-        ColorRole::FocusRing => if ctx.ios27_dark_ink() { ctx.accent_color(AccentRole::Blue) } else { s.focus },
-        ColorRole::ScrollThumb => if ctx.ios27_dark_ink() { Color::from_argb(96, 0, 0, 0) } else { s.scroll },
-        ColorRole::ChartGrid => if ctx.ios27_dark_ink() { Color::from_argb(56, 0, 0, 0) } else { s.grid },
-        ColorRole::ProgressTrack => if ctx.ios27_dark_ink() { Color::from_argb(48, 0, 0, 0) } else { s.track },
+        ColorRole::FocusRing => if ctx.liquidglass_dark_ink() { ctx.accent_color(AccentRole::Blue) } else { s.focus },
+        ColorRole::ScrollThumb => if ctx.liquidglass_dark_ink() { Color::from_argb(96, 0, 0, 0) } else { s.scroll },
+        ColorRole::ChartGrid => if ctx.liquidglass_dark_ink() { Color::from_argb(56, 0, 0, 0) } else { s.grid },
+        ColorRole::ProgressTrack => if ctx.liquidglass_dark_ink() { Color::from_argb(48, 0, 0, 0) } else { s.track },
         ColorRole::CodeFill => s.code_fill,
-        ColorRole::QuoteFill => if ctx.ios27_dark_ink() { Color::from_argb(18, 0, 0, 0) } else { s.quote_fill },
+        ColorRole::QuoteFill => if ctx.liquidglass_dark_ink() { Color::from_argb(18, 0, 0, 0) } else { s.quote_fill },
         ColorRole::Link => ctx.text_color(TextRole::Link),
         ColorRole::LinkHover => ctx.text_color(TextRole::LinkHover),
         ColorRole::Code => ctx.text_color(TextRole::Code),
@@ -82,7 +82,7 @@ pub(crate) fn color(ctx: UiCtx, role: ColorRole) -> Color {
 pub(crate) fn accent_pair(ctx: UiCtx, role: AccentRole) -> AccentPair {
     let accent = ctx.accent_color(role);
     let mut pair = tint_pair(ctx, accent);
-    if ctx.ios27_dark_ink() { pair.fg = accent; }
+    if ctx.liquidglass_dark_ink() { pair.fg = accent; }
     let fill = ctx.fill_accent(role);
     pair.on_fill = dynamic_ink(ctx, ctx.text_color(TextRole::OnSolidButton), fill);
     pair
@@ -142,7 +142,7 @@ pub(crate) fn on_dynamic_bg(ctx: UiCtx, sample: Color) -> Color {
 }
 
 pub(crate) fn local_ink(ctx: UiCtx, preferred: Color, point: (f32, f32), bg: impl Into<QuotaBackground>) -> Color {
-    if ctx.material == crate::config::ShellMaterial::Ios27Glass { return preferred; }
+    if ctx.material == crate::config::ShellMaterial::LiquidGlass { return preferred; }
     let sample = theme::sampled_background(point, bg.into(), for_material(ctx.material).lens_substrate,
         ctx.material.is_liquid());
     dynamic_ink(ctx, preferred, sample)
@@ -175,7 +175,7 @@ mod tests {
     use crate::{config::ShellMaterial, design::roles::{ButtonRole, SurfaceRole}};
 
     fn contexts() -> impl Iterator<Item = UiCtx> {
-        [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass]
+        [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass]
             .into_iter().flat_map(|material| [false, true].into_iter().map(move |enhanced|
                 UiCtx { material, enhanced, ..UiCtx::current() }))
     }
@@ -226,14 +226,14 @@ mod tests {
     }
 
     #[test]
-    fn ios27_dark_ink_surfaces_keep_contrast_for_on_fill_focus_links_and_buttons() {
+    fn liquidglass_dark_ink_surfaces_keep_contrast_for_on_fill_focus_links_and_buttons() {
         use AccentRole::*;
-        let mut ios27 = crate::config::Ios27Appearance::default();
-        ios27.ink = crate::config::Ios27Ink::Dark;
+        let mut liquidglass = crate::config::LiquidGlassAppearance::default();
+        liquidglass.ink = crate::config::LiquidGlassInk::Dark;
         let light_glass = Color::from_rgb(218, 222, 228);
         for enhanced in [false, true] {
-            let ctx = UiCtx { material: ShellMaterial::Ios27Glass, enhanced, ios27, ..UiCtx::current() };
-            assert!(ctx.ios27_dark_ink());
+            let ctx = UiCtx { material: ShellMaterial::LiquidGlass, enhanced, liquidglass, ..UiCtx::current() };
+            assert!(ctx.liquidglass_dark_ink());
             for role in [Blue, Cyan, Mint, Green, Red, Pink, Purple, Orange] {
                 let pair = accent_pair(ctx, role);
                 assert!(contrast(pair.on_fill, ctx.fill_accent(role)) >= 4.5, "dark_ink {role:?} on_fill");

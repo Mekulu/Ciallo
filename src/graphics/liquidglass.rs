@@ -50,7 +50,7 @@ pub(crate) fn record_page(bounds: Rect, draw: impl FnOnce()) -> Option<Picture> 
 
 pub(crate) fn live_lenses() -> bool {
     !RECORDING_PAGE.get() && COVERAGE_OPACITY.get() >= 1.0 && COVERAGE.with_borrow(Option::is_some)
-        && crate::design::context::UiCtx::current().ios27.control_strength() > 0.0
+        && crate::design::context::UiCtx::current().liquidglass.control_strength() > 0.0
 }
 
 pub(crate) fn opacity_scope(alpha: f32) -> super::surface::ScopedCell<f32> {

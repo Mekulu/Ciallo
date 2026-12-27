@@ -269,8 +269,8 @@ pub(crate) fn draw_detail_ambient(canvas: &Canvas, card: Rect, radius: f32, cove
     let backdrop = MusicBackdrop { base: QuotaSurface::Panel, tint: artwork.and_then(|art| art.tint),
         center: (cover_center.0 + 18.0, cover_center.1 - 6.0), surface: None, underlay: None };
     let Some(tint) = backdrop.tint else { return backdrop; };
-    // design-allow: material constrains this ambient lighting change to the iOS 27 surface
-    let clip_ambient = StyleContext::current().material == crate::config::ShellMaterial::Ios27Glass;
+    // design-allow: material constrains this ambient lighting change to the Liquid Glass surface
+    let clip_ambient = StyleContext::current().material == crate::config::ShellMaterial::LiquidGlass;
     if clip_ambient {
         canvas.save();
         canvas.clip_path(&crate::graphics::shape::outline(card, radius), skia_safe::ClipOp::Intersect, true);
@@ -1015,11 +1015,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ios27_compact_lyric_cache_keeps_its_ink_when_the_desktop_changes() {
+    fn liquidglass_compact_lyric_cache_keeps_its_ink_when_the_desktop_changes() {
         use crate::config::ShellMaterial;
         use crate::design::context::Region;
         let assets = crate::assets::AssetLibrary::load();
-        let ctx = StyleContext::for_host(ShellMaterial::Ios27Glass, Region::MainCapsule);
+        let ctx = StyleContext::for_host(ShellMaterial::LiquidGlass, Region::MainCapsule);
         let mut painter = LyricsPainter::default();
         ctx.scope(|| {
             let mut inks = Vec::new();

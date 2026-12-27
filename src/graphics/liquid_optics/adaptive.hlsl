@@ -42,13 +42,13 @@ float3 adaptiveVeil(float3 glass, float3 nearby, float frost) {
     return linearToSrgb(adaptiveVeilLinear(srgbToLinear(glass), srgbToLinear(nearby), frost));
 }
 
-float3 ios27RimTinted(float3 glass, float depthDip, float backdropLuma, float amount, float3 rimTint) {
+float3 liquidglassRimTinted(float3 glass, float depthDip, float backdropLuma, float amount, float3 rimTint) {
     if (amount <= 0.0 || depthDip > 2.2) return glass;
     float bright = smoothstep(0.27, 0.76, backdropLuma);
     float outer = 1.0 - smoothstep(0.35, 1.23, depthDip);
     return lerp(glass, rimTint, amount * outer * lerp(0.56, 0.04, bright));
 }
 
-float3 ios27Rim(float3 glass, float depthDip, float backdropLuma, float amount) {
-    return ios27RimTinted(glass, depthDip, backdropLuma, amount, float3(1.0, 1.0, 1.0));
+float3 liquidglassRim(float3 glass, float depthDip, float backdropLuma, float amount) {
+    return liquidglassRimTinted(glass, depthDip, backdropLuma, amount, float3(1.0, 1.0, 1.0));
 }

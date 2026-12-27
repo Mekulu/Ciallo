@@ -64,7 +64,7 @@ mod tests {
     #[test]
     fn retained_text_uses_its_original_material_when_measured_elsewhere() {
         let mut ctx = UiCtx::current().in_region(Region::TaskbarCapsule).in_slot(PluginSlot::TaskbarWidget);
-        ctx.material = ShellMaterial::LiquidGlass;
+        ctx.material = ShellMaterial::Legacy;
         ctx.enhanced = true;
         let spec = ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary));
         let palette = crate::design::material::for_material(ctx.material);

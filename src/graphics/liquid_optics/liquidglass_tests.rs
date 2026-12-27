@@ -1,8 +1,8 @@
 use super::{tests::{create_warp, luminance, read_back}, *};
 use crate::{
-    config::{GlassEffectOptions, Ios27GlassPreset, LiquidGlassStyle, ShellMaterial},
+    config::{GlassEffectOptions, LiquidGlassPreset, LiquidGlassStyle, ShellMaterial},
     control_widgets::{ButtonStyle, Controls},
-    graphics::{backdrop, ios27, surface, theme::{self, ButtonRole, SurfaceRole, TextRole}},
+    graphics::{backdrop, liquidglass, surface, theme::{self, ButtonRole, SurfaceRole, TextRole}},
 };
 use skia_safe::{Canvas, ClipOp, Data, EncodedImageFormat, Rect};
 use std::io;
@@ -26,7 +26,7 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new(size: [u32; 2]) -> Self {
-        let (device, context) = if std::env::var_os("CIALLO_IOS27_TEST_HARDWARE").is_some() {
+        let (device, context) = if std::env::var_os("CIALLO_LIQUIDGLASS_TEST_HARDWARE").is_some() {
             let driver = windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
             super::tests::create_test_device(driver)
         } else {
@@ -43,8 +43,8 @@ impl Fixture {
         &mut self, wallpaper: &[u8], dpi: f32, options: LiquidShellOptions,
         paint: impl FnOnce(&Canvas),
     ) -> Vec<u8> {
-        let material = if options.style == LiquidGlassStyle::Ios27 { ShellMaterial::Ios27Glass }
-            else { ShellMaterial::LiquidGlass };
+        let material = if options.style == LiquidGlassStyle::LiquidGlass { ShellMaterial::LiquidGlass }
+            else { ShellMaterial::Legacy };
         self.render_profiles(wallpaper, dpi, GlassConfigTable::uniform(GlassProfile { material, options }), paint)
     }
 
@@ -77,7 +77,7 @@ impl Fixture {
         let canvas = raster.canvas();
         canvas.save();
         canvas.scale((dpi, dpi));
-        let (((_, regions), coverage), shadows) = surface::collect_studio_shadows(|| ios27::record(Rect::from_wh(w as f32, h as f32), || {
+        let (((_, regions), coverage), shadows) = surface::collect_studio_shadows(|| liquidglass::record(Rect::from_wh(w as f32, h as f32), || {
             backdrop::collect(|| surface::with_material(profiles.global.material, || {
                 surface::with_live_backdrop(true, || surface::with_shell_render(surface::ShellRender::Studio, || {
                     theme::with_contrast(profiles.global.options.text_contrast, || theme::with_quota_backdrop(quota, || {
@@ -91,27 +91,27 @@ impl Fixture {
         canvas.restore();
         surface::paint_studio_shadows(canvas, &regions, &shadows);
         assert!(!regions.is_empty(), "preview must have a real shell");
-        self.frame.set_ios27_content(coverage, crate::liquid_optics::Optics::take_requests());
+        self.frame.set_liquidglass_content(coverage, crate::liquid_optics::Optics::take_requests());
         let source = raster.peek_pixels().unwrap();
         self.frame.upload_foreground(&self.context, source.bytes().unwrap(), source.row_bytes() as u32, regions).unwrap();
     }
 
     fn draw_frame(&mut self, dpi: f32) {
         self.frame.composite(&self.device, &self.context, &self.pipeline, &self.target.image, (0, 0), dpi).unwrap();
-        self.frame.draw_ios27_controls(&mut self.optics, &self.device, &self.context, &self.target.image, dpi);
+        self.frame.draw_liquidglass_controls(&mut self.optics, &self.device, &self.context, &self.target.image, dpi);
     }
 }
 
 fn clear_optics() -> LiquidShellOptions {
-    let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ..Default::default() };
+    let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, ..Default::default() };
     options.blur.enabled = false;
     options.refraction.enabled = false;
-    options.ios27.center_lens.enabled = false;
-    options.ios27.reflection.enabled = false;
-    options.ios27.outline.enabled = false;
-    options.ios27.inner_shadow.enabled = false;
-    options.ios27.rim_seam.enabled = false;
-    options.ios27.bevel_caustic.enabled = false;
+    options.liquidglass.center_lens.enabled = false;
+    options.liquidglass.reflection.enabled = false;
+    options.liquidglass.outline.enabled = false;
+    options.liquidglass.inner_shadow.enabled = false;
+    options.liquidglass.rim_seam.enabled = false;
+    options.liquidglass.bevel_caustic.enabled = false;
     options
 }
 
@@ -120,21 +120,21 @@ fn paint_shell(canvas: &Canvas, bounds: Rect, shadow: f32, material: ShellMateri
 }
 
 #[test]
-fn ios27_outer_elevation_uses_two_soft_layers_outside_the_path() {
+fn liquidglass_outer_elevation_uses_two_soft_layers_outside_the_path() {
     let wall = [220, 220, 220, 255].repeat((W * H) as usize);
     let mut gpu = Fixture::new([W, H]);
     let shape = Rect::from_xywh(135.0, 100.0, 520.0, 235.0);
     let mut options = clear_optics();
-    options.ios27.outer_shadow.amount = 100;
-    options.ios27.shadow_blur.amount = 70;
-    options.ios27.shadow_elevation.amount = 65;
-    options.ios27.contact_shadow.amount = 100;
-    let draw = |canvas: &Canvas| paint_shell(canvas, shape, 1.0, ShellMaterial::Ios27Glass);
+    options.liquidglass.outer_shadow.amount = 100;
+    options.liquidglass.shadow_blur.amount = 70;
+    options.liquidglass.shadow_elevation.amount = 65;
+    options.liquidglass.contact_shadow.amount = 100;
+    let draw = |canvas: &Canvas| paint_shell(canvas, shape, 1.0, ShellMaterial::LiquidGlass);
     let full = gpu.render(&wall, 1.0, options, draw);
     let half = gpu.render(&wall, 1.0, options, |c| backdrop::with_layer_opacity(0.5, || draw(c)));
-    options.ios27.contact_shadow.enabled = false;
+    options.liquidglass.contact_shadow.enabled = false;
     let ambient = gpu.render(&wall, 1.0, options, draw);
-    options.ios27.outer_shadow.enabled = false;
+    options.liquidglass.outer_shadow.enabled = false;
     let none = gpu.render(&wall, 1.0, options, draw);
     let alpha = |frame: &[u8], y| pixel(frame, 400, y)[3];
     assert!(alpha(&full, 338) > alpha(&ambient, 338) + 12);
@@ -148,16 +148,16 @@ fn ios27_outer_elevation_uses_two_soft_layers_outside_the_path() {
 }
 
 #[test]
-fn ios27_directional_inner_wall_and_seam_define_depth_on_light_wallpaper() {
+fn liquidglass_directional_inner_wall_and_seam_define_depth_on_light_wallpaper() {
     let wall = [228, 228, 228, 255].repeat((W * H) as usize);
     let mut gpu = Fixture::new([W, H]);
     let mut options = clear_optics();
-    let draw = |c: &Canvas| paint_shell(c, PANEL, 0.0, ShellMaterial::Ios27Glass);
+    let draw = |c: &Canvas| paint_shell(c, PANEL, 0.0, ShellMaterial::LiquidGlass);
     let plain = gpu.render(&wall, 1.0, options, draw);
-    options.ios27.inner_shadow = GlassEffectOptions { enabled: true, amount: 95 };
-    options.ios27.inner_shadow_depth.amount = 80;
+    options.liquidglass.inner_shadow = GlassEffectOptions { enabled: true, amount: 95 };
+    options.liquidglass.inner_shadow_depth.amount = 80;
     let shadow = gpu.render(&wall, 1.0, options, draw);
-    options.ios27.rim_seam = GlassEffectOptions { enabled: true, amount: 95 };
+    options.liquidglass.rim_seam = GlassEffectOptions { enabled: true, amount: 95 };
     let seam = gpu.render(&wall, 1.0, options, draw);
     let gray = |p: &[u8], y| pixel(p, 400, y)[0];
     assert!(gray(&shadow, 440) + 18 < gray(&plain, 440));
@@ -171,17 +171,17 @@ fn ios27_directional_inner_wall_and_seam_define_depth_on_light_wallpaper() {
 }
 
 #[test]
-fn ios27_dome_magnifies_stripes_well_away_from_the_center() {
+fn liquidglass_dome_magnifies_stripes_well_away_from_the_center() {
     let wall: Vec<_> = (0..W * H).flat_map(|index| {
         let v = if index % W % 24 < 12 { 40 } else { 220 };
         [v, v, v, 255]
     }).collect();
     let mut gpu = Fixture::new([W, H]);
     let mut options = clear_optics();
-    options.ios27.lens_dome.amount = 50;
+    options.liquidglass.lens_dome.amount = 50;
     let average_period = [0, 50, 100].map(|amount| {
-        options.ios27.center_lens = GlassEffectOptions { enabled: true, amount };
-        let image = gpu.render(&wall, 1.0, options, |c| paint_shell(c, PANEL, 0.0, ShellMaterial::Ios27Glass));
+        options.liquidglass.center_lens = GlassEffectOptions { enabled: true, amount };
+        let image = gpu.render(&wall, 1.0, options, |c| paint_shell(c, PANEL, 0.0, ShellMaterial::LiquidGlass));
         let edges: Vec<_> = (463..601).filter(|&x| pixel(&image, x - 1, 234)[0] < 128 && pixel(&image, x, 234)[0] >= 128).collect();
         (edges.last().unwrap() - edges.first().unwrap()) as f32 / (edges.len() - 1) as f32
     });
@@ -191,7 +191,7 @@ fn ios27_dome_magnifies_stripes_well_away_from_the_center() {
 }
 
 #[test]
-fn ios27_spectral_filter_spreads_neutral_edges_without_hard_rgb_steps() {
+fn liquidglass_spectral_filter_spreads_neutral_edges_without_hard_rgb_steps() {
     let wall: Vec<_> = (0..W * H).flat_map(|index| {
         let (x, y) = ((index % W) as f32, (index / W) as f32);
         let v = if y > 32.0 + 0.42 * (x - 400.0) { 238 } else { 17 };
@@ -201,10 +201,10 @@ fn ios27_spectral_filter_spreads_neutral_edges_without_hard_rgb_steps() {
     let mut options = clear_optics();
     options.blur.amount = 20;
     options.blur.enabled = true;
-    options.ios27.dispersion_width.amount = 100;
-    options.ios27.bevel_width.amount = 90;
-    options.ios27.dispersion_softness.amount = 100;
-    let draw = |c: &Canvas| paint_shell(c, PANEL, 0.0, ShellMaterial::Ios27Glass);
+    options.liquidglass.dispersion_width.amount = 100;
+    options.liquidglass.bevel_width.amount = 90;
+    options.liquidglass.dispersion_softness.amount = 100;
+    let draw = |c: &Canvas| paint_shell(c, PANEL, 0.0, ShellMaterial::LiquidGlass);
     let base = gpu.render(&wall, 1.0, options, draw);
     options.dispersion = GlassEffectOptions { enabled: true, amount: 100 };
     let spectrum = gpu.render(&wall, 1.0, options, draw);
@@ -222,7 +222,7 @@ fn ios27_spectral_filter_spreads_neutral_edges_without_hard_rgb_steps() {
 }
 
 #[test]
-fn ios27_lab_glass_repeats_background_detail_at_the_rim() {
+fn liquidglass_lab_glass_repeats_background_detail_at_the_rim() {
     let shell = Rect::from_xywh(300.0, 170.0, 175.0, 83.0);
     let wall: Vec<_> = (0..W * H).flat_map(|index| {
         if (189..196).contains(&(index / W)) { [205, 26, 219, 255] } else { [36, 116, 40, 255] }
@@ -231,9 +231,9 @@ fn ios27_lab_glass_repeats_background_detail_at_the_rim() {
     let mut options = clear_optics();
     options.refraction = GlassEffectOptions { enabled: true, amount: 100 };
     options.dispersion = options.refraction;
-    options.ios27.bevel_curve.amount = 50;
+    options.liquidglass.bevel_curve.amount = 50;
     let paint = |c: &Canvas| {
-        surface::draw_rounded_panel_shell(c, shell, 41.5, 0.0, 0.0, ShellMaterial::Ios27Glass);
+        surface::draw_rounded_panel_shell(c, shell, 41.5, 0.0, 0.0, ShellMaterial::LiquidGlass);
     };
     let full = gpu.render(&wall, 1.0, options, paint);
     options.dispersion.enabled = false;
@@ -259,16 +259,16 @@ fn ios27_lab_glass_repeats_background_detail_at_the_rim() {
 fn mixed_glass_resolves_each_shape_and_keeps_child_mattes_in_their_region() {
     use crate::{config::AppConfig, design::context::UiCtx};
     let mut config = AppConfig::default();
-    config.set_shell_material(ShellMaterial::Ios27Glass);
+    config.set_shell_material(ShellMaterial::LiquidGlass);
     config.liquid_shell = clear_optics();
     for region in [GlassRegion::SideIsland, GlassRegion::WorkspacePanel, GlassRegion::NotificationCard] {
         config.copy_global_glass(region);
     }
     let side = config.region_glass.get_mut(&GlassRegion::SideIsland).unwrap();
-    side.liquid_shell.ios27_preset = Some(Ios27GlassPreset::Prism);
-    side.liquid_shell.ios27_appearance.ink = crate::config::Ios27Ink::Dark;
+    side.liquid_shell.liquidglass_preset = Some(LiquidGlassPreset::Prism);
+    side.liquid_shell.liquidglass_appearance.ink = crate::config::LiquidGlassInk::Dark;
     config.region_glass.get_mut(&GlassRegion::WorkspacePanel).unwrap().material = ShellMaterial::DarkGlass;
-    config.region_glass.get_mut(&GlassRegion::NotificationCard).unwrap().material = ShellMaterial::LiquidGlass;
+    config.region_glass.get_mut(&GlassRegion::NotificationCard).unwrap().material = ShellMaterial::Legacy;
     let main = Rect::from_xywh(58.0, 72.0, 338.0, 190.0);
     let side = Rect::from_xywh(302.0, 93.0, 405.0, 208.0);
     let wall = texture_wall();
@@ -280,7 +280,7 @@ fn mixed_glass_resolves_each_shape_and_keeps_child_mattes_in_their_region() {
                 paint_shell(c, main, 0.0, root.material);
                 if child {
                     let child = crate::graphics::shape::outline(Rect::from_xywh(255.0, 126.0, 130.0, 104.0), 12.0);
-                    ios27::record_face(c, &child, 1.0);
+                    liquidglass::record_face(c, &child, 1.0);
                 }
             });
         }
@@ -292,7 +292,7 @@ fn mixed_glass_resolves_each_shape_and_keeps_child_mattes_in_their_region() {
             let root = UiCtx::from_config(&config, region);
             root.scope(|| paint_shell(c, bounds, 0.0, root.material));
         }
-        assert_eq!(UiCtx::from_config(&config, GlassRegion::SideIsland).ios27.ink, crate::config::Ios27Ink::Dark);
+        assert_eq!(UiCtx::from_config(&config, GlassRegion::SideIsland).liquidglass.ink, crate::config::LiquidGlassInk::Dark);
     };
     let profiles = config.glass_config();
     let mixed = gpu.render_profiles(&wall, 1.0, profiles, |c| draw(c, true, true));
@@ -303,7 +303,7 @@ fn mixed_glass_resolves_each_shape_and_keeps_child_mattes_in_their_region() {
     assert_eq!(pixel(&mixed, 335, 174), pixel(&without_main, 335, 174));
     assert_eq!(pixel(&without_main, 282, 164), &[0; 4]);
     let mut changed = config.resolved_liquid_shell(GlassRegion::SideIsland);
-    changed.ios27_preset = Some(Ios27GlassPreset::Frost);
+    changed.liquidglass_preset = Some(LiquidGlassPreset::Frost);
     let mut next = profiles;
     next.set_options(Some(GlassRegion::SideIsland), changed);
     let changed = gpu.render_profiles(&wall, 1.0, next, |c| draw(c, true, true));
@@ -314,17 +314,17 @@ fn mixed_glass_resolves_each_shape_and_keeps_child_mattes_in_their_region() {
 }
 
 #[test]
-fn ios27_rim_uses_the_true_outline_even_when_the_viewport_cuts_the_shell() {
+fn liquidglass_rim_uses_the_true_outline_even_when_the_viewport_cuts_the_shell() {
     let mut gpu = Fixture::new([W, H]);
     let wall = [56, 56, 56, 255].repeat((W * H) as usize);
     let mut style = clear_optics();
-    style.ios27.outline = GlassEffectOptions { enabled: true, amount: 100 };
+    style.liquidglass.outline = GlassEffectOptions { enabled: true, amount: 100 };
     for radius in [17.0, 25.0, 46.0] {
         let shell = Rect::from_xywh(50.0, 58.0, 442.0, 210.0);
         let image = gpu.render(&wall, 1.25, style, |canvas| {
             canvas.save();
             canvas.clip_rect(Rect::from_xywh(112.0, 36.0, 424.0, 270.0), ClipOp::Intersect, false);
-            surface::draw_rounded_panel_shell(canvas, shell, radius, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            surface::draw_rounded_panel_shell(canvas, shell, radius, 0.0, 0.0, ShellMaterial::LiquidGlass);
             canvas.restore();
         });
         // The cropped edge is wholly inside the lens, even where the mask
@@ -345,19 +345,19 @@ fn clear_rim_capsules_fold_the_backdrop_and_keep_the_face_clear() {
         let value = (i / W * 5).min(255) as u8;
         [value, value, value, 255]
     }).collect();
-    for (preset, peak) in [(Ios27GlassPreset::ClearRim, 7), (Ios27GlassPreset::DeepRim, 9)] {
+    for (preset, peak) in [(LiquidGlassPreset::ClearRim, 7), (LiquidGlassPreset::DeepRim, 9)] {
         let mut options = LiquidShellOptions {
-            style: LiquidGlassStyle::Ios27, ios27_preset: Some(preset), ..Default::default()
+            style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(preset), ..Default::default()
         }.for_rendering();
-        options.ios27.outline.enabled = false;
-        options.ios27.reflection.enabled = false;
-        options.ios27.grazing_reflection = Some(GlassEffectOptions { enabled: false, amount: 0 });
-        options.ios27.dispersion.as_mut().unwrap().enabled = false;
-        options.ios27.bevel_caustic.enabled = false;
-        options.ios27.bevel_glint.enabled = false;
+        options.liquidglass.outline.enabled = false;
+        options.liquidglass.reflection.enabled = false;
+        options.liquidglass.grazing_reflection = Some(GlassEffectOptions { enabled: false, amount: 0 });
+        options.liquidglass.dispersion.as_mut().unwrap().enabled = false;
+        options.liquidglass.bevel_caustic.enabled = false;
+        options.liquidglass.bevel_glint.enabled = false;
         let render = |gpu: &mut Fixture, options| gpu.render(&wallpaper, 1.0, options, |c| {
             crate::design::context::UiCtx::current().in_region(GlassRegion::TaskbarCapsule).scope(|| {
-                surface::draw_rounded_panel_shell(c, capsule, 18.0, 0.0, 0.0, ShellMaterial::Ios27Glass);
+                surface::draw_rounded_panel_shell(c, capsule, 18.0, 0.0, 0.0, ShellMaterial::LiquidGlass);
             });
         });
         let image = render(&mut gpu, options);
@@ -375,7 +375,7 @@ fn clear_rim_capsules_fold_the_backdrop_and_keep_the_face_clear() {
 }
 
 #[test]
-fn ios27_capsule_end_stays_continuous_through_its_midline() {
+fn liquidglass_capsule_end_stays_continuous_through_its_midline() {
     let mut gpu = Fixture::new([W, H]);
     let wall: Vec<_> = (0..W * H).flat_map(|i| {
         let gray = (i / W * 2).min(255) as u8;
@@ -383,11 +383,11 @@ fn ios27_capsule_end_stays_continuous_through_its_midline() {
     }).collect();
     let mut options = clear_optics();
     options.refraction = GlassEffectOptions { enabled: true, amount: 100 };
-    options.ios27.bevel_width.amount = 78;
+    options.liquidglass.bevel_width.amount = 78;
     let capsule = Rect::from_xywh(72.0, 19.0, 268.0, 36.0);
     for radius in [17.0, 18.0] {
         let frame = gpu.render(&wall, 2.0, options, |canvas| {
-            surface::draw_rounded_panel_shell(canvas, capsule, radius, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            surface::draw_rounded_panel_shell(canvas, capsule, radius, 0.0, 0.0, ShellMaterial::LiquidGlass);
         });
         for x in 652..676 {
             for y in 72..76 {
@@ -401,19 +401,19 @@ fn ios27_capsule_end_stays_continuous_through_its_midline() {
 }
 
 #[test]
-fn ios27_capsules_share_a_directional_rim_and_clear_face() {
+fn liquidglass_capsules_share_a_directional_rim_and_clear_face() {
     let mut gpu = Fixture::new([W, H]);
     let behind = [145, 126, 85, 255];
     let wallpaper = behind.repeat((W * H) as usize);
     let capsule = Rect::from_xywh(100.0, 40.0, 600.0, 42.0);
     let mut options = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27, ios27_preset: Some(Ios27GlassPreset::DeepRim), ..Default::default()
+        style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(LiquidGlassPreset::DeepRim), ..Default::default()
     }.for_rendering();
-    options.ios27.dispersion.as_mut().unwrap().enabled = false;
+    options.liquidglass.dispersion.as_mut().unwrap().enabled = false;
     let render = |gpu: &mut Fixture, region, profile| gpu.render(&wallpaper, 1.0, options, |c| {
         crate::design::context::UiCtx::current().in_region(region).scope(|| {
             backdrop::with_shell_profile(profile, || {
-                surface::draw_rounded_panel_shell(c, capsule, 21.0, 0.0, 0.0, ShellMaterial::Ios27Glass);
+                surface::draw_rounded_panel_shell(c, capsule, 21.0, 0.0, 0.0, ShellMaterial::LiquidGlass);
             });
         });
     });
@@ -431,15 +431,15 @@ fn ios27_capsules_share_a_directional_rim_and_clear_face() {
 }
 
 #[test]
-fn ios27_grazing_reflection_preserves_adjacent_color() {
+fn liquidglass_grazing_reflection_preserves_adjacent_color() {
     let mut gpu = Fixture::new([W, H]);
     let wall: Vec<_> = (0..W * H).flat_map(|i| {
         if i / W < 24 { [34, 52, 237, 255] } else { [126, 126, 126, 255] }
     }).collect();
     let mut options = clear_optics();
-    let draw = |c: &Canvas| paint_shell(c, PANEL, 0.0, ShellMaterial::Ios27Glass);
+    let draw = |c: &Canvas| paint_shell(c, PANEL, 0.0, ShellMaterial::LiquidGlass);
     let plain = gpu.render(&wall, 1.0, options, draw);
-    options.ios27.grazing_reflection = Some(GlassEffectOptions { enabled: true, amount: 100 });
+    options.liquidglass.grazing_reflection = Some(GlassEffectOptions { enabled: true, amount: 100 });
     let reflected = gpu.render(&wall, 1.0, options, draw);
     let lip = pixel(&reflected, 400, 24);
     assert!(lip[2] > lip[0] + 20, "rim discarded the reflected hue: {lip:?}");
@@ -453,7 +453,7 @@ fn bright_fringe_is_local_and_neutral_on_flat_backdrops() {
     let capsule = Rect::from_xywh(240.0, 24.0, 320.0, 36.0);
     let render = |gpu: &mut Fixture, wallpaper: &[u8], options| gpu.render(wallpaper, 1.0, options, |c| {
         crate::design::context::UiCtx::current().in_region(GlassRegion::MainCapsule).scope(|| {
-            surface::draw_rounded_panel_shell(c, capsule, 18.0, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            surface::draw_rounded_panel_shell(c, capsule, 18.0, 0.0, 0.0, ShellMaterial::LiquidGlass);
         });
     });
     let gray = [132, 132, 132, 255].repeat((W * H) as usize);
@@ -461,16 +461,16 @@ fn bright_fringe_is_local_and_neutral_on_flat_backdrops() {
         let v = if (i % W + 2 * (i / W)) % 31 < 15 { 19 } else { 239 };
         [v, v, v, 255]
     }).collect();
-    for (preset, min_split) in [(Ios27GlassPreset::DeepRim, 3), (Ios27GlassPreset::Prism, 4)] {
-        let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ios27_preset: Some(preset),
+    for (preset, min_split) in [(LiquidGlassPreset::DeepRim, 3), (LiquidGlassPreset::Prism, 4)] {
+        let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(preset),
             ..Default::default() }.for_rendering();
-        options.ios27.outline.enabled = false;
-        options.ios27.reflection.enabled = false;
-        options.ios27.grazing_reflection = Some(GlassEffectOptions { enabled: false, amount: 0 });
-        options.ios27.inner_shadow.enabled = false;
-        options.ios27.bevel_caustic.enabled = false;
-        options.ios27.bevel_glint.enabled = false;
-        options.ios27.rim_seam.enabled = false;
+        options.liquidglass.outline.enabled = false;
+        options.liquidglass.reflection.enabled = false;
+        options.liquidglass.grazing_reflection = Some(GlassEffectOptions { enabled: false, amount: 0 });
+        options.liquidglass.inner_shadow.enabled = false;
+        options.liquidglass.bevel_caustic.enabled = false;
+        options.liquidglass.bevel_glint.enabled = false;
+        options.liquidglass.rim_seam.enabled = false;
         let neutral = render(&mut gpu, &gray, options);
         let chromatic = render(&mut gpu, &contrast, options);
         for y in 24..42 {
@@ -487,7 +487,7 @@ fn bright_fringe_is_local_and_neutral_on_flat_backdrops() {
 }
 
 #[test]
-fn ios27_prism_has_a_clearer_spectral_fringe_than_droplet() {
+fn liquidglass_prism_has_a_clearer_spectral_fringe_than_droplet() {
     let mut gpu = Fixture::new([W, H]);
     let wall: Vec<_> = (0..W * H).flat_map(|i| {
         let (x, y) = (i % W, i / W);
@@ -495,26 +495,26 @@ fn ios27_prism_has_a_clearer_spectral_fringe_than_droplet() {
         [value, value, value, 255]
     }).collect();
     let peak = |gpu: &mut Fixture, preset| {
-        let options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ios27_preset: Some(preset), ..Default::default() };
-        let frame = gpu.render(&wall, 1.0, options, |c| paint_shell(c, PANEL, 0.0, ShellMaterial::Ios27Glass));
+        let options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(preset), ..Default::default() };
+        let frame = gpu.render(&wall, 1.0, options, |c| paint_shell(c, PANEL, 0.0, ShellMaterial::LiquidGlass));
         (24..37).flat_map(|y| (130..660).map(move |x| (x, y)))
             .map(|(x, y)| {
                 let p = pixel(&frame, x, y);
                 p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])
             }).max().unwrap()
     };
-    let droplet = peak(&mut gpu, Ios27GlassPreset::Droplet);
-    let prism = peak(&mut gpu, Ios27GlassPreset::Prism);
+    let droplet = peak(&mut gpu, LiquidGlassPreset::Droplet);
+    let prism = peak(&mut gpu, LiquidGlassPreset::Prism);
     assert!(prism >= 32 && prism >= droplet + 13, "droplet {droplet}, prism {prism}");
 }
 
 #[test]
-fn ios27_chromatic_scattering_preserves_vivid_color_and_stays_neutral_on_gray() {
+fn liquidglass_chromatic_scattering_preserves_vivid_color_and_stays_neutral_on_gray() {
     let mut gpu = Fixture::new([W, H]);
-    let draw = |c: &Canvas| paint_shell(c, PANEL, 0.0, ShellMaterial::Ios27Glass);
-    for preset in [Ios27GlassPreset::Clear, Ios27GlassPreset::Frost, Ios27GlassPreset::Adaptive] {
+    let draw = |c: &Canvas| paint_shell(c, PANEL, 0.0, ShellMaterial::LiquidGlass);
+    for preset in [LiquidGlassPreset::Clear, LiquidGlassPreset::Frost, LiquidGlassPreset::Adaptive] {
         let options = LiquidShellOptions {
-            style: LiquidGlassStyle::Ios27, ios27_preset: Some(preset), ..Default::default()
+            style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(preset), ..Default::default()
         };
         for level in [0u8, 128, 255] {
             let neutral = [level, level, level, 255].repeat((W * H) as usize);
@@ -525,7 +525,7 @@ fn ios27_chromatic_scattering_preserves_vivid_color_and_stays_neutral_on_gray() 
     }
 
     let frost = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27, ios27_preset: Some(Ios27GlassPreset::Frost), ..Default::default()
+        style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(LiquidGlassPreset::Frost), ..Default::default()
     };
     let cobalt = [238u8, 96, 38, 255].repeat((W * H) as usize);
     let coral = [42u8, 108, 240, 255].repeat((W * H) as usize);
@@ -542,7 +542,7 @@ fn ios27_chromatic_scattering_preserves_vivid_color_and_stays_neutral_on_gray() 
 }
 
 #[test]
-fn ios27_linear_blur_preserves_luminous_highlight_energy_and_color() {
+fn liquidglass_linear_blur_preserves_luminous_highlight_energy_and_color() {
     let mut gpu = Fixture::new([W, H]);
     let wall: Vec<_> = (0..W * H).flat_map(|i| {
         let (x, y) = (i % W, i / W);
@@ -553,9 +553,9 @@ fn ios27_linear_blur_preserves_luminous_highlight_energy_and_color() {
         }
     }).collect();
     let frost = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27, ios27_preset: Some(Ios27GlassPreset::Frost), ..Default::default()
+        style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(LiquidGlassPreset::Frost), ..Default::default()
     };
-    let frame = gpu.render(&wall, 1.0, frost, |c| paint_shell(c, PANEL, 0.0, ShellMaterial::Ios27Glass));
+    let frame = gpu.render(&wall, 1.0, frost, |c| paint_shell(c, PANEL, 0.0, ShellMaterial::LiquidGlass));
     let p = pixel(&frame, 400, 235);
     // 25%-area bright cyan tiles on dark backdrop: sRGB average is only ~78, whereas
     // linear-light Kawase + chromatic scattering preserves luminous energy (~120) and hue.
@@ -563,16 +563,16 @@ fn ios27_linear_blur_preserves_luminous_highlight_energy_and_color() {
 }
 
 #[test]
-fn ios27_grazing_reflection_keeps_white_paper_strokes_crisp_while_bleeding_color() {
+fn liquidglass_grazing_reflection_keeps_white_paper_strokes_crisp_while_bleeding_color() {
     let mut gpu = Fixture::new([W, H]);
     let capsule = Rect::from_xywh(140.0, 24.0, 320.0, 36.0);
     let draw = |c: &Canvas| {
         crate::design::context::UiCtx::current().in_region(GlassRegion::MainCapsule).scope(|| {
-            surface::draw_rounded_panel_shell(c, capsule, 18.0, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            surface::draw_rounded_panel_shell(c, capsule, 18.0, 0.0, 0.0, ShellMaterial::LiquidGlass);
         });
     };
     let options = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27, ios27_preset: Some(Ios27GlassPreset::DeepRim), ..Default::default()
+        style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(LiquidGlassPreset::DeepRim), ..Default::default()
     };
     // White paper with a crisp dark horizontal ink bar near the bottom lip of the capsule.
     let paper: Vec<_> = (0..W * H).flat_map(|i| {
@@ -596,13 +596,13 @@ fn pixel(frame: &[u8], x: u32, y: u32) -> &[u8] {
 
 fn render_panel(fixture: &mut Fixture, wallpaper: &[u8], enhanced: bool, draw: impl FnOnce(&Canvas)) -> Vec<u8> {
     fixture.render(wallpaper, 1.0, LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27,
+        style: LiquidGlassStyle::LiquidGlass,
         blur: GlassEffectOptions { enabled: false, amount: 0 },
         text_contrast: enhanced,
         ..Default::default()
     }, |canvas| {
         let path = crate::graphics::shape::outline(PANEL, 26.0);
-        surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::Ios27Glass);
+        surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::LiquidGlass);
         draw(canvas);
     })
 }
@@ -636,13 +636,13 @@ fn detail(frame: &[u8], x: u32, y: u32, w: u32, h: u32) -> f64 {
 }
 
 #[test]
-fn ios27_panel_blur_subdues_fine_detail_at_low_strength() {
+fn liquidglass_panel_blur_subdues_fine_detail_at_low_strength() {
     let mut gpu = Fixture::new([W, H]);
     let wall = texture_wall();
-    let draw = |canvas: &Canvas| paint_shell(canvas, PANEL, 0.0, ShellMaterial::Ios27Glass);
+    let draw = |canvas: &Canvas| paint_shell(canvas, PANEL, 0.0, ShellMaterial::LiquidGlass);
     let contrast = [0, 5, 16, 32].map(|amount| {
         let mut options = clear_optics();
-        options.ios27.blur = Some(GlassEffectOptions { enabled: true, amount });
+        options.liquidglass.blur = Some(GlassEffectOptions { enabled: true, amount });
         let frame = gpu.render(&wall, 1.0, options, draw);
         if amount == 0 {
             assert_eq!(pixel(&frame, 405, 199), pixel(&wall, 405, 199));
@@ -687,39 +687,39 @@ fn adaptive_popups_and_controls_blur_while_static_cards_retain_wallpaper_detail(
 }
 
 #[test]
-fn ios27_inner_frame_blur_can_be_adjusted_without_changing_the_shell_or_controls() {
+fn liquidglass_inner_frame_blur_can_be_adjusted_without_changing_the_shell_or_controls() {
     use crate::design::context::{PluginSlot, Region, UiCtx};
     let mut fixture = Fixture::new([W, H]);
     let wall = texture_wall();
     let mut options = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27, text_contrast: false, ..Default::default()
+        style: LiquidGlassStyle::LiquidGlass, text_contrast: false, ..Default::default()
     };
     options.blur.enabled = false;
-    options.ios27_appearance.inner_veil.enabled = false;
-    options.ios27_appearance.inner_crest.enabled = false;
+    options.liquidglass_appearance.inner_veil.enabled = false;
+    options.liquidglass_appearance.inner_crest.enabled = false;
     let draw = |canvas: &Canvas| {
         UiCtx::current().in_region(Region::TaskbarPopup).in_slot(PluginSlot::DetailCard).scope(|| {
             let path = crate::graphics::shape::outline(PANEL, 26.0);
-            surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::LiquidGlass);
             theme::draw_surface(canvas, GROUP, 16.0, SurfaceRole::NestedCard);
             let viewport = Rect::from_xywh(61.0, 111.0, 310.0, 214.0);
             canvas.save();
             canvas.clip_rect(viewport, ClipOp::Intersect, false);
             {
-                let _mask_clip = ios27::clip_rect(canvas, viewport, ClipOp::Intersect, false);
+                let _mask_clip = liquidglass::clip_rect(canvas, viewport, ClipOp::Intersect, false);
                 theme::draw_surface(canvas, NESTED, 12.0, SurfaceRole::GroupCard);
             }
             canvas.restore();
             theme::draw_surface(canvas, POPUP, 15.0, SurfaceRole::Popup);
         });
     };
-    options.ios27_appearance.inner_blur.amount = 100;
+    options.liquidglass_appearance.inner_blur.amount = 100;
     let strong = fixture.render(&wall, 1.0, options, draw);
     let mask = read_back(&fixture.device, &fixture.context, &fixture.frame.mask);
     assert_eq!(&pixel(&mask, 218, 249)[..2], &[255, 0]);
     assert_eq!(&pixel(&mask, 490, 258)[..2], &[0, 255]);
     assert_eq!(&pixel(&mask, 70, 93)[..2], &[0, 0]);
-    options.ios27_appearance.inner_blur.enabled = false;
+    options.liquidglass_appearance.inner_blur.enabled = false;
     let off = fixture.render(&wall, 1.0, options, draw);
     assert!(detail(&strong, 180, 245, 62, 23) < detail(&off, 180, 245, 62, 23) * 0.28);
     for (x, y) in [(101, 93), (478, 279), (450, 92)] {
@@ -728,21 +728,21 @@ fn ios27_inner_frame_blur_can_be_adjusted_without_changing_the_shell_or_controls
 }
 
 #[test]
-fn ios27_quota_selector_highlight_follows_its_actual_four_corners() {
+fn liquidglass_quota_selector_highlight_follows_its_actual_four_corners() {
     let mut fixture = Fixture::new([W, H]);
     let wall = [32, 32, 32, 255].repeat((W * H) as usize);
     let bounds = Rect::from_xywh(100.0, 80.0, 320.0, 104.0);
     let shape = crate::graphics::shape::outline(bounds, ShellProfile::QUOTA_SELECTOR_RADIUS);
-    let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ..Default::default() };
+    let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, ..Default::default() };
     options.blur.enabled = false;
-    options.ios27.reflection.enabled = false;
-    options.ios27.outline.amount = 100;
-    options.ios27.inner_shadow.enabled = false;
-    options.ios27.rim_seam.enabled = false;
-    options.ios27.bevel_caustic.enabled = false;
+    options.liquidglass.reflection.enabled = false;
+    options.liquidglass.outline.amount = 100;
+    options.liquidglass.inner_shadow.enabled = false;
+    options.liquidglass.rim_seam.enabled = false;
+    options.liquidglass.bevel_caustic.enabled = false;
     let mut render = |profile| fixture.render(&wall, 1.0, options, |canvas| {
         backdrop::with_shell_profile(profile, || {
-            surface::draw_panel_shell(canvas, &shape, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            surface::draw_panel_shell(canvas, &shape, 0.0, 0.0, ShellMaterial::LiquidGlass);
         });
     });
     let inferred = render(ShellProfile::Clear);
@@ -769,23 +769,23 @@ fn ios27_quota_selector_highlight_follows_its_actual_four_corners() {
 }
 
 #[test]
-fn ios27_floating_override_applies_only_to_the_floating_shell() {
+fn liquidglass_floating_override_applies_only_to_the_floating_shell() {
     use crate::design::context::{Region, UiCtx};
     let mut fixture = Fixture::new([W, H]);
     let wall = texture_wall();
-    let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ..Default::default() };
+    let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, ..Default::default() };
     options.blur.enabled = false;
     let draw = |canvas: &Canvas| {
         for (x, region) in [(40.0, Region::TaskbarCapsule), (440.0, Region::TaskbarPopup)] {
             UiCtx::current().in_region(region).scope(|| {
                 let rect = Rect::from_xywh(x, 95.0, 312.0, 152.0);
                 let shell = crate::graphics::shape::outline(rect, 23.0);
-                surface::draw_panel_shell(canvas, &shell, 0.0, 0.0, ShellMaterial::Ios27Glass);
+                surface::draw_panel_shell(canvas, &shell, 0.0, 0.0, ShellMaterial::LiquidGlass);
             });
         }
     };
     let inherited = fixture.render(&wall, 1.0, options, draw);
-    options.ios27_appearance.floating_blur = GlassEffectOptions { enabled: true, amount: 100 };
+    options.liquidglass_appearance.floating_blur = GlassEffectOptions { enabled: true, amount: 100 };
     let independent = fixture.render(&wall, 1.0, options, draw);
     assert_eq!(detail(&inherited, 111, 144, 86, 27), detail(&independent, 111, 144, 86, 27));
     assert!(detail(&independent, 511, 144, 86, 27) < detail(&inherited, 511, 144, 86, 27) * 0.3);
@@ -852,7 +852,7 @@ fn labels_leave_the_clear_glass_mask_unchanged() {
 }
 
 #[test]
-fn idle_ios27_buttons_use_the_shared_mask_until_interaction() {
+fn idle_liquidglass_buttons_use_the_shared_mask_until_interaction() {
     let mut fixture = Fixture::new([W, H]);
     let wall = texture_wall();
     let mut controls = Controls::default();
@@ -862,7 +862,7 @@ fn idle_ios27_buttons_use_the_shared_mask_until_interaction() {
             controls.button_with(canvas, 0, BUTTON, 23.0, ButtonStyle::themed(ButtonRole::Glass),
                 hover, true, |_, _| {});
         });
-        assert_eq!(fixture.frame.ios27_controls.is_empty(), !hover);
+        assert_eq!(fixture.frame.liquidglass_controls.is_empty(), !hover);
         if !hover {
             let mask = read_back(&fixture.device, &fixture.context, &fixture.frame.mask);
             assert!(pixel(&mask, 560, 140)[1] > 240, "the idle button lost its local blur");
@@ -879,14 +879,14 @@ fn popup_matte_follows_nested_frozen_pages_scroll_clips_and_alpha() {
         let first = freeze_page(bounds, LayerKind::ExpandedPanel, |c| {
             let viewport = Rect::from_xywh(115.0, 125.0, 193.0, 105.0);
             c.clip_rect(viewport, ClipOp::Intersect, false);
-            let _clip = ios27::clip_rect(c, viewport, ClipOp::Intersect, false);
+            let _clip = liquidglass::clip_rect(c, viewport, ClipOp::Intersect, false);
             let popup = Rect::from_xywh(100.0, 100.0, 280.0, 145.0);
             theme::draw_surface(c, popup, 10.0, SurfaceRole::Popup);
         }).unwrap();
         let combined = freeze_page(PANEL, LayerKind::ExpandedPanel, |c| {
             let cut = Rect::from_xywh(269.5, 140.0, 34.0, 170.0);
             c.clip_rect(cut, ClipOp::Difference, true);
-            let _clip = ios27::clip_rect(c, cut, ClipOp::Difference, true);
+            let _clip = liquidglass::clip_rect(c, cut, ClipOp::Difference, true);
             first.draw(c, (55.0, 11.0), InkFrame { opacity: 0.5, blur: 1.0, scale: 1.06 });
         }).unwrap();
         canvas.scale((1.25, 1.25));
@@ -913,7 +913,7 @@ fn moving_shell_clears_its_previous_mask_bounds() {
         (Rect::from_xywh(536.5, 164.5, 188.0, 94.0), 0, 255),
     ] {
         fixture.render(&wall, 1.0, options, |canvas| {
-            paint_shell(canvas, bounds, 0.0, ShellMaterial::Ios27Glass);
+            paint_shell(canvas, bounds, 0.0, ShellMaterial::LiquidGlass);
         });
         let mask = read_back(&fixture.device, &fixture.context, &fixture.frame.mask);
         assert_eq!(pixel(&mask, 210, 174)[3], old_alpha);
@@ -930,44 +930,44 @@ fn central_lensing_bevel_and_reflection_are_independent_of_blur() {
     let off = GlassEffectOptions { enabled: false, amount: 0 };
     let max = GlassEffectOptions { enabled: true, amount: 100 };
     let mut options = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27, blur: off, refraction: off, dispersion: off,
+        style: LiquidGlassStyle::LiquidGlass, blur: off, refraction: off, dispersion: off,
         ..Default::default()
     };
-    options.ios27.center_lens = off;
-    options.ios27.bevel_width = off;
-    options.ios27.reflection = off;
+    options.liquidglass.center_lens = off;
+    options.liquidglass.bevel_width = off;
+    options.liquidglass.reflection = off;
     let mut render = |opts| fixture.render(&wall, 1.0, opts, |canvas| {
         let path = crate::graphics::shape::outline(PANEL, 26.0);
-        surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::Ios27Glass);
+        surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::LiquidGlass);
     });
     let direct = render(options);
     for x in 121..370 {
         assert_eq!(pixel(&direct, x, 153), pixel(&wall, x, 153));
     }
-    options.ios27.center_lens = max;
+    options.liquidglass.center_lens = max;
     let lens = render(options);
     assert!((121..370).filter(|&x| pixel(&lens, x, 153) != pixel(&direct, x, 153)).count() > 80);
     assert!(detail(&lens, 131, 143, 108, 20) >= detail(&direct, 131, 143, 108, 20) * 0.45);
-    options.ios27.center_lens = off;
+    options.liquidglass.center_lens = off;
     options.refraction = max;
-    options.ios27.bevel_width = GlassEffectOptions { enabled: true, amount: 0 };
+    options.liquidglass.bevel_width = GlassEffectOptions { enabled: true, amount: 0 };
     let narrow = render(options);
-    options.ios27.bevel_width = max;
+    options.liquidglass.bevel_width = max;
     let wide = render(options);
     assert_eq!(pixel(&narrow, 180, 31), pixel(&wall, 180, 31));
     let displaced = (27..37).flat_map(|y| (160..236).map(move |x| (x, y)))
         .filter(|&(x, y)| pixel(&wide, x, y) != pixel(&narrow, x, y)).count();
     assert!(displaced > 50, "bevel width only changed {displaced} rim pixels");
-    options.ios27.reflection = max;
+    options.liquidglass.reflection = max;
     let soft = render(options);
-    options.ios27.reflection_softness = off;
+    options.liquidglass.reflection_softness = off;
     let sharp = render(options);
     assert!((64..720).filter(|&x| pixel(&soft, x, 25) != pixel(&sharp, x, 25)).count() > 15);
     assert_eq!(pixel(&wide, 180, 153), pixel(&soft, 180, 153));
 }
 
 #[test]
-fn ios27_maximum_refraction_folds_the_backdrop_inside_the_bevel() {
+fn liquidglass_maximum_refraction_folds_the_backdrop_inside_the_bevel() {
     let mut fixture = Fixture::new([W, H]);
     let wall: Vec<_> = (0..W * H).flat_map(|i| {
         let v = (i / W * 4).min(255) as u8;
@@ -975,12 +975,12 @@ fn ios27_maximum_refraction_folds_the_backdrop_inside_the_bevel() {
     }).collect();
     let mut options = clear_optics();
     options.refraction = GlassEffectOptions { enabled: true, amount: 100 };
-    options.ios27.bevel_width.amount = 100;
+    options.liquidglass.bevel_width.amount = 100;
     for curve in [0, 50, 100] {
-        options.ios27.bevel_curve.amount = curve;
+        options.liquidglass.bevel_curve.amount = curve;
         let frame = fixture.render(&wall, 1.0, options, |canvas| {
             surface::draw_panel_shell(
-                canvas, &crate::graphics::shape::outline(PANEL, 26.0), 0.0, 0.0, ShellMaterial::Ios27Glass,
+                canvas, &crate::graphics::shape::outline(PANEL, 26.0), 0.0, 0.0, ShellMaterial::LiquidGlass,
             );
         });
         let shift = |y| i16::from(pixel(&frame, 400, y)[0]) - i16::from(pixel(&wall, 400, y)[0]);
@@ -992,7 +992,7 @@ fn ios27_maximum_refraction_folds_the_backdrop_inside_the_bevel() {
 }
 
 #[test]
-fn ios27_dispersion_separates_real_backdrop_colors_across_an_adjustable_bevel_band() {
+fn liquidglass_dispersion_separates_real_backdrop_colors_across_an_adjustable_bevel_band() {
     let mut fixture = Fixture::new([W, H]);
     let contrast: Vec<_> = (0..W * H).flat_map(|i| {
         let v = if (i % W + 2 * (i / W)) % 31 < 15 { 19 } else { 239 };
@@ -1002,29 +1002,29 @@ fn ios27_dispersion_separates_real_backdrop_colors_across_an_adjustable_bevel_ba
     let mut options = clear_optics();
     options.refraction = GlassEffectOptions { enabled: true, amount: 100 };
     options.dispersion.amount = 100;
-    options.ios27.bevel_width.amount = 100;
-    options.ios27.bevel_curve.amount = 100;
-    options.ios27.dispersion_width.amount = 100;
+    options.liquidglass.bevel_width.amount = 100;
+    options.liquidglass.bevel_curve.amount = 100;
+    options.liquidglass.dispersion_width.amount = 100;
 
     let capsule = Rect::from_xywh(260.0, PANEL.top, 280.0, 36.0);
     for (bounds, radius) in [(PANEL, 26.0), (capsule, 18.0)] {
         let draw = |canvas: &Canvas| {
             surface::draw_panel_shell(
-                canvas, &crate::graphics::shape::outline(bounds, radius), 0.0, 0.0, ShellMaterial::Ios27Glass,
+                canvas, &crate::graphics::shape::outline(bounds, radius), 0.0, 0.0, ShellMaterial::LiquidGlass,
             );
             let mut ink = Paint::default();
             ink.set_color(Color::from_rgb(87, 209, 142));
             canvas.draw_rect(Rect::from_xywh(425.0, 30.0, 21.0, 6.0), &ink);
         };
         options.dispersion.enabled = true;
-        options.ios27.dispersion_width.enabled = true;
+        options.liquidglass.dispersion_width.enabled = true;
         let wide = fixture.render(&contrast, 1.0, options, draw);
-        options.ios27.dispersion_width.enabled = false;
+        options.liquidglass.dispersion_width.enabled = false;
         let narrow = fixture.render(&contrast, 1.0, options, draw);
         options.dispersion.enabled = false;
         let off = fixture.render(&contrast, 1.0, options, draw);
         options.dispersion.enabled = true;
-        options.ios27.dispersion_width.enabled = true;
+        options.liquidglass.dispersion_width.enabled = true;
         let neutral = fixture.render(&flat, 1.0, options, draw);
         let split = |frame: &[u8], y| {
             (360..420).map(|x| {
@@ -1045,13 +1045,13 @@ fn ios27_dispersion_separates_real_backdrop_colors_across_an_adjustable_bevel_ba
 }
 
 #[test]
-fn ios27_background_dim_and_lift_affect_only_the_sampled_glass() {
+fn liquidglass_background_dim_and_lift_affect_only_the_sampled_glass() {
     let mut fixture = Fixture::new([W, H]);
     let wall = [60, 120, 240, 255].repeat((W * H) as usize);
-    let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ..Default::default() };
+    let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, ..Default::default() };
     let mut render = |options| fixture.render(&wall, 1.0, options, |canvas| {
         let shell = crate::graphics::shape::outline(PANEL, 26.0);
-        surface::draw_panel_shell(canvas, &shell, 0.0, 0.0, ShellMaterial::Ios27Glass);
+        surface::draw_panel_shell(canvas, &shell, 0.0, 0.0, ShellMaterial::LiquidGlass);
         let mut ink = Paint::default();
         ink.set_color(Color::WHITE);
         canvas.draw_rect(Rect::from_xywh(210.0, 192.0, 25.0, 16.0), &ink);
@@ -1059,16 +1059,16 @@ fn ios27_background_dim_and_lift_affect_only_the_sampled_glass() {
 
     let clear = render(options);
     assert_eq!(pixel(&clear, 360, 200), &[60, 120, 240, 255]);
-    options.ios27.background_dim.amount = 40;
+    options.liquidglass.background_dim.amount = 40;
     let dimmed = render(options);
     assert_eq!(pixel(&dimmed, 360, 200), &[36, 72, 144, 255]);
     assert_eq!(pixel(&dimmed, 220, 200), pixel(&clear, 220, 200));
     assert_eq!(pixel(&dimmed, 220, 200), &[255; 4]);
     assert_eq!(pixel(&dimmed, 15, 200), pixel(&clear, 15, 200));
 
-    options.ios27.background_dim.enabled = false;
+    options.liquidglass.background_dim.enabled = false;
     assert!(render(options) == clear, "disabled dimming must restore the clear backdrop");
-    options.ios27.background_lift.amount = 40;
+    options.liquidglass.background_lift.amount = 40;
     let lifted = render(options);
     let center = pixel(&lifted, 360, 200);
     assert!(center.iter().zip([95, 144, 243, 255]).all(|(actual, want)| actual.abs_diff(want) <= 1));
@@ -1077,40 +1077,40 @@ fn ios27_background_dim_and_lift_affect_only_the_sampled_glass() {
 }
 
 #[test]
-fn ios27_face_and_inner_highlight_follow_glass_geometry() {
+fn liquidglass_face_and_inner_highlight_follow_glass_geometry() {
     let mut fixture = Fixture::new([W, H]);
     let wall = [64, 64, 64, 255].repeat((W * H) as usize);
-    let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ..Default::default() };
+    let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, ..Default::default() };
     let mut render = |options| fixture.render(&wall, 1.0, options, |canvas| {
         surface::draw_panel_shell(
-            canvas, &crate::graphics::shape::outline(PANEL, 26.0), 0.0, 0.0, ShellMaterial::Ios27Glass,
+            canvas, &crate::graphics::shape::outline(PANEL, 26.0), 0.0, 0.0, ShellMaterial::LiquidGlass,
         );
     });
-    options.ios27.reflection.enabled = false;
-    options.ios27.outline.enabled = false;
+    options.liquidglass.reflection.enabled = false;
+    options.liquidglass.outline.enabled = false;
     let clear = render(options);
 
-    options.ios27.face_sheen.amount = 100;
+    options.liquidglass.face_sheen.amount = 100;
     let lit = render(options);
     assert!(pixel(&lit, 400, 128)[0] > pixel(&clear, 400, 128)[0] + 32);
     assert_eq!(pixel(&lit, 400, 372), pixel(&clear, 400, 372));
 
-    options.ios27.face_sheen.enabled = false;
-    options.ios27.bevel_glint.amount = 100;
+    options.liquidglass.face_sheen.enabled = false;
+    options.liquidglass.bevel_glint.amount = 100;
     let bevel = render(options);
     assert!(pixel(&bevel, 400, 445)[0] > pixel(&clear, 400, 445)[0] + 25);
     assert!(pixel(&bevel, 400, 445)[0] > pixel(&bevel, 400, 24)[0] + 20);
     assert_eq!(pixel(&bevel, 400, 420), pixel(&clear, 400, 420));
     assert_eq!(pixel(&bevel, 400, 454), &[0; 4]);
 
-    options.ios27.bevel_glint.enabled = false;
-    options.ios27.diffusion.amount = 100;
+    options.liquidglass.bevel_glint.enabled = false;
+    options.liquidglass.diffusion.amount = 100;
     let diffuse = render(options);
     assert!(pixel(&diffuse, 400, 350)[0] > 76);
 }
 
 #[test]
-fn ios27_presets_separate_clear_and_frost_without_casting_neutral_surfaces() {
+fn liquidglass_presets_separate_clear_and_frost_without_casting_neutral_surfaces() {
     let mut fixture = Fixture::new([W, H]);
     let wall: Vec<_> = (0..W * H).flat_map(|i| {
         let v = if (i % W / 12) % 2 == 0 { 26 } else { 226 };
@@ -1119,29 +1119,29 @@ fn ios27_presets_separate_clear_and_frost_without_casting_neutral_surfaces() {
     let neutral = [126, 126, 126, 255].repeat((W * H) as usize);
     let measure = |preset| {
         let options = LiquidShellOptions {
-            style: LiquidGlassStyle::Ios27, ios27_preset: Some(preset), ..Default::default()
+            style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(preset), ..Default::default()
         };
         let draw = |canvas: &Canvas| surface::draw_panel_shell(
-            canvas, &crate::graphics::shape::outline(PANEL, 26.0), 0.0, 0.0, ShellMaterial::Ios27Glass,
+            canvas, &crate::graphics::shape::outline(PANEL, 26.0), 0.0, 0.0, ShellMaterial::LiquidGlass,
         );
         let solid = fixture.render(&neutral, 1.0, options, draw);
         assert!(solid.chunks_exact(4).all(|p| p[0].abs_diff(p[2]) <= 1));
         let frame = fixture.render(&wall, 1.0, options, draw);
         detail(&frame, 325, 204, 120, 86)
     };
-    let [clear, frost, adaptive] = [Ios27GlassPreset::Clear, Ios27GlassPreset::Frost, Ios27GlassPreset::Adaptive].map(measure);
+    let [clear, frost, adaptive] = [LiquidGlassPreset::Clear, LiquidGlassPreset::Frost, LiquidGlassPreset::Adaptive].map(measure);
     assert!(clear > adaptive * 1.25 && adaptive > frost + 3.0, "{clear} / {adaptive} / {frost}");
 }
 
 #[test]
-fn ios27_adaptive_preset_changes_the_local_glass_and_leaves_foreground_ink_fixed() {
+fn liquidglass_adaptive_preset_changes_the_local_glass_and_leaves_foreground_ink_fixed() {
     let mut fixture = Fixture::new([W, H]);
     let options = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27, ios27_preset: Some(Ios27GlassPreset::Adaptive), ..Default::default()
+        style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(LiquidGlassPreset::Adaptive), ..Default::default()
     };
     let mut no_adaptation = options;
-    no_adaptation.customize_ios27();
-    no_adaptation.ios27.face_adaptation.enabled = false;
+    no_adaptation.customize_liquidglass();
+    no_adaptation.liquidglass.face_adaptation.enabled = false;
     let sample_wall = |left| -> Vec<u8> {
         (0..W * H).flat_map(|i| {
             let v = if i % W < W / 2 { left } else { 183 };
@@ -1150,7 +1150,7 @@ fn ios27_adaptive_preset_changes_the_local_glass_and_leaves_foreground_ink_fixed
     };
     let draw = |canvas: &Canvas| {
         surface::draw_panel_shell(
-            canvas, &crate::graphics::shape::outline(PANEL, 26.0), 0.0, 0.0, ShellMaterial::Ios27Glass,
+            canvas, &crate::graphics::shape::outline(PANEL, 26.0), 0.0, 0.0, ShellMaterial::LiquidGlass,
         );
         let mut ink = Paint::default();
         ink.set_color(Color::from_rgb(104, 232, 174));
@@ -1175,24 +1175,24 @@ fn ios27_adaptive_preset_changes_the_local_glass_and_leaves_foreground_ink_fixed
 }
 
 #[test]
-fn ios27_outline_keeps_the_shell_edge_clear() {
+fn liquidglass_outline_keeps_the_shell_edge_clear() {
     let mut fixture = Fixture::new([W, H]);
-    let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ..Default::default() };
-    options.ios27.reflection.enabled = false;
-    let highlight = options.ios27.outline;
-    options.ios27.outer_shadow.enabled = false;
-    options.ios27.contact_shadow.enabled = false;
-    options.ios27.inner_shadow.enabled = false;
-    options.ios27.rim_seam.enabled = false;
+    let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, ..Default::default() };
+    options.liquidglass.reflection.enabled = false;
+    let highlight = options.liquidglass.outline;
+    options.liquidglass.outer_shadow.enabled = false;
+    options.liquidglass.contact_shadow.enabled = false;
+    options.liquidglass.inner_shadow.enabled = false;
+    options.liquidglass.rim_seam.enabled = false;
     for level in [0u8, 255] {
         let wall = [level, level, level, 255].repeat((W * H) as usize);
         let mut render = |options| fixture.render(&wall, 1.0, options, |canvas| {
             let path = crate::graphics::shape::outline(PANEL, 26.0);
-            surface::draw_panel_shell(canvas, &path, 1.0, 0.085, ShellMaterial::Ios27Glass);
+            surface::draw_panel_shell(canvas, &path, 1.0, 0.085, ShellMaterial::LiquidGlass);
         });
-        options.ios27.outline.enabled = false;
+        options.liquidglass.outline.enabled = false;
         let clear = render(options);
-        options.ios27.outline = highlight;
+        options.liquidglass.outline = highlight;
         let defined = render(options);
         if level == 0 {
             assert!((24..28).any(|y| pixel(&defined, 418, y)[1] >= pixel(&clear, 418, y)[1] + 17));
@@ -1207,17 +1207,17 @@ fn ios27_outline_keeps_the_shell_edge_clear() {
 }
 
 #[test]
-fn ios27_adaptive_veil_is_independent_of_popup_blur() {
+fn liquidglass_adaptive_veil_is_independent_of_popup_blur() {
     let mut fixture = Fixture::new([W, H]);
     let wall = [220, 220, 220, 255].repeat((W * H) as usize);
-    let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ..Default::default() };
+    let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, ..Default::default() };
     let mut render = |opts| fixture.render(&wall, 1.0, opts, |canvas| {
         let path = crate::graphics::shape::outline(PANEL, 26.0);
-        surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::Ios27Glass);
+        surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::LiquidGlass);
         optical_surfaces(canvas);
     });
     let adaptive = render(options);
-    options.ios27.adaptive_veil.enabled = false;
+    options.liquidglass.adaptive_veil.enabled = false;
     let bare = render(options);
     assert!(pixel(&adaptive, 520, 270)[1] >= pixel(&bare, 520, 270)[1] + 3);
     assert!(pixel(&adaptive, 540, 136)[1] >= pixel(&bare, 540, 136)[1] + 3);
@@ -1231,12 +1231,12 @@ fn real_capsule_keeps_its_readout_during_a_wallpaper_sweep() -> io::Result<()> {
     use std::{fs, time::{SystemTime, UNIX_EPOCH}};
     const CAP_W: u32 = 372;
     const CAP_H: u32 = 86;
-    let opt = LiquidShellOptions { style: LiquidGlassStyle::Ios27, text_contrast: false, ..Default::default() };
+    let opt = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, text_contrast: false, ..Default::default() };
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let profile = std::env::temp_dir().join(format!("ciallo-ios27-sweep-{}-{stamp}", std::process::id()));
+    let profile = std::env::temp_dir().join(format!("ciallo-liquidglass-sweep-{}-{stamp}", std::process::id()));
     fs::create_dir(&profile)?;
     let mut app = AppHost::with_store(false, ConfigStore::load_from(DataPaths::for_program(profile.clone(), Some(profile))));
-    app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+    app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
     app.store.cfg.liquid_shell = opt;
     app.quota.seed_monitor_preview();
     app.store.cfg.tasklet_quota_agents = vec!["codex".into()];
@@ -1270,7 +1270,7 @@ fn real_capsule_keeps_its_readout_during_a_wallpaper_sweep() -> io::Result<()> {
     let content = Rect::new(readout.left + 2.0, readout.center_y() - 10.0, readout.left + 52.0, readout.center_y() + 10.0);
     let base_composited = crop(&base, content);
     let baseline_ink = crop(&foreground, content);
-    let out = std::env::var_os("CIALLO_IOS27_SWEEP").map(std::path::PathBuf::from);
+    let out = std::env::var_os("CIALLO_LIQUIDGLASS_SWEEP").map(std::path::PathBuf::from);
     if let Some(directory) = &out { fs::create_dir_all(directory)?; }
     let digits = Rect::new(readout.left + 28.0, content.top, content.right, content.bottom);
     let icon_ink = crop(&foreground, Rect::new(content.left, content.top, digits.left, content.bottom));
@@ -1310,7 +1310,7 @@ fn export_optics_preview_when_requested() -> io::Result<()> {
     use crate::assets::AssetLibrary;
     use crate::design::{context::{Region, UiCtx}, text::{TextInk, TextScale}};
     use std::fs;
-    let Some(out) = std::env::var_os("CIALLO_IOS27_PREVIEW").map(std::path::PathBuf::from) else { return Ok(()); };
+    let Some(out) = std::env::var_os("CIALLO_LIQUIDGLASS_PREVIEW").map(std::path::PathBuf::from) else { return Ok(()); };
     fs::create_dir_all(&out)?;
     let assets = AssetLibrary::load();
     let mut fixture = Fixture::new([W, H]);
@@ -1321,7 +1321,7 @@ fn export_optics_preview_when_requested() -> io::Result<()> {
             fonts.draw_text(canvas, content, x, y, 230.0, &ctx.text(scale, TextInk::Role(role)));
         };
         let path = crate::graphics::shape::outline(PANEL, 26.0);
-        surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::Ios27Glass);
+        surface::draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::LiquidGlass);
         title("自适应玻璃", 64.0, 48.0, TextScale::Title, TextRole::Primary);
         title("外壳直接透出桌面", 64.0, 80.0, TextScale::Label, TextRole::Secondary);
         theme::draw_surface(canvas, GROUP, 16.0, SurfaceRole::GroupCard);
@@ -1351,15 +1351,15 @@ fn export_optics_preview_when_requested() -> io::Result<()> {
     for (name, level) in [("fixture-light.png", 255u8), ("fixture-dark.png", 0u8)] {
         let mut wallpaper = [level, level, level, 255].repeat((W * H) as usize);
         let frame = fixture.render(&wallpaper, 1.0, LiquidShellOptions {
-            style: LiquidGlassStyle::Ios27, text_contrast: false, ..Default::default()
+            style: LiquidGlassStyle::LiquidGlass, text_contrast: false, ..Default::default()
         }, design);
         fs::write(out.join(name), encode_preview(W, H, &mut wallpaper, &frame)?.as_bytes())?;
     }
 
     for (name, center_amount) in [("optics-flat.png", 0), ("optics-lens.png", 100)] {
-        let mut opts = LiquidShellOptions { style: LiquidGlassStyle::Ios27, text_contrast: false, ..Default::default() };
+        let mut opts = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, text_contrast: false, ..Default::default() };
         opts.blur.enabled = false;
-        opts.ios27.center_lens.amount = center_amount;
+        opts.liquidglass.center_lens.amount = center_amount;
         let mut wallpaper: Vec<_> = (0..W * H).flat_map(|i| {
             let (x, y) = (i % W, i / W);
             let surface = 40 + ((x * 140 + y * 85) / (W + H)) as u8;
@@ -1368,7 +1368,7 @@ fn export_optics_preview_when_requested() -> io::Result<()> {
         }).collect();
         let frame = fixture.render(&wallpaper, 1.0, opts, |canvas| {
             let shell = Rect::from_xywh(90.0, 92.0, 618.0, 284.0);
-            surface::draw_panel_shell(canvas, &crate::graphics::shape::outline(shell, 45.0), 0.0, 0.0, ShellMaterial::Ios27Glass);
+            surface::draw_panel_shell(canvas, &crate::graphics::shape::outline(shell, 45.0), 0.0, 0.0, ShellMaterial::LiquidGlass);
         });
         fs::write(out.join(name), encode_preview(W, H, &mut wallpaper, &frame)?.as_bytes())?;
     }
@@ -1376,10 +1376,10 @@ fn export_optics_preview_when_requested() -> io::Result<()> {
 }
 
 #[test]
-fn export_ios27_presets_when_requested() -> io::Result<()> {
+fn export_liquidglass_presets_when_requested() -> io::Result<()> {
     use crate::assets::AssetLibrary;
     use crate::design::{context::UiCtx, text::{TextInk, TextScale}};
-    let Some(out) = std::env::var_os("CIALLO_IOS27_PRESETS_PREVIEW").map(std::path::PathBuf::from) else { return Ok(()); };
+    let Some(out) = std::env::var_os("CIALLO_LIQUIDGLASS_PRESETS_PREVIEW").map(std::path::PathBuf::from) else { return Ok(()); };
     std::fs::create_dir_all(&out)?;
     let assets = AssetLibrary::load();
     let mut fixture = Fixture::new([W, H]);
@@ -1400,21 +1400,21 @@ fn export_ios27_presets_when_requested() -> io::Result<()> {
     }).collect() };
     let shell = Rect::from_xywh(136.0, 93.0, 528.0, 289.0);
     for (preset, label, name) in [
-        (Ios27GlassPreset::Clear, "Apple 通透", "clear"),
-        (Ios27GlassPreset::Frost, "Apple 磨砂", "frost"),
-        (Ios27GlassPreset::Adaptive, "智能适应", "adaptive"),
-        (Ios27GlassPreset::Droplet, "饱满水滴", "droplet"),
-        (Ios27GlassPreset::Prism, "水晶棱镜", "prism"),
+        (LiquidGlassPreset::Clear, "Apple 通透", "clear"),
+        (LiquidGlassPreset::Frost, "Apple 磨砂", "frost"),
+        (LiquidGlassPreset::Adaptive, "智能适应", "adaptive"),
+        (LiquidGlassPreset::Droplet, "饱满水滴", "droplet"),
+        (LiquidGlassPreset::Prism, "水晶棱镜", "prism"),
     ] {
         for bright in [true, false] {
             let mut wallpaper = backdrop(bright);
             let mut options = LiquidShellOptions {
-                style: LiquidGlassStyle::Ios27, ios27_preset: Some(preset), ..Default::default()
+                style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(preset), ..Default::default()
             };
-            options.ios27_appearance.ink = if bright { crate::config::Ios27Ink::Dark } else { crate::config::Ios27Ink::Light };
+            options.liquidglass_appearance.ink = if bright { crate::config::LiquidGlassInk::Dark } else { crate::config::LiquidGlassInk::Light };
             let frame = fixture.render(&wallpaper, 1.0, options, |canvas| {
-                surface::draw_rounded_panel_shell(canvas, shell, 46.0, 1.0, 0.0, ShellMaterial::Ios27Glass);
-                let ctx = UiCtx { ios27: options.ios27_appearance, ..UiCtx::current() };
+                surface::draw_rounded_panel_shell(canvas, shell, 46.0, 1.0, 0.0, ShellMaterial::LiquidGlass);
+                let ctx = UiCtx { liquidglass: options.liquidglass_appearance, ..UiCtx::current() };
                 assets.fonts.draw_text(canvas, label, 175.0, 126.0, 220.0,
                     &ctx.text(TextScale::Title, TextInk::Role(TextRole::Primary)));
                 let chip = Rect::from_xywh(175.0, 298.0, 106.0, 37.0);
@@ -1436,26 +1436,26 @@ fn export_ios27_presets_when_requested() -> io::Result<()> {
         let light = if x % 27 < 2 || y % 27 < 2 { 169 } else { 239 };
         [light, light, light, 255]
     }).collect();
-    let draw = |canvas: &Canvas| paint_shell(canvas, shell, 1.0, ShellMaterial::Ios27Glass);
+    let draw = |canvas: &Canvas| paint_shell(canvas, shell, 1.0, ShellMaterial::LiquidGlass);
     let mut options = clear_optics();
-    options.ios27.outer_shadow.enabled = false;
-    options.ios27.contact_shadow.enabled = false;
+    options.liquidglass.outer_shadow.enabled = false;
+    options.liquidglass.contact_shadow.enabled = false;
     for amount in [0, 50, 100] {
-        options.ios27.center_lens = GlassEffectOptions { enabled: true, amount };
+        options.liquidglass.center_lens = GlassEffectOptions { enabled: true, amount };
         let frame = fixture.render(&grid, 1.0, options, draw);
         let image = encode_preview(W, H, &mut grid, &frame)?;
         std::fs::write(out.join(format!("magnify-{amount}.png")), image.as_bytes())?;
     }
 
     let mut options = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27, ios27_preset: Some(Ios27GlassPreset::Droplet), ..Default::default()
+        style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(LiquidGlassPreset::Droplet), ..Default::default()
     };
-    options.customize_ios27();
+    options.customize_liquidglass();
     let mut shadow_off = options;
-    shadow_off.ios27.outer_shadow.enabled = false;
-    shadow_off.ios27.contact_shadow.enabled = false;
-    shadow_off.ios27.inner_shadow.enabled = false;
-    shadow_off.ios27.rim_seam.enabled = false;
+    shadow_off.liquidglass.outer_shadow.enabled = false;
+    shadow_off.liquidglass.contact_shadow.enabled = false;
+    shadow_off.liquidglass.inner_shadow.enabled = false;
+    shadow_off.liquidglass.rim_seam.enabled = false;
     for (name, selected) in [("shadow-off", shadow_off), ("shadow-on", options)] {
         let mut wall = backdrop(true);
         let frame = fixture.render(&wall, 1.0, selected, draw);
@@ -1477,7 +1477,7 @@ pub(crate) fn render_preview_on(
     paint: impl FnOnce(&Canvas),
 ) -> io::Result<Data> {
     let options = LiquidShellOptions {
-        style: LiquidGlassStyle::Ios27,
+        style: LiquidGlassStyle::LiquidGlass,
         text_contrast: enhanced,
         ..Default::default()
     };
@@ -1513,12 +1513,12 @@ pub(crate) fn export_clear_rim_region(
     let mut fixture = Fixture::new([w, h]);
     for (suffix, preset) in [
         ("before", None),
-        ("clear", Some(Ios27GlassPreset::ClearRim)),
-        ("deep", Some(Ios27GlassPreset::DeepRim)),
+        ("clear", Some(LiquidGlassPreset::ClearRim)),
+        ("deep", Some(LiquidGlassPreset::DeepRim)),
     ] {
         let mut options = baseline;
-        if let Some(preset) = preset { options.ios27_preset = Some(preset); }
-        options.ios27_appearance.ink = crate::config::Ios27Ink::Dark;
+        if let Some(preset) = preset { options.liquidglass_preset = Some(preset); }
+        options.liquidglass_appearance.ink = crate::config::LiquidGlassInk::Dark;
         let pixels = fixture.render(&wallpaper, dpi, options, |canvas| paint(canvas));
         let png = encode_preview(w, h, &mut wallpaper.clone(), &pixels)?;
         std::fs::write(dir.join(format!("{name}-{suffix}.png")), png.as_bytes())?;
@@ -1574,8 +1574,8 @@ mod benchmark_metrics;
 
 #[test]
 fn measure_clear_rim_with_the_same_moving_wallpaper() -> io::Result<()> {
-    if std::env::var_os("CIALLO_IOS27_CLEAR_BENCH").is_none() { return Ok(()); }
-    assert!(std::env::var_os("CIALLO_IOS27_TEST_HARDWARE").is_some(), "measure on a hardware device");
+    if std::env::var_os("CIALLO_LIQUIDGLASS_CLEAR_BENCH").is_none() { return Ok(()); }
+    assert!(std::env::var_os("CIALLO_LIQUIDGLASS_TEST_HARDWARE").is_some(), "measure on a hardware device");
     use crate::design::context::UiCtx;
     use std::time::{Duration, Instant};
 
@@ -1596,7 +1596,7 @@ fn measure_clear_rim_with_the_same_moving_wallpaper() -> io::Result<()> {
             (GlassRegion::TaskbarPopup, Rect::from_xywh(544.0, 123.0, 220.0, 314.0), 30.0),
         ] {
             UiCtx::current().in_region(region).scope(|| {
-                surface::draw_rounded_panel_shell(canvas, bounds, radius, 0.0, 0.0, ShellMaterial::Ios27Glass);
+                surface::draw_rounded_panel_shell(canvas, bounds, radius, 0.0, 0.0, ShellMaterial::LiquidGlass);
                 if !matches!(region, GlassRegion::TaskbarCapsule) {
                     let inside = Rect::from_xywh(bounds.left + 14.0, bounds.top + 38.0, bounds.width() - 28.0, 76.0);
                     theme::draw_surface(canvas, inside, 15.0, SurfaceRole::GroupCard);
@@ -1604,17 +1604,17 @@ fn measure_clear_rim_with_the_same_moving_wallpaper() -> io::Result<()> {
             });
         }
     };
-    let mut baseline = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ..Default::default() };
-    if let Some(path) = std::env::var_os("CIALLO_IOS27_CLEAR_BASELINE") {
+    let mut baseline = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, ..Default::default() };
+    if let Some(path) = std::env::var_os("CIALLO_LIQUIDGLASS_CLEAR_BASELINE") {
         baseline = serde_json::from_reader(std::fs::File::open(path)?)?;
-        baseline.style = LiquidGlassStyle::Ios27;
+        baseline.style = LiquidGlassStyle::LiquidGlass;
     }
-    let clear = LiquidShellOptions { ios27_preset: Some(Ios27GlassPreset::ClearRim), ..baseline };
-    let deep = LiquidShellOptions { ios27_preset: Some(Ios27GlassPreset::DeepRim), ..baseline };
+    let clear = LiquidShellOptions { liquidglass_preset: Some(LiquidGlassPreset::ClearRim), ..baseline };
+    let deep = LiquidShellOptions { liquidglass_preset: Some(LiquidGlassPreset::DeepRim), ..baseline };
     let variants = if std::env::var_os("CIALLO_MATERIAL_BENCH").is_some() {
         let mut off = deep.for_rendering();
-        off.ios27.dispersion.as_mut().unwrap().enabled = false;
-        let prism = LiquidShellOptions { ios27_preset: Some(Ios27GlassPreset::Prism), ..baseline };
+        off.liquidglass.dispersion.as_mut().unwrap().enabled = false;
+        let prism = LiquidShellOptions { liquidglass_preset: Some(LiquidGlassPreset::Prism), ..baseline };
         [("dispersion-off", off), ("deep", deep), ("prism", prism)]
     } else {
         [("current", baseline), ("clear", clear), ("deep", deep)]
@@ -1669,14 +1669,14 @@ fn export_material_dispersion_when_requested() -> io::Result<()> {
     let draw = |canvas: &Canvas| {
         crate::design::context::UiCtx::current().in_region(GlassRegion::MainCapsule).scope(|| {
             surface::draw_rounded_panel_shell(canvas, Rect::from_xywh(42.0, 18.0, 313.0, 36.0),
-                18.0, 0.0, 0.0, ShellMaterial::Ios27Glass);
+                18.0, 0.0, 0.0, ShellMaterial::LiquidGlass);
         });
     };
-    for (name, preset) in [("off", Ios27GlassPreset::DeepRim), ("deep", Ios27GlassPreset::DeepRim),
-                           ("prism", Ios27GlassPreset::Prism)] {
-        let mut options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, ios27_preset: Some(preset),
+    for (name, preset) in [("off", LiquidGlassPreset::DeepRim), ("deep", LiquidGlassPreset::DeepRim),
+                           ("prism", LiquidGlassPreset::Prism)] {
+        let mut options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(preset),
             ..Default::default() }.for_rendering();
-        if name == "off" { options.ios27.dispersion.as_mut().unwrap().enabled = false; }
+        if name == "off" { options.liquidglass.dispersion.as_mut().unwrap().enabled = false; }
         let pixels = gpu.render(&wallpaper, dpi, options, draw);
         let png = encode_preview(w, h, &mut wallpaper.clone(), &pixels)?;
         std::fs::write(dir.join(format!("{name}.png")), png.as_bytes())?;
@@ -1688,14 +1688,14 @@ fn export_material_dispersion_when_requested() -> io::Result<()> {
         let y = (i / w) as f32 / h as f32;
         [105 + (57.0 * x) as u8, 124 + (23.0 * x + 21.0 * y) as u8, 96 + (31.0 * y) as u8, 255]
     }).collect();
-    let options = LiquidShellOptions { style: LiquidGlassStyle::Ios27,
-        ios27_preset: Some(Ios27GlassPreset::DeepRim), ..Default::default() };
+    let options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass,
+        liquidglass_preset: Some(LiquidGlassPreset::DeepRim), ..Default::default() };
     let assets = crate::assets::AssetLibrary::load();
     let pixels = Fixture::new([w, h]).render(&wallpaper, dpi, options, |canvas| {
         let ctx = crate::design::context::UiCtx::current().in_region(GlassRegion::MainCapsule);
         ctx.scope(|| {
             let capsule = Rect::from_xywh(16.0, 13.0, 384.0, 36.0);
-            surface::draw_rounded_panel_shell(canvas, capsule, 18.0, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            surface::draw_rounded_panel_shell(canvas, capsule, 18.0, 0.0, 0.0, ShellMaterial::LiquidGlass);
             let spec = crate::assets::fonts::TextSpec::resolved_ui(14.0, 650, Color::WHITE);
             assets.fonts.draw_text_centered_y(canvas, "思考中", 37.0, capsule.center_y(), 70.0, &spec);
             assets.fonts.draw_text_centered_y(canvas, "14:09", 153.0, capsule.center_y(), 60.0, &spec);

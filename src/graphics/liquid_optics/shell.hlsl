@@ -99,16 +99,16 @@ cbuffer Lens : register(b0) {
     float4 uShellSample;
     float4 uShellEffects; // Blur, classic dispersion, enhanced, classic profile.
     float4 uShellPointer; // Window pixel xy, intensity, encoded contour depth in physical pixels.
-    float4 uShellStyle;   // iOS 27 flag, bare readouts, Adaptive frost, child glass mip.
+    float4 uShellStyle;   // Liquid Glass flag, bare readouts, Adaptive frost, child glass mip.
     float4 uProfile;      // Shared layout with optics.hlsl.
-    float4 uIos27Optics;  // Center magnification, bevel pixels, reflection, roughness.
-    float4 uIos27Rim;     // Neutral outline, dim, lift, inner glint.
-    float4 uIos27Face;    // Saturation, diffusion, face sheen, local adaptation.
-    float4 uIos27Bevel;   // Curvature, spectral band pixels, refraction pixels, spectral offset pixels.
-    float4 uIos27Inner;   // Inner frame filter variance and weight.
-    float4 uIos27Depth;   // Inner shadow, width in pixels, seam.
-    float4 uIos27Lens;    // Dome, spectral softness, caustic, corner reach.
-    float4 uIos27Edge;    // Grazing reflection.
+    float4 uLiquidGlassOptics;  // Center magnification, bevel pixels, reflection, roughness.
+    float4 uLiquidGlassRim;     // Neutral outline, dim, lift, inner glint.
+    float4 uLiquidGlassFace;    // Saturation, diffusion, face sheen, local adaptation.
+    float4 uLiquidGlassBevel;   // Curvature, spectral band pixels, refraction pixels, spectral offset pixels.
+    float4 uLiquidGlassInner;   // Inner frame filter variance and weight.
+    float4 uLiquidGlassDepth;   // Inner shadow, width in pixels, seam.
+    float4 uLiquidGlassLens;    // Dome, spectral softness, caustic, corner reach.
+    float4 uLiquidGlassEdge;    // Grazing reflection.
 };
 
 #define uSize uSizeData.xy
@@ -353,7 +353,7 @@ float3 sampleShellGlass(float2 uv, bool isBezel) {
     return lerp(sharp, sampleBlurBackdrop(uv, kernel.x), isBezel ? kernel.y * 0.55 : kernel.y);
 }
 
-static const float IOS27_FROST_SIGMA = 2.6;
+static const float LIQUIDGLASS_FROST_SIGMA = 2.6;
 
 float3 adaptiveSubglassLinear(float3 shellLin, float2 uv, float cover, float outerVariance) {
     if (cover <= 0.0) return shellLin;
@@ -365,10 +365,10 @@ float3 adaptiveSubglassLinear(float3 shellLin, float2 uv, float cover, float out
 }
 
 float3 innerGlassLinear(float3 shellLin, float2 uv, float cover, float outerVariance) {
-    if (cover <= 0.0 || uIos27Inner.y <= 0.0) return shellLin;
-    float variance = outerVariance + uIos27Inner.x;
+    if (cover <= 0.0 || uLiquidGlassInner.y <= 0.0) return shellLin;
+    float variance = outerVariance + uLiquidGlassInner.x;
     float lod = 0.5 * log2(max(variance, 1.0));
-    return lerp(shellLin, sampleBlurBackdropLinear(uv, lod), cover * uIos27Inner.y);
+    return lerp(shellLin, sampleBlurBackdropLinear(uv, lod), cover * uLiquidGlassInner.y);
 }
 
 float4 shellOutput(float3 bgColor, float2 position, float coverage) {
@@ -394,18 +394,18 @@ float3 boostLinearChroma(float3 lin, float saturation) {
     return saturate(gray + chroma * factor);
 }
 
-float3 ios27FaceLinear(float3 glassLin, float2 neighborhoodUv, float2 surfacePt, float across,
+float3 liquidglassFaceLinear(float3 glassLin, float2 neighborhoodUv, float2 surfacePt, float across,
                        out float3 outNearbyLin) {
-    float vibrancy = max(uIos27Face.x - 1.0, 0.0);
-    glassLin = boostLinearChroma(glassLin, uIos27Face.x);
+    float vibrancy = max(uLiquidGlassFace.x - 1.0, 0.0);
+    glassLin = boostLinearChroma(glassLin, uLiquidGlassFace.x);
     outNearbyLin = glassLin;
 
     // Wide-radius linear-light neighborhood sample shared by chromatic subsurface
     // scattering, frosted diffusion, adaptive veil, and tinted optical highlights.
-    [branch] if (uIos27Face.y > 0.0 || uIos27Face.w > 0.0 || vibrancy > 0.0 || uIos27Face.z > 0.0) {
+    [branch] if (uLiquidGlassFace.y > 0.0 || uLiquidGlassFace.w > 0.0 || vibrancy > 0.0 || uLiquidGlassFace.z > 0.0) {
         float3 nearbyLin = sampleBlurBackdropLinear(neighborhoodUv, 2.45);
         outNearbyLin = nearbyLin;
-        float3 vividNearby = boostLinearChroma(nearbyLin, max(uIos27Face.x, 1.24));
+        float3 vividNearby = boostLinearChroma(nearbyLin, max(uLiquidGlassFace.x, 1.24));
         float3 nearbySrgb = linearToSrgb(vividNearby);
         float srgbMax = max(nearbySrgb.r, max(nearbySrgb.g, nearbySrgb.b));
         float srgbMin = min(nearbySrgb.r, min(nearbySrgb.g, nearbySrgb.b));
@@ -428,29 +428,29 @@ float3 ios27FaceLinear(float3 glassLin, float2 neighborhoodUv, float2 surfacePt,
 
         // Color-preserving bi-polar frosted subsurface diffusion:
         // stays deep & velvety on dark backdrops, lifts into sunlit pearlescent quartz on light ones.
-        if (uIos27Face.y > 0.0) {
+        if (uLiquidGlassFace.y > 0.0) {
             float nearbyLum = dot(nearbyLin, ADAPTIVE_LUMA);
             float3 pureHue = nearbyPeak > 1e-4 ? (vividNearby / nearbyPeak) : float3(1.0, 1.0, 1.0);
             float scatterLum = lerp(0.048, 0.985, smoothstep(0.02, 0.92, pow(saturate(nearbyLum), 0.56)));
             float3 frostedTint = lerp(scatterLum.xxx, pureHue * max(scatterLum, nearbyPeak), 0.80);
             float3 scatterTarget = lerp(vividNearby, frostedTint, 0.68);
-            glassLin = lerp(glassLin, scatterTarget, uIos27Face.y * 0.42);
+            glassLin = lerp(glassLin, scatterTarget, uLiquidGlassFace.y * 0.42);
         }
 
         // Hue-preserving adaptive glass veil.
-        if (uIos27Face.w > 0.0) {
-            glassLin = adaptiveVeilLinear(glassLin, nearbyLin, 0.065 * uIos27Face.w);
+        if (uLiquidGlassFace.w > 0.0) {
+            glassLin = adaptiveVeilLinear(glassLin, nearbyLin, 0.065 * uLiquidGlassFace.w);
         }
     }
 
     // Preserve exact sRGB dim/lift calibration when user sliders are active.
-    if (uIos27Rim.y > 0.0 || uIos27Rim.z > 0.0) {
+    if (uLiquidGlassRim.y > 0.0 || uLiquidGlassRim.z > 0.0) {
         float3 srgb = linearToSrgb(glassLin);
-        srgb = lerp(srgb * (1.0 - uIos27Rim.y), 1.0, uIos27Rim.z);
+        srgb = lerp(srgb * (1.0 - uLiquidGlassRim.y), 1.0, uLiquidGlassRim.z);
         glassLin = srgbToLinear(srgb);
     }
 
-    if (uIos27Face.z > 0.0) {
+    if (uLiquidGlassFace.z > 0.0) {
         // Broad glancing optical window over the face, subtly tinted by transmitted
         // glass color so highlights look luminous instead of chalky white paint.
         float2 p = (surfacePt - float2(uBodyX, 0.0)) / max(uHalf, 1e-4);
@@ -461,12 +461,12 @@ float3 ios27FaceLinear(float3 glassLin, float2 neighborhoodUv, float2 surfacePt,
         float3 sheenHue = nearbyPeak > 0.02
             ? lerp(float3(1.0, 1.0, 1.0), outNearbyLin / nearbyPeak, 0.34)
             : float3(1.0, 1.0, 1.0);
-        glassLin = addOpticalLight(glassLin, sheenHue * (0.24 * uIos27Face.z * sheen));
+        glassLin = addOpticalLight(glassLin, sheenHue * (0.24 * uLiquidGlassFace.z * sheen));
     }
     return glassLin;
 }
 
-float2 ios27FieldNormal(float2 local) {
+float2 liquidglassFieldNormal(float2 local) {
     float r = local.x < 0.0 ? (local.y < 0.0 ? uFieldCorners.x : uFieldCorners.w)
                             : (local.y < 0.0 ? uFieldCorners.y : uFieldCorners.z);
     float2 p = local - float2(uBodyX, 0.0);
@@ -477,17 +477,17 @@ float2 ios27FieldNormal(float2 local) {
     return (lengthSq > 1e-8 ? corner * rsqrt(max(lengthSq, 1e-8)) : flat) * sign(p);
 }
 
-float2 ios27CornerKnot(uint slot) {
+float2 liquidglassCornerKnot(uint slot) {
     float4 pair = uNearShapeData[slot >> 1u];
     return (slot & 1u) == 0u ? pair.xy : pair.zw;
 }
 
-float2 ios27CornerProfile(float d) {
+float2 liquidglassCornerProfile(float d) {
     float coord = saturate(d) * 7.0;
     uint slot = min(uint(coord), 6u);
     float t = coord - float(slot);
-    float2 a = ios27CornerKnot(slot);
-    float2 b = ios27CornerKnot(slot + 1u);
+    float2 a = liquidglassCornerKnot(slot);
+    float2 b = liquidglassCornerKnot(slot + 1u);
     float m0 = a.y / 7.0;
     float m1 = b.y / 7.0;
     float c2 = 3.0 * (b.x - a.x) - 2.0 * m0 - m1;
@@ -496,9 +496,9 @@ float2 ios27CornerProfile(float d) {
                   (m0 + t * (2.0 * c2 + 3.0 * t * c3)) * 7.0);
 }
 
-float3 ios27RoundedField(float2 local) {
-    float reach = uIos27Lens.w;
-    if (reach <= 0.0) return float3(-shellShape(local), ios27FieldNormal(local));
+float3 liquidglassRoundedField(float2 local) {
+    float reach = uLiquidGlassLens.w;
+    if (reach <= 0.0) return float3(-shellShape(local), liquidglassFieldNormal(local));
 
     float2 p = local - float2(uBodyX, 0.0);
     float2 inset = uHalf - abs(p);
@@ -509,9 +509,9 @@ float3 ios27RoundedField(float2 local) {
         float diagonal = corner.y - corner.x;
         float ratio = abs(diagonal) / max(corner.x + corner.y, 1e-6);
         float d = abs(diagonal) * rsqrt(max(dot(corner, corner), 1e-12));
-        float2 first = ios27CornerProfile(d);
+        float2 first = liquidglassCornerProfile(d);
         d = saturate(d - (d - ratio * (2.0 - first.x)) / (1.0 + ratio * first.y));
-        float2 profile = ios27CornerProfile(d);
+        float2 profile = liquidglassCornerProfile(d);
         float slope = sign(diagonal) * profile.y;
         float2 normal = normalize(float2(1.0 - slope, 1.0 + slope));
         float signedD = sign(diagonal) * d;
@@ -526,12 +526,12 @@ float smoother(float x) {
     return x * x * x * (x * (6.0 * x - 15.0) + 10.0);
 }
 
-float3 ios27FilteredSampleLinear(float2 uv, float sigma) {
+float3 liquidglassFilteredSampleLinear(float2 uv, float sigma) {
     float3 colorLin = 0.0;
     [branch] if (sigma <= 0.20) {
         colorLin = sampleRawBackdropLinear(uv);
-    } else if (sigma >= IOS27_FROST_SIGMA) {
-        colorLin = sampleBlurBackdropLinear(uv, log2(sigma / IOS27_FROST_SIGMA));
+    } else if (sigma >= LIQUIDGLASS_FROST_SIGMA) {
+        colorLin = sampleBlurBackdropLinear(uv, log2(sigma / LIQUIDGLASS_FROST_SIGMA));
     } else {
         // A separable five-tap Gaussian in linear light, paired into nine bilinear samples.
         // Preserves physical highlight energy and transitions smoothly to the Kawase pyramid.
@@ -548,59 +548,59 @@ float3 ios27FilteredSampleLinear(float2 uv, float sigma) {
                         + sampleRawBackdropLinear(uv + x - y) + sampleRawBackdropLinear(uv + x + y);
         float norm = rcp(1.0 + 2.0 * side);
         colorLin = (sampleRawBackdropLinear(uv) + side * (axial + side * diagonal)) * (norm * norm);
-        float broad = smoothstep(1.5, IOS27_FROST_SIGMA, sigma);
+        float broad = smoothstep(1.5, LIQUIDGLASS_FROST_SIGMA, sigma);
         [branch] if (broad > 0.0) colorLin = lerp(colorLin, sampleBlurBackdropLinear(uv, 0.0), broad);
     }
     return colorLin;
 }
 
-float3 ios27Glass(float2 position, float2 px, float2 local, float depthPx,
+float3 liquidglass(float2 position, float2 px, float2 local, float depthPx,
                   float2 fieldNormal, float childCoverage, float innerCoverage) {
     float dip = max(uCssPx * uUnit, 1e-4);
-    float width = uIos27Optics.y;
+    float width = uLiquidGlassOptics.y;
     float across = width > 0.0 ? saturate(depthPx / width) : 1.0;
     float edge = 1.0 - across;
-    float curve = uIos27Bevel.x;
+    float curve = uLiquidGlassBevel.x;
     float bendExponent = 1.1 + curve;
     float2 fromCenter = local - float2(uBodyX, 0.0);
     float2 u = fromCenter / max(uHalf, 1e-4);
     // Ease the face magnification across its full area before adding the rim bend.
-    float invCenter = rcp(1.0 + uIos27Optics.x);
+    float invCenter = rcp(1.0 + uLiquidGlassOptics.x);
     float2 squared = u * u;
-    float faceCurve = lerp(0.04, 0.24, uIos27Lens.x) * 0.5 * dot(squared, squared);
+    float faceCurve = lerp(0.04, 0.24, uLiquidGlassLens.x) * 0.5 * dot(squared, squared);
     float inverseScale = lerp(invCenter, 1.0, saturate(faceCurve));
     float2 bent = px + fromCenter * ((inverseScale - 1.0) * uUnit);
 
     float seamAt = lerp(1.2, 2.8, saturate(width / (24.0 * dip))) * dip;
     float2 normal = fieldNormal;
-    bool shadowWall = uIos27Depth.x > 0.0 && depthPx < uIos27Depth.y;
-    bool seamWall = uIos27Depth.z > 0.0 && abs(depthPx - seamAt) < 2.4 * dip;
+    bool shadowWall = uLiquidGlassDepth.x > 0.0 && depthPx < uLiquidGlassDepth.y;
+    bool seamWall = uLiquidGlassDepth.z > 0.0 && abs(depthPx - seamAt) < 2.4 * dip;
     float shoulder = 0.0;
     float bend = 0.0;
-    [branch] if (edge > 0.0 && uIos27Bevel.z > 0.0) {
+    [branch] if (edge > 0.0 && uLiquidGlassBevel.z > 0.0) {
         // UI Lab samples along the SDF normal. A steep bend can fold the backdrop at the rim.
         shoulder = 1.0 - smoothstep(0.0, 1.0, across);
         bend = pow(saturate(shoulder), bendExponent);
-        bent -= normal * (uIos27Bevel.z * bend);
+        bent -= normal * (uLiquidGlassBevel.z * bend);
     }
     float spectralPx = 0.0;
-    [branch] if (uIos27Bevel.w > 0.0 && depthPx < uIos27Bevel.y) {
-        float spectralEdge = 1.0 - smoothstep(0.0, uIos27Bevel.y, depthPx);
-        spectralPx = uIos27Bevel.w * pow(saturate(spectralEdge), bendExponent);
+    [branch] if (uLiquidGlassBevel.w > 0.0 && depthPx < uLiquidGlassBevel.y) {
+        float spectralEdge = 1.0 - smoothstep(0.0, uLiquidGlassBevel.y, depthPx);
+        spectralPx = uLiquidGlassBevel.w * pow(saturate(spectralEdge), bendExponent);
     }
 
     float2 uv = backdropUvFromPx(bent);
     float shortDip = 2.0 * min(uHalf.x, uHalf.y) * uUnit / dip;
     float regular = smoothstep(48.0, 110.0, shortDip);
     float sigma = dip * saturate(uShellEffects.x) * lerp(9.0, 17.0, regular) * (1.0 - 0.20 * edge * edge);
-    sigma = max(sigma, uIos27Lens.y * max(1.25 * dip * shoulder, 0.67 * spectralPx));
-    float variance = (sigma / IOS27_FROST_SIGMA) * (sigma / IOS27_FROST_SIGMA);
-    float3 glassLin = ios27FilteredSampleLinear(uv, sigma);
+    sigma = max(sigma, uLiquidGlassLens.y * max(1.25 * dip * shoulder, 0.67 * spectralPx));
+    float variance = (sigma / LIQUIDGLASS_FROST_SIGMA) * (sigma / LIQUIDGLASS_FROST_SIGMA);
+    float3 glassLin = liquidglassFilteredSampleLinear(uv, sigma);
     [branch] if (spectralPx > 0.0) {
         // Red reads farther into the bend and blue nearer, around the green sample.
         float2 fringe = normal * spectralPx;
-        glassLin.r = ios27FilteredSampleLinear(backdropUvFromPx(bent - fringe), sigma).r;
-        glassLin.b = ios27FilteredSampleLinear(backdropUvFromPx(bent + fringe), sigma).b;
+        glassLin.r = liquidglassFilteredSampleLinear(backdropUvFromPx(bent - fringe), sigma).r;
+        glassLin.b = liquidglassFilteredSampleLinear(backdropUvFromPx(bent + fringe), sigma).b;
     }
     [branch] if (bend > 0.0) {
         float3 difference = abs(glassLin - sampleRawBackdropLinear(backdropUvFromPx(px)));
@@ -612,27 +612,27 @@ float3 ios27Glass(float2 position, float2 px, float2 local, float depthPx,
     glassLin = adaptiveSubglassLinear(glassLin, uv, childCoverage, variance);
 
     float3 nearbyLin = glassLin;
-    glassLin = ios27FaceLinear(glassLin, backdropUvFromPx(px), local, across, nearbyLin);
+    glassLin = liquidglassFaceLinear(glassLin, backdropUvFromPx(px), local, across, nearbyLin);
     [branch] if (edge > 0.0 || shadowWall || seamWall || depthPx <= 2.2 * dip) {
         float backdropLuma = dot(linearToSrgb(glassLin), ADAPTIVE_LUMA);
         float depthDip = depthPx / dip;
         float along = smoothstep(-0.85, 0.88, u.x);
-        float roughness = uIos27Optics.w;
+        float roughness = uLiquidGlassOptics.w;
         float gloss = lerp(11.0, 4.0, sqrt(roughness));
         float primary = pow(saturate(dot(normal, float2(-0.6, -0.8))), gloss);
         float secondary = pow(saturate(dot(normal, float2(0.6, 0.8))), gloss);
-        float reflection = uIos27Optics.z;
+        float reflection = uLiquidGlassOptics.z;
         primary *= lerp(1.0, 0.44, along * (1.0 - regular));
         secondary *= lerp(1.0, 0.42, (1.0 - along) * (1.0 - regular));
 
         if (shadowWall || seamWall) {
-            float wall = uIos27Depth.x * (1.0 - smoother(saturate(depthPx / uIos27Depth.y)));
+            float wall = uLiquidGlassDepth.x * (1.0 - smoother(saturate(depthPx / uLiquidGlassDepth.y)));
             float wallFacing = saturate(dot(normal, float2(0.447214, 0.894427)));
             glassLin *= saturate(1.0 - wall * (0.12 + 0.30 * wallFacing));
             // Retain a soft contact line on light backgrounds. On dark backdrops
             // it catches a little light. Leave the lower rim to the caustic.
             float delta = (depthPx - seamAt) / (0.82 * dip);
-            float seam = uIos27Depth.z * 0.15 * exp(-delta * delta);
+            float seam = uLiquidGlassDepth.z * 0.15 * exp(-delta * delta);
             seam *= 1.0 - smoothstep(0.10, 0.82, normal.y);
             float lightGround = smoothstep(0.18, 0.55, backdropLuma);
             float3 darkSeam = addOpticalLight(glassLin, (0.28 * seam).xxx);
@@ -641,7 +641,7 @@ float3 ios27Glass(float2 position, float2 px, float2 local, float depthPx,
         }
 
         // Fine dark silhouette on bright desktops + directional chromatic rim under specular peaks.
-        float outline = uIos27Rim.x;
+        float outline = uLiquidGlassRim.x;
         float hairline = 1.0 - smoothstep(0.32, 1.12, depthDip);
         float hairlineDim = saturate(1.0 - 0.17 * outline * hairline * smoothstep(0.48, 0.90, backdropLuma));
         glassLin *= hairlineDim * hairlineDim;
@@ -656,13 +656,13 @@ float3 ios27Glass(float2 position, float2 px, float2 local, float depthPx,
             float3 rimTint = rimPeak > 0.04
                 ? lerp(float3(1.0, 1.0, 1.0), rimSrgb / rimPeak, 0.24)
                 : float3(1.0, 1.0, 1.0);
-            glassLin = srgbToLinear(ios27RimTinted(
+            glassLin = srgbToLinear(liquidglassRimTinted(
                 linearToSrgb(glassLin), depthDip, backdropLuma, outline * outlineLight, rimTint));
         }
 
         // Tinted transmitted bevel caustic: refracted ambient light focused onto the lower bevel,
         // pooling organically toward curved ends & the lit exit axis rather than a rigid bar.
-        if (edge > 0.0 && uIos27Lens.z > 0.0) {
+        if (edge > 0.0 && uLiquidGlassLens.z > 0.0) {
             float bottom = saturate(dot(normal, float2(0.32, 0.947418)));
             float focus = smoothstep(0.55, 1.75, depthDip) * (1.0 - smoothstep(2.2, 4.8, depthDip));
             float curvePool = lerp(saturate(0.24 + 0.76 * pow(abs(u.x), 1.35)), 1.0, regular);
@@ -672,13 +672,13 @@ float3 ios27Glass(float2 position, float2 px, float2 local, float depthPx,
                 ? lerp(float3(1.0, 1.0, 1.0), envRefLin / tPeak, 0.62)
                 : float3(1.0, 1.0, 1.0);
             glassLin = addOpticalLight(
-                glassLin, causticHue * (0.40 * uIos27Lens.z * bottom * bottom * focus * axisSculpt));
+                glassLin, causticHue * (0.40 * uLiquidGlassLens.z * bottom * bottom * focus * axisSculpt));
         }
 
         // Wide chromatic edge bleed & Fresnel grazing reflection:
         // Fresnel stays tightly anchored to the outer lip (keeping refracted dark text crisp
         // on white paper), while colorful external content bleeds softly deeper across the bevel.
-        float grazingReflection = uIos27Edge.x;
+        float grazingReflection = uLiquidGlassEdge.x;
         float grazingReach = clamp(width / dip * 0.68, 3.4, 8.2);
         [branch] if (edge > 0.0 && grazingReflection > 0.0 && depthDip < grazingReach) {
             float tilt = (3.8 + curve) * edge * edge;
@@ -687,7 +687,7 @@ float3 ios27Glass(float2 position, float2 px, float2 local, float depthPx,
                                                       lerp(0.20, 1.35, roughness));
             float3 envWide = sampleBlurBackdropLinear(backdropUvFromPx(px + normal * (14.0 * dip)),
                                                       lerp(1.15, 2.35, roughness));
-            float3 environmentLin = boostLinearChroma(lerp(envNear, envWide, 0.42), max(uIos27Face.x, 1.20));
+            float3 environmentLin = boostLinearChroma(lerp(envNear, envWide, 0.42), max(uLiquidGlassFace.x, 1.20));
             envRefLin = max(envRefLin, environmentLin);
             float3 envSrgb = linearToSrgb(environmentLin);
             float envSrgbMax = max(envSrgb.r, max(envSrgb.g, envSrgb.b));
@@ -706,7 +706,7 @@ float3 ios27Glass(float2 position, float2 px, float2 local, float depthPx,
                 glassLin, environmentLin * (0.24 * grazingReflection * fresnel * lipBand * envChroma));
         }
 
-        if (edge > 0.0 && (reflection > 0.0 || uIos27Rim.w > 0.0)) {
+        if (edge > 0.0 && (reflection > 0.0 || uLiquidGlassRim.w > 0.0)) {
             float facet = 1.0 - smoothstep(0.42, lerp(0.96, 2.05, sqrt(roughness)), depthDip);
             float returnFacet = smoothstep(0.15, 0.55, depthDip) *
                                (1.0 - smoothstep(0.90, 1.65, depthDip));
@@ -720,7 +720,7 @@ float3 ios27Glass(float2 position, float2 px, float2 local, float depthPx,
             float3 keyTint = lerp(float3(1.0, 1.0, 1.0), envHue, 0.12);
             float3 returnTint = lerp(float3(1.0, 1.0, 1.0), envHue, 0.42);
             float keyEnergy = reflection * facet * (0.035 + 1.45 * primary + 0.26 * pointer);
-            float returnEnergy = (0.22 * reflection * facet + 0.58 * uIos27Rim.w * returnFacet) * secondary;
+            float returnEnergy = (0.22 * reflection * facet + 0.58 * uLiquidGlassRim.w * returnFacet) * secondary;
             glassLin = addOpticalLight(glassLin, keyTint * keyEnergy + returnTint * returnEnergy);
         }
     }
@@ -754,11 +754,11 @@ float4 shellGlassPixel(float4 position : SV_Position) : SV_Target {
     }
     if (uShellStyle.x > 0.5) {
         float2 glassMask = saturate(mask.gb / max(clipAlpha, 1.0 / 255.0));
-        float3 field = ios27RoundedField(local);
+        float3 field = liquidglassRoundedField(local);
         float slopeSq = dot(pathSlope, pathSlope);
         float2 normal = contour && slopeSq > 1e-5 ? -pathSlope * rsqrt(max(slopeSq, 1e-5)) : field.yz;
         float depth = contour ? pathDepth : field.x * uUnit;
-        float3 glass = ios27Glass(position.xy, px, local, max(0.0, depth), normal, glassMask.x, glassMask.y);
+        float3 glass = liquidglass(position.xy, px, local, max(0.0, depth), normal, glassMask.x, glassMask.y);
         return shellOutput(glass, position.xy, clipAlpha);
     }
 

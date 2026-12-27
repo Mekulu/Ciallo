@@ -472,7 +472,7 @@ impl IslandView {
             );
         }
 
-        // 2. 布局计算与双层同步滚动裁剪（Skia 画布 + iOS 27 GPU 覆盖层）
+        // 2. 布局计算与双层同步滚动裁剪（Skia 画布 + Liquid Glass GPU 覆盖层）
         let layout = CockpitLayout::new(cfg, mon, hw);
         let active_channel = layout.resolve_channel(self.monitor_channel);
         let list = Rect::new(body.left, body.top + HEADER_H, body.right, body.bottom);
@@ -484,7 +484,7 @@ impl IslandView {
         let clip_rect = Rect::new(list.left - 10.0, list.top - 2.0, list.right + 10.0, list.bottom + 2.0);
         canvas.save();
         canvas.clip_rect(clip_rect, ClipOp::Intersect, true);
-        let _cov_clip = crate::graphics::ios27::clip_rect(canvas, clip_rect, ClipOp::Intersect, true);
+        let _cov_clip = crate::graphics::liquidglass::clip_rect(canvas, clip_rect, ClipOp::Intersect, true);
 
         let stage_h = layout.stage_height();
         let mut cursor_y = y0;

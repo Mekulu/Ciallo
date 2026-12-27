@@ -217,7 +217,7 @@ fn tone_ink(ink: Color, y: f32, target: f32, lighten: bool) -> Color {
 }
 
 pub(crate) fn uses_fixed_quota_ink(material: crate::config::ShellMaterial) -> bool {
-    material == crate::config::ShellMaterial::Ios27Glass
+    material == crate::config::ShellMaterial::LiquidGlass
 }
 
 pub(crate) fn quota_text(color: Color) -> Color {
@@ -256,9 +256,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ios27_quota_ink_is_stable_in_capsules_and_panels() {
+    fn liquidglass_quota_ink_is_stable_in_capsules_and_panels() {
         use super::super::AccentRole::{Orange, Red};
-        surface::with_material(ShellMaterial::Ios27Glass, || {
+        surface::with_material(ShellMaterial::LiquidGlass, || {
             let colors = [crate::quota_data::agent_style("codex").1, super::super::accent(Red), super::super::accent(Orange)];
             let texts = colors.map(super::super::status_text);
             let icons = colors.map(super::super::status_icon);
@@ -285,7 +285,7 @@ mod tests {
             let left = index % COLS < COLS / 2;
             pixel.copy_from_slice(if left { &[25, 35, 40, 45] } else { &[101, 215, 150, 238] });
         }
-        surface::with_material(ShellMaterial::LiquidGlass, || {
+        surface::with_material(ShellMaterial::Legacy, || {
             let (_, used) = with_quota_backdrop(Some(QuotaBackdrop::new(samples, (320.0, 160.0))), || {
                 let dark = quota_text_at(violet, (50.0, 70.0), QuotaSurface::Clear);
                 assert_eq!(dark, violet);

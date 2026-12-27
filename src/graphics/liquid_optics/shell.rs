@@ -15,7 +15,7 @@ use super::liquid_optics::{
 use crate::{
     config::{GlassConfigTable, GlassProfile, GlassRegion, LiquidShellOptions, ShellMaterial},
     controls::geometry::Box2,
-    graphics::{backdrop::{BackdropRegion, ShellProfile}, ios27::Matte},
+    graphics::{backdrop::{BackdropRegion, ShellProfile}, liquidglass::Matte},
 };
 
 const STATS_W: u32 = 16;
@@ -141,7 +141,7 @@ pub struct Frame {
     coverage_surface: Option<Surface>,
     coverage_picture: Option<Matte>,
     had_coverage: bool,
-    ios27_controls: super::liquid_optics::Requests,
+    liquidglass_controls: super::liquid_optics::Requests,
     foreground: Texture,
     // None requires a complete upload (new texture or GPU-written frame).
     foreground_bounds: Option<IRect>,
@@ -184,7 +184,7 @@ impl Frame {
             coverage_surface: None,
             coverage_picture: None,
             had_coverage: false,
-            ios27_controls: Default::default(),
+            liquidglass_controls: Default::default(),
             foreground: Texture::new(device, size, false, false)?,
             foreground_bounds: None,
             local: None,
@@ -202,7 +202,7 @@ impl Frame {
             regions: Vec::new(),
             rtv_cache: Vec::with_capacity(2),
             profiles: GlassConfigTable::uniform(GlassProfile {
-                material: ShellMaterial::LiquidGlass, options: LiquidShellOptions::default(),
+                material: ShellMaterial::Legacy, options: LiquidShellOptions::default(),
             }),
             scope: &GlassRegion::ALL,
             pointer: RimPointer::default(),
@@ -214,8 +214,8 @@ impl Frame {
     #[cfg(test)]
     pub fn set_options(&mut self, options: LiquidShellOptions) -> bool {
         let material = match options.style {
-            crate::config::LiquidGlassStyle::Classic => ShellMaterial::LiquidGlass,
-            crate::config::LiquidGlassStyle::Ios27 => ShellMaterial::Ios27Glass,
+            crate::config::LiquidGlassStyle::Classic => ShellMaterial::Legacy,
+            crate::config::LiquidGlassStyle::LiquidGlass => ShellMaterial::LiquidGlass,
         };
         self.set_profiles(GlassConfigTable::uniform(GlassProfile { material, options }).for_rendering(),
             &GlassRegion::ALL)
@@ -228,7 +228,7 @@ impl Frame {
         let previous_filter = self.filter_options();
         self.profiles = profiles;
         self.scope = scope;
-        self.ios27_controls = Default::default();
+        self.liquidglass_controls = Default::default();
         if previous_filter != self.filter_options() {
             self.invalidate_stats();
             self.revision = None;
@@ -240,16 +240,16 @@ impl Frame {
 
     fn filter_options(&self) -> (f32, bool, bool) {
         let mut classic = self.scope.iter().map(|&region| self.profiles.resolve(region))
-            .filter(|p| p.material == ShellMaterial::LiquidGlass);
+            .filter(|p| p.material == ShellMaterial::Legacy);
         let first = classic.next();
-        // iOS shares a fixed Kawase pyramid for wider blur. It evaluates light
+        // Liquid Glass shares a fixed Kawase pyramid for wider blur. It evaluates light
         // Gaussian blur on the raw crop, with radius chosen by each shell.
         if let Some(profile) = first {
             let blur = profile.options.blur.strength();
-            let shared = self.profiles.sample.is_none_or(|profile| profile.material != ShellMaterial::Ios27Glass) && self.scope.iter().all(|&region| {
+            let shared = self.profiles.sample.is_none_or(|profile| profile.material != ShellMaterial::LiquidGlass) && self.scope.iter().all(|&region| {
                 let p = self.profiles.resolve(region);
-                p.material != ShellMaterial::Ios27Glass
-                    && (p.material != ShellMaterial::LiquidGlass || p.options.blur.strength() == blur)
+                p.material != ShellMaterial::LiquidGlass
+                    && (p.material != ShellMaterial::Legacy || p.options.blur.strength() == blur)
             });
             (if shared { blur } else { 0.20 }, true, profile.options.text_contrast)
         } else {
@@ -273,8 +273,8 @@ impl Frame {
         self.mask.size
     }
 
-    pub(crate) fn is_ios27(&self) -> bool {
-        self.profiles.uses_ios27(self.scope)
+    pub(crate) fn is_liquidglass(&self) -> bool {
+        self.profiles.uses_liquidglass(self.scope)
     }
 
     fn adaptive_lod(options: LiquidShellOptions, dpi: f32) -> f32 {
@@ -284,26 +284,26 @@ impl Frame {
         (radius * dpi * 0.5).log2().max(0.0)
     }
 
-    pub(crate) fn set_ios27_content(
+    pub(crate) fn set_liquidglass_content(
         &mut self, coverage: Option<Matte>, controls: super::liquid_optics::Requests,
     ) {
         self.coverage_picture = coverage;
-        self.ios27_controls = controls;
+        self.liquidglass_controls = controls;
     }
 
-    pub(crate) fn draw_ios27_controls(
+    pub(crate) fn draw_liquidglass_controls(
         &self, optics: &mut super::liquid_optics::Optics, device: &ID3D11Device,
         context: &ID3D11DeviceContext, back: &ID3D11Texture2D, dpi: f32,
     ) {
-        if self.ios27_controls.is_empty() { return; }
+        if self.liquidglass_controls.is_empty() { return; }
         if let Some(target) = optics.prepare(device, back, self.size()) {
-            optics.draw_requests(device, context, back, &target, dpi, &self.ios27_controls);
+            optics.draw_requests(device, context, back, &target, dpi, &self.liquidglass_controls);
         }
     }
 
     pub(crate) fn quota_backdrop(&self, dpi: f32) -> Option<crate::graphics::theme::QuotaBackdrop> {
         let [w, h] = self.size();
-        if !self.profiles.any(self.scope, |m| m == ShellMaterial::LiquidGlass) { return None; }
+        if !self.profiles.any(self.scope, |m| m == ShellMaterial::Legacy) { return None; }
         self.quota_stats.map(|bytes| {
             crate::graphics::theme::QuotaBackdrop::new(bytes, (w as f32 / dpi, h as f32 / dpi))
         })
@@ -447,7 +447,7 @@ impl Frame {
             canvas.restore();
             if let Some(matte) = &coverage {
                 if !bounds.is_empty() {
-                    self.pack_ios27_coverage(matte, bounds, |region| plane.iter().any(|&i| regions[i].region == region));
+                    self.pack_liquidglass_coverage(matte, bounds, |region| plane.iter().any(|&i| regions[i].region == region));
                 }
             }
             if let Some(pixels) = self.mask_surface.peek_pixels() {
@@ -472,11 +472,11 @@ impl Frame {
         Ok(())
     }
 
-    fn pack_ios27_coverage(&mut self, coverage: &Matte, bounds: IRect, includes: impl Fn(GlassRegion) -> bool) {
+    fn pack_liquidglass_coverage(&mut self, coverage: &Matte, bounds: IRect, includes: impl Fn(GlassRegion) -> bool) {
         let [w, h] = self.size();
         let matte = self.coverage_surface.get_or_insert_with(|| {
             let info = ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Premul, None);
-            surfaces::raster(&info, None, None).expect("iOS 27 coverage surface")
+            surfaces::raster(&info, None, None).expect("Liquid Glass coverage surface")
         });
         let canvas = matte.canvas();
         canvas.save();
@@ -485,8 +485,8 @@ impl Frame {
         coverage.draw(canvas, includes);
         canvas.restore();
 
-        let samples = matte.peek_pixels().expect("iOS 27 coverage pixels");
-        let source = samples.bytes().expect("iOS 27 coverage bytes");
+        let samples = matte.peek_pixels().expect("Liquid Glass coverage pixels");
+        let source = samples.bytes().expect("Liquid Glass coverage bytes");
         let dest = self.mask_surface.canvas().access_top_layer_pixels().expect("shell mask pixels");
         let x = (bounds.left as usize * 4)..(bounds.right as usize * 4);
         for y in bounds.top as usize..bounds.bottom as usize {
@@ -894,36 +894,36 @@ impl Frame {
             if depth > 0.0 { uniforms.bezel[0] = depth / unit_px; }
             uniforms.shell_pointer = [self.pointer.xy[0], self.pointer.xy[1], self.pointer.level, depth];
             uniforms.shell_style[0] = match material {
-                ShellMaterial::Ios27Glass => 1.0,
+                ShellMaterial::LiquidGlass => 1.0,
                 ShellMaterial::DarkGlass => 2.0,
                 _ => 0.0,
             };
             uniforms.shell_style[1] = region.shell_profile.supports_bare_readouts() as u8 as f32;
-            if material == ShellMaterial::Ios27Glass {
-                uniforms.shell_style[2] = options.ios27.frost();
+            if material == ShellMaterial::LiquidGlass {
+                uniforms.shell_style[2] = options.liquidglass.frost();
                 uniforms.shell_style[3] = Self::adaptive_lod(options, dpi);
-                let ios27 = options.ios27;
+                let liquidglass = options.liquidglass;
                 let short_side = bounds.w.min(bounds.h);
-                uniforms.ios27_optics = ios27.optics(short_side, dpi);
-                let width = &mut uniforms.ios27_optics[1];
+                uniforms.liquidglass_optics = liquidglass.optics(short_side, dpi);
+                let width = &mut uniforms.liquidglass_optics[1];
                 if depth > 0.0 { *width = width.min(depth); }
-                uniforms.ios27_bevel = ios27.bevel_optics(short_side, *width, depth, dpi, refraction, dispersion);
-                uniforms.ios27_rim = [
-                    ios27.outline.strength(), ios27.background_dim.strength(),
-                    ios27.lift_alpha(), ios27.bevel_glint.strength(),
+                uniforms.liquidglass_bevel = liquidglass.bevel_optics(short_side, *width, depth, dpi, refraction, dispersion);
+                uniforms.liquidglass_rim = [
+                    liquidglass.outline.strength(), liquidglass.background_dim.strength(),
+                    liquidglass.lift_alpha(), liquidglass.bevel_glint.strength(),
                 ];
-                uniforms.ios27_face = ios27.face();
-                let inner = options.ios27_appearance.inner_blur.strength();
-                uniforms.ios27_inner = [(3.0 * inner * dpi).powi(2), (2.5 * inner).min(1.0), 0.0, 0.0];
-                uniforms.ios27_depth = ios27.depth(dpi);
-                uniforms.ios27_lens = ios27.lens();
-                let grazing = ios27.grazing_reflection.unwrap_or(ios27.reflection).strength();
-                uniforms.ios27_edge = [grazing, 0.0, 0.0, 0.0];
+                uniforms.liquidglass_face = liquidglass.face();
+                let inner = options.liquidglass_appearance.inner_blur.strength();
+                uniforms.liquidglass_inner = [(3.0 * inner * dpi).powi(2), (2.5 * inner).min(1.0), 0.0, 0.0];
+                uniforms.liquidglass_depth = liquidglass.depth(dpi);
+                uniforms.liquidglass_lens = liquidglass.lens();
+                let grazing = liquidglass.grazing_reflection.unwrap_or(liquidglass.reflection).strength();
+                uniforms.liquidglass_edge = [grazing, 0.0, 0.0, 0.0];
                 if let Some(rounded) = region.rounded {
                     uniforms.corners = [rounded.radius / unit_px; 4];
                     uniforms.field_corners = uniforms.corners;
                     if let Some(corner) = rounded.corner {
-                        uniforms.ios27_lens[3] = corner.reach / unit_px;
+                        uniforms.liquidglass_lens[3] = corner.reach / unit_px;
                         // The shell has no neighboring control lenses. Its corner knots
                         // use these existing constant slots without changing the layout.
                         uniforms.near_shape = corner.knots;
@@ -1059,24 +1059,24 @@ pub(crate) mod tests {
         let wallpaper = [background.b(), background.g(), background.r(), 255].repeat((width * height) as usize);
         unsafe { context.UpdateSubresource(&local.raw.image, 0, None, wallpaper.as_ptr().cast(), size[0] * 4, 0); }
         frame.local = Some(local);
-        let style = if material == crate::config::ShellMaterial::Ios27Glass { crate::config::LiquidGlassStyle::Ios27 }
+        let style = if material == crate::config::ShellMaterial::LiquidGlass { crate::config::LiquidGlassStyle::LiquidGlass }
             else { crate::config::LiquidGlassStyle::Classic };
         frame.set_options(LiquidShellOptions { style, ..Default::default() });
         frame.filter_and_queue_stats(&context, &pipeline, (0, 0)).unwrap();
-        let ios27 = frame.is_ios27();
+        let liquidglass = frame.is_liquidglass();
         let target = Texture::new(&device, size, true, false).unwrap();
         let info = ImageInfo::new((width, height), ColorType::BGRA8888, AlphaType::Premul, None);
         let mut surface = surfaces::raster(&info, None, None).unwrap();
         let mut ink = vec![0; wallpaper.len()];
         let mut matte = None;
-        let order = if ios27 { [true, false] } else { [false, true] };
+        let order = if liquidglass { [true, false] } else { [false, true] };
         let mut images = [Vec::new(), Vec::new()];
         for content in order {
             surface.canvas().clear(Color::TRANSPARENT);
             let mut draw = || backdrop::collect(|| surface::with_material(material, || surface::with_live_backdrop(true, ||
                 surface::with_shell_render(ShellRender::Studio, || paint(surface.canvas(), content)))));
-            let (_, regions) = if ios27 && content {
-                let (result, coverage) = crate::graphics::ios27::record(skia_safe::Rect::from_wh(width as f32, height as f32), draw);
+            let (_, regions) = if liquidglass && content {
+                let (result, coverage) = crate::graphics::liquidglass::record(skia_safe::Rect::from_wh(width as f32, height as f32), draw);
                 matte = coverage;
                 result
             } else {
@@ -1084,7 +1084,7 @@ pub(crate) mod tests {
             };
             assert!(regions.iter().all(|r| r.shell_profile.supports_bare_readouts()) && !regions.is_empty());
             assert!(surface.read_pixels(&info, &mut ink, width as usize * 4, (0, 0)));
-            frame.set_ios27_content(matte.clone(), Default::default());
+            frame.set_liquidglass_content(matte.clone(), Default::default());
             frame.upload_foreground(&context, &ink, size[0] * 4, regions).unwrap();
             frame.composite(&device, &context, &pipeline, &target.image, (0,0), 1.0).unwrap();
             images[usize::from(content)] = read_back(&device, &context, &target);
@@ -1273,13 +1273,13 @@ pub(crate) mod tests {
         let mut failures = Vec::new();
         let mut foreground = vec![0;bytes];
         let mut empty_ink = vec![0;bytes];
-        for (column,(style,material)) in [(LiquidGlassStyle::Classic,ShellMaterial::LiquidGlass),
-            (LiquidGlassStyle::Ios27,ShellMaterial::Ios27Glass)].into_iter().enumerate() {
+        for (column,(style,material)) in [(LiquidGlassStyle::Classic,ShellMaterial::Legacy),
+            (LiquidGlassStyle::LiquidGlass,ShellMaterial::LiquidGlass)].into_iter().enumerate() {
             app.store.cfg.set_shell_material(material);
             // Compare the same fixed light ink across the desktop sweep. The
             // dark reading preset is checked separately against a bright face.
-            if style == LiquidGlassStyle::Ios27 {
-                app.store.cfg.liquid_shell.ios27_appearance.ink = crate::config::Ios27Ink::Light;
+            if style == LiquidGlassStyle::LiquidGlass {
+                app.store.cfg.liquid_shell.liquidglass_appearance.ink = crate::config::LiquidGlassInk::Light;
             }
             // Popup placement reserves a material-specific margin for shadow.
             app.render_tasklet(scratch.canvas(), 1.0);
@@ -1312,24 +1312,24 @@ pub(crate) mod tests {
                     // The staging read forces completion before exercising the production asynchronous sampler.
                     let stats = read_back(&device,&context,&frame.stats);
                     assert_eq!(stats.len(),STATS_BYTES*2);
-                    let ios27 = style == LiquidGlassStyle::Ios27;
-                    if !ios27 { assert!(stats[STATS_BYTES..].iter().any(|x| *x!=0)); }
+                    let liquidglass = style == LiquidGlassStyle::LiquidGlass;
+                    if !liquidglass { assert!(stats[STATS_BYTES..].iter().any(|x| *x!=0)); }
                     frame.poll_stats(&context);
-                    let samples = if ios27 { None } else { frame.quota_backdrop(1.0) };
+                    let samples = if liquidglass { None } else { frame.quota_backdrop(1.0) };
                     scratch.canvas().clear(Color::TRANSPARENT);
                     let mut paint = || backdrop::collect(|| surface::with_material(material, || surface::with_live_backdrop(true, ||
                         surface::with_shell_render(surface::ShellRender::Studio, || theme::with_contrast(enhanced, ||
                             theme::with_quota_backdrop(samples, || app.render_tasklet(scratch.canvas(),1.)))))));
                     let (((((), used), regions), matte), shadows) = surface::collect_studio_shadows(|| {
-                        if ios27 {
-                            crate::graphics::ios27::record(Rect::from_wh(W as f32, H as f32), paint)
+                        if liquidglass {
+                            crate::graphics::liquidglass::record(Rect::from_wh(W as f32, H as f32), paint)
                         } else { (paint(), None) }
                     });
                     surface::paint_studio_shadows(scratch.canvas(), &regions, &shadows);
-                    assert_eq!(used, !ios27);
+                    assert_eq!(used, !liquidglass);
                     frame.record_quota_foreground(used);
                     let profiles:Vec<_> = regions.iter().map(|r|r.shell_profile).collect();
-                    let selector_profile = if ios27 { ShellProfile::QuotaSelector } else { ShellProfile::Clear };
+                    let selector_profile = if liquidglass { ShellProfile::QuotaSelector } else { ShellProfile::Clear };
                     assert_eq!(profiles, [ShellProfile::TaskbarCapsule, selector_profile, ShellProfile::Auto]);
                     assert!(scratch.read_pixels(&info,&mut foreground,W as usize*4,(0,0)));
                     // Reconstruct the selected tab beneath its icon and number.
@@ -1355,7 +1355,7 @@ pub(crate) mod tests {
                         }
                     }
                     let mut composite = |ink:&[u8]| {
-                        frame.set_ios27_content(matte.clone(), Default::default());
+                        frame.set_liquidglass_content(matte.clone(), Default::default());
                         frame.upload_foreground(&context,ink,W as u32*4,regions.clone()).unwrap();
                         frame.composite(&device,&context,&pipeline,&target.image,(0,0),1.).unwrap();
                         read_back(&device,&context,&target)
@@ -1367,7 +1367,7 @@ pub(crate) mod tests {
                     }
                     let mut scores = Vec::new();
                     for (index,(name,rect,goal)) in probes.into_iter().enumerate() {
-                        if ios27 {
+                        if liquidglass {
                             let mut pixels = Vec::new();
                             for y in rect.top.ceil() as i32..rect.bottom.floor() as i32 {
                                 let start = 4 * (W * y + rect.left.ceil() as i32) as usize;
@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
                                 if cr>strongest.0 {
                                     strongest=(cr, Color::from_rgb(ink[2],ink[1],ink[0]),Color::from_rgb(bg[2],bg[1],bg[0]));
                                 }
-                                let carries_brand = if ios27 {
+                                let carries_brand = if liquidglass {
                                     // The default capsule number is neutral. Branded icons keep their hue.
                                     index % 2 == 1 || (ink[0] > ink[2] && ink[2] > ink[1])
                                 } else { purple };
@@ -1404,7 +1404,7 @@ pub(crate) mod tests {
                                 stems+=usize::from(cr>=goal);
                             }
                         }
-                        if (!ios27 || row == 2) && stems < 5 {
+                        if (!liquidglass || row == 2) && stems < 5 {
                             failures.push(format!("{style:?} enhanced={enhanced} {label} {name}: {stems} pixels meet {goal}; best {best:.3}, strongest {strongest:?}"));
                         }
                         scores.push(format!("{best:.2}"));
@@ -1435,7 +1435,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ios27_taskbar_capsule_transmits_bright_desktop_without_changing_its_neighbors() {
+    fn liquidglass_taskbar_capsule_transmits_bright_desktop_without_changing_its_neighbors() {
         use crate::config::{LiquidGlassStyle, ShellMaterial};
         use crate::graphics::{surface, theme::{self, TextRole}};
         let (device, context) = create_warp();
@@ -1461,8 +1461,8 @@ pub(crate) mod tests {
             backdrop::push_studio_material(canvas, &island, material);
         }).1;
         let at = |x: usize, y: usize| 4 * (384 * y + x);
-        for (style, material) in [(LiquidGlassStyle::Classic, ShellMaterial::LiquidGlass),
-            (LiquidGlassStyle::Ios27, ShellMaterial::Ios27Glass)] {
+        for (style, material) in [(LiquidGlassStyle::Classic, ShellMaterial::Legacy),
+            (LiquidGlassStyle::LiquidGlass, ShellMaterial::LiquidGlass)] {
             let comparison = regions(surface.canvas(), ShellProfile::Clear, material);
             let taskbar = regions(surface.canvas(), ShellProfile::TaskbarCapsule, material);
             for enhanced in [false, true] {
@@ -1514,7 +1514,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ios27_shell_and_cards_transmit_bright_backdrops_under_fixed_ink() {
+    fn liquidglass_shell_and_cards_transmit_bright_backdrops_under_fixed_ink() {
         use crate::config::{LiquidGlassStyle, ShellMaterial};
         use crate::graphics::{surface, theme::{self, TextRole}};
 
@@ -1539,8 +1539,8 @@ pub(crate) mod tests {
         let fonts = crate::assets::fonts::FontSystem::load();
         let mut render = |style, profile, enhanced| {
             let material = match style {
-                LiquidGlassStyle::Classic => ShellMaterial::LiquidGlass,
-                LiquidGlassStyle::Ios27 => ShellMaterial::Ios27Glass,
+                LiquidGlassStyle::Classic => ShellMaterial::Legacy,
+                LiquidGlassStyle::LiquidGlass => ShellMaterial::LiquidGlass,
             };
             frame.set_options(LiquidShellOptions { style, text_contrast: enhanced, ..Default::default() });
             frame.filter_and_queue_stats(&context, &pipeline, (0, 0)).unwrap();
@@ -1577,9 +1577,9 @@ pub(crate) mod tests {
                     }
                 }
             }));
-            if style == LiquidGlassStyle::Ios27 {
-                let (_, coverage) = crate::graphics::ios27::record(skia_safe::Rect::from_wh(384., 160.), paint);
-                frame.set_ios27_content(coverage, Default::default());
+            if style == LiquidGlassStyle::LiquidGlass {
+                let (_, coverage) = crate::graphics::liquidglass::record(skia_safe::Rect::from_wh(384., 160.), paint);
+                frame.set_liquidglass_content(coverage, Default::default());
             } else {
                 paint();
             }
@@ -1593,19 +1593,19 @@ pub(crate) mod tests {
         };
         let at = |x: usize, y: usize| (y * 384 + x) * 4;
         let classic_clear = render(LiquidGlassStyle::Classic, ShellProfile::Clear, false);
-        let ios_clear = render(LiquidGlassStyle::Ios27, ShellProfile::Clear, true);
+        let liquidglass_clear = render(LiquidGlassStyle::LiquidGlass, ShellProfile::Clear, true);
         let white = at(144, 36);
-        assert_eq!(&ios_clear[white..white+4], &[255; 4]);
+        assert_eq!(&liquidglass_clear[white..white+4], &[255; 4]);
         let rim = at(4, 80);
-        assert!(classic_clear[rim].abs_diff(ios_clear[rim]) >= 3, "new Clear facet should differ");
-        let normal = render(LiquidGlassStyle::Ios27, ShellProfile::Auto, false);
-        let boosted = render(LiquidGlassStyle::Ios27, ShellProfile::Auto, true);
+        assert!(classic_clear[rim].abs_diff(liquidglass_clear[rim]) >= 3, "new Clear facet should differ");
+        let normal = render(LiquidGlassStyle::LiquidGlass, ShellProfile::Auto, false);
+        let boosted = render(LiquidGlassStyle::LiquidGlass, ShellProfile::Auto, true);
         let classic = render(LiquidGlassStyle::Classic, ShellProfile::Auto, true);
-        assert_eq!(normal[white], ios_clear[white], "Regular center should retain the wallpaper white point");
+        assert_eq!(normal[white], liquidglass_clear[white], "Regular center should retain the wallpaper white point");
         assert_eq!(boosted[white], normal[white], "text contrast should not darken the outer shell");
         assert!(classic[white] > 148 && classic[white] < 158, "preserve shipped Classic white point");
         let dark = at(48, 36);
-        assert_eq!(boosted[dark], 20, "iOS 27 glass should transmit the original black level");
+        assert_eq!(boosted[dark], 20, "Liquid Glass should transmit the original black level");
         // The inner cards pass through the same Skia upload and D3D compositor as real panels.
         // Compare small ink with neighboring pixels on its own face, across four wallpapers.
         for (image, positions) in [(&boosted, &[66][..]), (&classic, &[66, 162, 258, 318][..])] {
@@ -1773,5 +1773,5 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
-#[path = "ios27_tests.rs"]
-pub(crate) mod ios27_tests;
+#[path = "liquidglass_tests.rs"]
+pub(crate) mod liquidglass_tests;

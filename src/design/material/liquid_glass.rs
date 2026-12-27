@@ -15,7 +15,7 @@ const fn status_badge(fill_alpha: u8, edge_alpha: u8) -> BadgePalette {
     }
 }
 
-pub(super) const LIQUID_GLASS: MaterialPalette = MaterialPalette {
+pub(super) const LEGACY: MaterialPalette = MaterialPalette {
     text: TextPalette {
         primary: rgb(248,251,255), secondary: rgba(235,243,255,205),
         tertiary: rgba(215,228,245,198), muted: rgba(205,219,238,194), on_solid: rgb(14,22,34),
@@ -89,11 +89,11 @@ pub(super) const LIQUID_GLASS: MaterialPalette = MaterialPalette {
 };
 
 // Surface opacity is independent of foreground polarity.
-const fn ios27_face(fill: u8, crest: u8, foot: u8, width: f32, adaptive: f32) -> SurfaceStyle {
+const fn liquidglass_face(fill: u8, crest: u8, foot: u8, width: f32, adaptive: f32) -> SurfaceStyle {
     SurfaceStyle { width, adaptive, ..glass_face(white(fill), white(crest), rgba(0, 0, 0, foot)) }
 }
 
-pub(super) const IOS27_GLASS: MaterialPalette = MaterialPalette {
+pub(super) const LIQUIDGLASS: MaterialPalette = MaterialPalette {
     text: TextPalette {
         primary: white(245), secondary: white(199), tertiary: white(158), muted: white(128),
         on_solid: rgb(16,16,18),
@@ -115,14 +115,14 @@ pub(super) const IOS27_GLASS: MaterialPalette = MaterialPalette {
         nested: SurfaceStyle { width: 0.7, ..glass_card(white(11), white(9), white(51), rgba(0, 0, 0, 18)) },
         hover: face(white(24), rgba(112,112,112,38), 1.0),
         well: face(white(18), rgba(112,112,112,38), 0.75),
-        active: ios27_face(36, 167, 49, 0.85, 1.0),
-        track: ios27_face(18, 46, 22, 0.75, 0.0),
-        selected: ios27_face(76, 153, 43, 0.8, 0.0),
-        thumb: SurfaceStyle { lower_fill: Some(rgb(215, 224, 233)), ..ios27_face(251, 247, 62, 0.8, 1.0) },
+        active: liquidglass_face(36, 167, 49, 0.85, 1.0),
+        track: liquidglass_face(18, 46, 22, 0.75, 0.0),
+        selected: liquidglass_face(76, 153, 43, 0.8, 0.0),
+        thumb: SurfaceStyle { lower_fill: Some(rgb(215, 224, 233)), ..liquidglass_face(251, 247, 62, 0.8, 1.0) },
     },
     buttons: Buttons {
-        glass: ios27_face(0, 139, 33, 0.85, 1.0),
-        icon: ios27_face(0, 126, 27, 0.85, 1.0),
+        glass: liquidglass_face(0, 139, 33, 0.85, 1.0),
+        icon: liquidglass_face(0, 126, 27, 0.85, 1.0),
         ghost: face(white(22), NONE, 0.0),
         solid: face(rgb(245,245,247), white(180), 1.0),
         accent_foreground: rgb(16,16,18), accent_stroke: white(79), accent_width: 1.0,
@@ -139,8 +139,8 @@ pub(super) const IOS27_GLASS: MaterialPalette = MaterialPalette {
     }),
     status: Some(StatusReadability {
         text_luma: 240.0, icon_luma: 203.0,
-        badge: BadgePalette { surface: ios27_face(207, 100, 30, 0.75, 0.0) },
-        enhanced_badge: BadgePalette { surface: ios27_face(227, 126, 30, 0.75, 0.0) },
+        badge: BadgePalette { surface: liquidglass_face(207, 100, 30, 0.75, 0.0) },
+        enhanced_badge: BadgePalette { surface: liquidglass_face(227, 126, 30, 0.75, 0.0) },
     }),
     enhanced: Some(EnhancedContrast {
         text: TextPalette {
@@ -151,29 +151,29 @@ pub(super) const IOS27_GLASS: MaterialPalette = MaterialPalette {
     }),
 };
 
-pub(super) fn ios27_text(ctx: UiCtx, role: TextRole) -> Color {
+pub(super) fn liquidglass_text(ctx: UiCtx, role: TextRole) -> Color {
     use TextRole::*;
     let gray = |value| rgb(value, value, value);
-    if ctx.ios27_dark_ink() {
+    if ctx.liquidglass_dark_ink() {
         match role {
             Primary => gray(if ctx.enhanced { 14 } else { 24 }),
             Secondary => gray(if ctx.enhanced { 36 } else { 52 }),
             Tertiary => gray(if ctx.enhanced { 55 } else { 70 }),
             Muted | Placeholder => gray(if ctx.enhanced { 70 } else { 84 }),
             Disabled => gray(96),
-            Link => ios27_accent(ctx, AccentRole::Blue),
+            Link => liquidglass_accent(ctx, AccentRole::Blue),
             LinkHover => accent_strength(ctx, rgb(0, 48, 112)),
             Code => gray(36),
             OnAccent => Color::WHITE,
-            OnImmersive | OnSolidButton => IOS27_GLASS.text(role, ctx.enhanced),
+            OnImmersive | OnSolidButton => LIQUIDGLASS.text(role, ctx.enhanced),
         }
     } else {
-        IOS27_GLASS.text(role, ctx.enhanced)
+        LIQUIDGLASS.text(role, ctx.enhanced)
     }
 }
 
-pub(super) fn ios27_accent(ctx: UiCtx, role: AccentRole) -> Color {
-    let base = if ctx.ios27_dark_ink() {
+pub(super) fn liquidglass_accent(ctx: UiCtx, role: AccentRole) -> Color {
+    let base = if ctx.liquidglass_dark_ink() {
         match role {
             AccentRole::Blue => rgb(0, 72, 150),
             AccentRole::Cyan => rgb(0, 81, 114),
@@ -185,13 +185,13 @@ pub(super) fn ios27_accent(ctx: UiCtx, role: AccentRole) -> Color {
             AccentRole::Orange => rgb(123, 54, 0),
         }
     } else {
-        IOS27_GLASS.accent(role)
+        LIQUIDGLASS.accent(role)
     };
     accent_strength(ctx, base)
 }
 
-pub(super) fn ios27_fill_accent(ctx: UiCtx, role: AccentRole) -> Color {
-    let base = match (role, ctx.ios27_dark_ink()) {
+pub(super) fn liquidglass_fill_accent(ctx: UiCtx, role: AccentRole) -> Color {
+    let base = match (role, ctx.liquidglass_dark_ink()) {
         (AccentRole::Blue, true) => rgb(0, 122, 255), (AccentRole::Blue, false) => rgb(10, 132, 255),
         (AccentRole::Cyan, true) => rgb(50, 173, 230), (AccentRole::Cyan, false) => rgb(100, 210, 255),
         (AccentRole::Mint, true) => rgb(0, 199, 190), (AccentRole::Mint, false) => rgb(99, 230, 226),
@@ -205,7 +205,7 @@ pub(super) fn ios27_fill_accent(ctx: UiCtx, role: AccentRole) -> Color {
 }
 
 fn accent_strength(ctx: UiCtx, base: Color) -> Color {
-    let strength = ctx.ios27.accent_strength;
+    let strength = ctx.liquidglass.accent_strength;
     if !strength.enabled || strength.amount >= 100 { return base; }
     let y = luminance(base);
     let gray = if y <= 0.0031308 { 12.92 * y } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };

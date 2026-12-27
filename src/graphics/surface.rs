@@ -1,6 +1,6 @@
 use super::{backdrop, shape::outline};
 use crate::assets::tokens::colors;
-use crate::config::{GlassProfile, Ios27GlassOptions, ShellMaterial};
+use crate::config::{GlassProfile, LiquidGlassOptions, ShellMaterial};
 use skia_safe::{
     gradient_shader, BlurStyle, Canvas, ClipOp, Color, IRect, MaskFilter, Paint, Path, Point, Rect,
     TileMode,
@@ -49,7 +49,7 @@ pub(crate) fn has_live_backdrop() -> bool { LIVE_BACKDROP.get() }
 pub enum ShellRender {
     Default,
     DarkFallback,
-    Ios27Host(Ios27GlassOptions),
+    LiquidGlassHost(LiquidGlassOptions),
     Studio,
 }
 
@@ -63,8 +63,8 @@ pub fn current_material() -> ShellMaterial {
 
 pub(crate) fn effective_material(material: ShellMaterial) -> ShellMaterial {
     match (material, SHELL_RENDER.get()) {
-        (ShellMaterial::LiquidGlass | ShellMaterial::Ios27Glass, ShellRender::DarkFallback)
-        | (ShellMaterial::LiquidGlass, ShellRender::Ios27Host(_)) => ShellMaterial::DarkGlass,
+        (ShellMaterial::Legacy | ShellMaterial::LiquidGlass, ShellRender::DarkFallback)
+        | (ShellMaterial::Legacy, ShellRender::LiquidGlassHost(_)) => ShellMaterial::DarkGlass,
         _ => material,
     }
 }
@@ -142,8 +142,8 @@ pub(crate) fn draw_panel_outline(canvas: &Canvas, path: &Path, rounded: Option<(
         backdrop::push_studio_shell(canvas, path, material, rounded);
     } else if live && material != ShellMaterial::Plain {
         backdrop::push_canvas_path(canvas, path, material);
-        if let (ShellMaterial::Ios27Glass, ShellRender::Ios27Host(_)) = (material, SHELL_RENDER.get()) {
-            let options = ios27_options();
+        if let (ShellMaterial::LiquidGlass, ShellRender::LiquidGlassHost(_)) = (material, SHELL_RENDER.get()) {
+            let options = liquidglass_options();
             let lift = options.lift_alpha();
             let opacity = 1.0 - (1.0 - options.background_dim.strength()) * (1.0 - lift);
             if opacity > 0.0 {
@@ -157,15 +157,15 @@ pub(crate) fn draw_panel_outline(canvas: &Canvas, path: &Path, rounded: Option<(
     paint_panel_shell(canvas, path, rounded, shadow, rim, material, live, studio);
 }
 
-fn ios27_options() -> Ios27GlassOptions {
-    if let Some(sample) = glass_sample() { return sample.options.ios27; }
+fn liquidglass_options() -> LiquidGlassOptions {
+    if let Some(sample) = glass_sample() { return sample.options.liquidglass; }
     use crate::design::context::{glass_profile, UiCtx};
     if let Some(profile) = glass_profile(UiCtx::current().region) {
-        return profile.options.ios27;
+        return profile.options.liquidglass;
     }
     match SHELL_RENDER.get() {
-        ShellRender::Ios27Host(options) => options,
-        _ => Ios27GlassOptions::default(),
+        ShellRender::LiquidGlassHost(options) => options,
+        _ => LiquidGlassOptions::default(),
     }
 }
 
@@ -174,7 +174,7 @@ pub(crate) struct StudioShadow {
     rounded: Option<(Rect, f32)>,
     matrix: skia_safe::Matrix,
     clip: skia_safe::IRect,
-    options: Ios27GlassOptions,
+    options: LiquidGlassOptions,
     opacity: f32,
 }
 
@@ -199,14 +199,14 @@ pub(crate) fn paint_studio_shadows(canvas: &Canvas, regions: &[backdrop::Backdro
         // difference clips above.
         canvas.concat(&shadow.matrix);
         let bands = shadow.rounded.and_then(|(bounds, radius)| shadow_bands(canvas, bounds, radius, shadow.options));
-        draw_ios27_shadow(canvas, &shadow.path, shadow.options, shadow.opacity, skia_safe::BlendMode::DstOver, bands);
+        draw_liquidglass_shadow(canvas, &shadow.path, shadow.options, shadow.opacity, skia_safe::BlendMode::DstOver, bands);
         canvas.restore();
     }
     canvas.restore();
 }
 
-fn emit_ios27_shadow(canvas: &Canvas, path: &Path, rounded: Option<(Rect, f32)>,
-    options: Ios27GlassOptions, opacity: f32) {
+fn emit_liquidglass_shadow(canvas: &Canvas, path: &Path, rounded: Option<(Rect, f32)>,
+    options: LiquidGlassOptions, opacity: f32) {
     if opacity <= 0.0 || options.shadow_padding() == [0.0; 2] { return; }
 
     // This inset swatch sits on the settings glass and previews its own shadow.
@@ -221,11 +221,11 @@ fn emit_ios27_shadow(canvas: &Canvas, path: &Path, rounded: Option<(Rect, f32)>,
         true
     });
     if !recorded {
-        draw_ios27_shadow(canvas, path, options, opacity, skia_safe::BlendMode::SrcOver, None);
+        draw_liquidglass_shadow(canvas, path, options, opacity, skia_safe::BlendMode::SrcOver, None);
     }
 }
 
-fn shadow_bands(canvas: &Canvas, bounds: Rect, radius: f32, options: Ios27GlassOptions) -> Option<[IRect; 4]> {
+fn shadow_bands(canvas: &Canvas, bounds: Rect, radius: f32, options: LiquidGlassOptions) -> Option<[IRect; 4]> {
     let matrix = canvas.local_to_device_as_3x3();
     if !matrix.rect_stays_rect() { return None; }
     let corner = super::shape::optical_corner(bounds, radius)?.reach;
@@ -246,7 +246,7 @@ fn shadow_bands(canvas: &Canvas, bounds: Rect, radius: f32, options: Ios27GlassO
     ])
 }
 
-fn draw_ios27_shadow(canvas: &Canvas, path: &Path, options: Ios27GlassOptions,
+fn draw_liquidglass_shadow(canvas: &Canvas, path: &Path, options: LiquidGlassOptions,
     scale: f32, blend: skia_safe::BlendMode, bands: Option<[IRect; 4]>) {
     let layers = [options.ambient_shadow(), options.contact_shadow()];
     if scale <= 0.0 { return; }
@@ -305,8 +305,8 @@ fn paint_panel_shell(canvas: &Canvas, path: &Path, rounded: Option<(Rect, f32)>,
         draw_shell(canvas, path, shadow, rim);
         return;
     }
-    if shadow > 0.0 && material == ShellMaterial::Ios27Glass {
-        emit_ios27_shadow(canvas, path, rounded, ios27_options(), shadow);
+    if shadow > 0.0 && material == ShellMaterial::LiquidGlass {
+        emit_liquidglass_shadow(canvas, path, rounded, liquidglass_options(), shadow);
     } else if shadow > 0.0 {
         canvas.save();
         canvas.clip_path(path, ClipOp::Difference, true);
@@ -333,12 +333,12 @@ fn paint_panel_shell(canvas: &Canvas, path: &Path, rounded: Option<(Rect, f32)>,
 
     if studio { return; }
 
-    if material == ShellMaterial::Ios27Glass {
+    if material == ShellMaterial::LiquidGlass {
         if !has_backdrop {
             canvas.draw_path(path, &fill_paint(super::theme::shell_substrate(material)));
         }
         let bounds = path.bounds();
-        let outline = ios27_options().outline.strength();
+        let outline = liquidglass_options().outline.strength();
         if outline > 0.0 {
             let small = ((104.0 - bounds.width().min(bounds.height())) / (104.0 - 48.0)).clamp(0.0, 1.0);
             let small = small * small * (3.0 - 2.0 * small);
@@ -360,8 +360,8 @@ fn paint_panel_shell(canvas: &Canvas, path: &Path, rounded: Option<(Rect, f32)>,
     }
 
     let color = match material {
-        ShellMaterial::LiquidGlass if has_backdrop => colors::with_alpha(super::theme::shell_substrate(material), 0.32),
-        ShellMaterial::LiquidGlass => super::theme::shell_substrate(material),
+        ShellMaterial::Legacy if has_backdrop => colors::with_alpha(super::theme::shell_substrate(material), 0.32),
+        ShellMaterial::Legacy => super::theme::shell_substrate(material),
         _ if has_backdrop => colors::rgba(15, 22, 32, 110),
         _ => colors::with_alpha(super::theme::shell_substrate(material), 230.0 / 255.0),
     };
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn shadow_bands_match_the_untiled_shadow() {
-        let mut options = Ios27GlassOptions::default();
+        let mut options = LiquidGlassOptions::default();
         options.outer_shadow.amount = 78;
         options.shadow_blur.amount = 73;
         options.contact_shadow.amount = 82;
@@ -501,7 +501,7 @@ mod tests {
                 canvas.clip_path(&path.with_transform(&matrix), ClipOp::Difference, true);
                 canvas.scale((dpi, dpi));
                 let bands = use_bands.then(|| shadow_bands(canvas, bounds, radius, options).unwrap());
-                draw_ios27_shadow(canvas, &path, options, 0.81, skia_safe::BlendMode::DstOver, bands);
+                draw_liquidglass_shadow(canvas, &path, options, 0.81, skia_safe::BlendMode::DstOver, bands);
                 surface.peek_pixels().unwrap().bytes().unwrap().to_vec()
             };
             let original = draw(false);
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn inline_capsules_show_the_card_and_leave_the_native_backdrop_unchanged() {
         let path = outline(Rect::from_xywh(2.0, 2.0, 36.0, 32.0), 12.0);
-        for material in [ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             let mut surface = surfaces::raster_n32_premul((40, 40)).unwrap();
             let mut center = |bg| {
                 surface.canvas().clear(bg);
@@ -539,16 +539,16 @@ mod tests {
     }
 
     #[test]
-    fn ios27_host_backdrop_uses_the_same_neutral_dimming() {
+    fn liquidglass_host_backdrop_uses_the_same_neutral_dimming() {
         let mut raster = surfaces::raster_n32_premul((120, 100)).unwrap();
         let path = outline(Rect::from_xywh(10.0, 10.0, 100.0, 80.0), 14.0);
-        let mut options = Ios27GlassOptions::default();
+        let mut options = LiquidGlassOptions::default();
         options.background_dim.amount = 40;
         let canvas = raster.canvas();
         canvas.clear(Color::from_rgb(240, 120, 60));
         let (_, regions) = backdrop::collect(|| with_live_backdrop(true, || {
-            with_shell_render(ShellRender::Ios27Host(options), || {
-                draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            with_shell_render(ShellRender::LiquidGlassHost(options), || {
+                draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::LiquidGlass);
             });
         }));
 
@@ -559,18 +559,18 @@ mod tests {
     }
 
     #[test]
-    fn ios27_host_lift_composites_with_dim_without_adding_a_hue() {
+    fn liquidglass_host_lift_composites_with_dim_without_adding_a_hue() {
         let mut raster = surfaces::raster_n32_premul((120, 100)).unwrap();
         let path = outline(Rect::from_xywh(10.0, 10.0, 100.0, 80.0), 14.0);
-        let mut options = Ios27GlassOptions::default();
+        let mut options = LiquidGlassOptions::default();
         options.background_dim.amount = 50;
         options.background_lift.amount = 80;
         let canvas = raster.canvas();
         let desktop = Color::from_rgb(80, 80, 80);
         canvas.clear(desktop);
         let (_, regions) = backdrop::collect(|| with_live_backdrop(true, || {
-            with_shell_render(ShellRender::Ios27Host(options), || {
-                draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::Ios27Glass);
+            with_shell_render(ShellRender::LiquidGlassHost(options), || {
+                draw_panel_shell(canvas, &path, 0.0, 0.0, ShellMaterial::LiquidGlass);
             });
         }));
 
@@ -604,8 +604,8 @@ mod tests {
         use crate::graphics::theme::lens_substrate;
         let mut raster = surfaces::raster_n32_premul((100, 70)).unwrap();
         let path = outline(Rect::from_xywh(4.0, 4.0, 92.0, 62.0), 14.0);
-        with_material(ShellMaterial::LiquidGlass, || with_live_backdrop(false, || {
-            draw_panel_shell(raster.canvas(), &path, 0.0, 0.0, ShellMaterial::LiquidGlass);
+        with_material(ShellMaterial::Legacy, || with_live_backdrop(false, || {
+            draw_panel_shell(raster.canvas(), &path, 0.0, 0.0, ShellMaterial::Legacy);
             let center = raster.peek_pixels().unwrap().get_color((50, 35));
             assert_eq!(center, lens_substrate());
             assert!(text(TextRole::Primary).r().saturating_sub(center.r()) > 150);

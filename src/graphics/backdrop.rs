@@ -91,7 +91,7 @@ impl BackdropRegion {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Layer { Dark, Liquid, LiquidEdge, Ios27, Studio }
+enum Layer { Dark, Liquid, LiquidEdge, LiquidGlass, Studio }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ShellProfile {
@@ -101,7 +101,7 @@ pub(crate) enum ShellProfile {
     Clear,
     /// Compact taskbar cap.
     TaskbarCapsule,
-    /// The iOS 27 provider strip follows its real Skia contour around the corners.
+    /// The Liquid Glass provider strip follows its real Skia contour around the corners.
     QuotaSelector,
     /// Use the animated silhouette for the joining and separating islands.
     Contour,
@@ -159,7 +159,7 @@ pub fn push_canvas_path(canvas: &skia_safe::Canvas, path: &Path, material: Shell
 
 #[cfg(test)]
 pub fn push_studio_path(canvas: &skia_safe::Canvas, path: &Path) {
-    push_studio_material(canvas, path, ShellMaterial::LiquidGlass);
+    push_studio_material(canvas, path, ShellMaterial::Legacy);
 }
 
 #[cfg(test)]
@@ -198,7 +198,7 @@ fn push_path(canvas: &skia_safe::Canvas, path: &Path, material: ShellMaterial, s
         }
         let mut shell_profile = SHELL_PROFILE.get();
         let mut optical_shape = None;
-        if studio && material == ShellMaterial::Ios27Glass {
+        if studio && material == ShellMaterial::LiquidGlass {
             if let Some((bounds, radius)) = rounded {
                 let scale = matrix.scale_x();
                 let uniform = scale > 0.0 && (scale - matrix.scale_y()).abs() < 0.001
@@ -217,8 +217,8 @@ fn push_path(canvas: &skia_safe::Canvas, path: &Path, material: ShellMaterial, s
         }
         let layer = match (studio, material) {
             (true, _) => Layer::Studio,
-            (false, ShellMaterial::Ios27Glass) => Layer::Ios27,
-            (false, ShellMaterial::LiquidGlass) => Layer::Liquid,
+            (false, ShellMaterial::LiquidGlass) => Layer::LiquidGlass,
+            (false, ShellMaterial::Legacy) => Layer::Liquid,
             _ => Layer::Dark,
         };
         let region = crate::design::context::UiCtx::current().region;
@@ -526,7 +526,7 @@ impl IGraphicsEffectD2D1Interop_Impl for GlassHighlights_Impl {
 struct BrushCache {
     dpi_bucket: i32,
     brushes: [Option<CompositionBrush>; 3],
-    ios27_blur: [Option<(i32, CompositionBrush)>; GlassRegion::ALL.len() + 1],
+    liquidglass_blur: [Option<(i32, CompositionBrush)>; GlassRegion::ALL.len() + 1],
 }
 
 pub struct CompositionRuntime {
@@ -563,22 +563,22 @@ impl CompositionRuntime {
             brush_cache: RefCell::new(BrushCache {
                 dpi_bucket: 100,
                 brushes: [Some(initial_brush), None, None],
-                ios27_blur: Default::default(),
+                liquidglass_blur: Default::default(),
             }),
         })
     }
 
-    fn brush(&self, layer: Layer, dpi_scale: f32, ios27_sigma: i32, slot: usize) -> WinResult<CompositionBrush> {
-        if layer == Layer::Ios27 {
-            if ios27_sigma == 0 { return self.host_backdrop.cast(); }
+    fn brush(&self, layer: Layer, dpi_scale: f32, liquidglass_sigma: i32, slot: usize) -> WinResult<CompositionBrush> {
+        if layer == Layer::LiquidGlass {
+            if liquidglass_sigma == 0 { return self.host_backdrop.cast(); }
             let mut cache = self.brush_cache.borrow_mut();
-            let entry = &mut cache.ios27_blur[slot];
+            let entry = &mut cache.liquidglass_blur[slot];
             if let Some((cached, brush)) = entry {
-                if *cached == ios27_sigma { return Ok(brush.clone()); }
+                if *cached == liquidglass_sigma { return Ok(brush.clone()); }
             }
-            let brush = self.build_ios27_blur(ios27_sigma as f32)
+            let brush = self.build_liquidglass_blur(liquidglass_sigma as f32)
                 .or_else(|_| self.host_backdrop.cast())?;
-            *entry = Some((ios27_sigma, brush.clone()));
+            *entry = Some((liquidglass_sigma, brush.clone()));
             return Ok(brush);
         }
         let bucket = (dpi_scale.clamp(0.75, 4.0) * 100.0).round() as i32;
@@ -591,7 +591,7 @@ impl CompositionRuntime {
             Layer::Dark => 0,
             Layer::Liquid => 1,
             Layer::LiquidEdge => 2,
-            Layer::Ios27 | Layer::Studio => return Err(E_INVALIDARG.into()),
+            Layer::LiquidGlass | Layer::Studio => return Err(E_INVALIDARG.into()),
         };
         if let Some(brush) = &cache.brushes[index] {
             return Ok(brush.clone());
@@ -605,11 +605,11 @@ impl CompositionRuntime {
         Ok(brush)
     }
 
-    fn build_ios27_blur(&self, sigma: f32) -> WinResult<CompositionBrush> {
+    fn build_liquidglass_blur(&self, sigma: f32) -> WinResult<CompositionBrush> {
         let source_name = HSTRING::from("backdrop");
         let source = CompositionEffectSourceParameter::Create(&source_name)?.cast()?;
         let blur: IGraphicsEffect = GaussianBlurNode {
-            name: RefCell::new(HSTRING::from("Ios27Blur")),
+            name: RefCell::new(HSTRING::from("LiquidGlassBlur")),
             sigma,
             source,
         }.into();
@@ -757,7 +757,7 @@ pub struct WindowBackdrop {
     last_win_rect: (i32, i32, i32, i32),
     last_regions: Vec<BackdropRegion>,
     last_dpi: f32,
-    last_ios27_sigma: [i32; GlassRegion::ALL.len() + 1],
+    last_liquidglass_sigma: [i32; GlassRegion::ALL.len() + 1],
 }
 
 impl WindowBackdrop {
@@ -825,7 +825,7 @@ impl WindowBackdrop {
             last_win_rect: (0, 0, 1, 1),
             last_regions: Vec::new(),
             last_dpi: 0.0,
-            last_ios27_sigma: Default::default(),
+            last_liquidglass_sigma: Default::default(),
         })
     }
 
@@ -906,18 +906,18 @@ impl WindowBackdrop {
         }
 
         // Quantize native blur to whole pixels so slider movement can reuse brushes.
-        let mut ios27_sigma = [0; GlassRegion::ALL.len() + 1];
-        for reg in regions.iter().filter(|reg| reg.layer == Layer::Ios27) {
+        let mut liquidglass_sigma = [0; GlassRegion::ALL.len() + 1];
+        for reg in regions.iter().filter(|reg| reg.layer == Layer::LiquidGlass) {
             let profile = reg.sample.unwrap_or_else(|| profiles.resolve(reg.region));
             let blur = profile.options.blur_for_region(reg.region);
-            ios27_sigma[reg.brush_slot()] = (8.0 * blur * dpi_scale).round() as i32;
+            liquidglass_sigma[reg.brush_slot()] = (8.0 * blur * dpi_scale).round() as i32;
         }
         let dpi_changed = (self.last_dpi - dpi_scale).abs() > 0.005;
         let pos_changed = self.last_owner_pos != owner_pos;
         if self.shown
             && !dpi_changed
             && !pos_changed
-            && self.last_ios27_sigma == ios27_sigma
+            && self.last_liquidglass_sigma == liquidglass_sigma
             && self.last_regions.len() == regions.len()
             && self
                 .last_regions
@@ -982,7 +982,7 @@ impl WindowBackdrop {
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(reg) = regions.get(idx) {
                 let brush_slot = reg.brush_slot();
-                let sigma = ios27_sigma[brush_slot];
+                let sigma = liquidglass_sigma[brush_slot];
                 let Ok(brush) = runtime.brush(reg.layer, dpi_scale, sigma, brush_slot) else {
                     let _ = slot.visual.SetIsVisible(false);
                     continue;
@@ -1037,7 +1037,7 @@ impl WindowBackdrop {
         self.last_regions.clear();
         self.last_regions.extend_from_slice(regions);
         self.last_dpi = dpi_scale;
-        self.last_ios27_sigma = ios27_sigma;
+        self.last_liquidglass_sigma = liquidglass_sigma;
     }
 }
 
@@ -1062,7 +1062,7 @@ mod tests {
         for layer in [Layer::Dark, Layer::Liquid, Layer::LiquidEdge] {
             runtime.brush(layer, 1.5, 0, 0).expect("glass brush");
         }
-        runtime.build_ios27_blur(7.0).expect("iOS 27 native frost brush");
+        runtime.build_liquidglass_blur(7.0).expect("Liquid Glass native frost brush");
         let rect = Rect::from_xywh(10.0, 20.0, 40.0, 40.0);
         let path = crate::graphics::shape::outline(rect, 20.0);
         let region = BackdropRegion { path, rect, opacity: 1.0, shell_profile: ShellProfile::Auto,
@@ -1109,7 +1109,7 @@ mod tests {
     fn liquid_edge_covers_only_the_inside_of_the_shell() {
         let mut surface = skia_safe::surfaces::raster_n32_premul((120, 100)).unwrap();
         let shape = crate::graphics::shape::outline(Rect::from_xywh(10., 10., 100., 80.), 20.);
-        let (_, layers) = collect(|| push_canvas_path(surface.canvas(), &shape, ShellMaterial::LiquidGlass));
+        let (_, layers) = collect(|| push_canvas_path(surface.canvas(), &shape, ShellMaterial::Legacy));
         assert_eq!(layers.len(), 2);
         assert_eq!(layers[1].layer, Layer::LiquidEdge);
         assert!(layers[1].path.contains((60., 12.)));

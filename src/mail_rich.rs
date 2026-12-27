@@ -2329,7 +2329,7 @@ mod tests {
         let mut view = RichMailView::new();
         let html = r#"<p><code>CODE</code> <a href="https://example.com">链接</a> untouched</p>"#;
         let mut ctx = StyleContext::current();
-        ctx.material = crate::config::ShellMaterial::LiquidGlass;
+        ctx.material = crate::config::ShellMaterial::Legacy;
         ctx.scope(|| {
             view.sync(&fonts, "pair", Some(html), "", None, 400.0, 24.0);
             let vp = Rect::from_xywh(0.0, 0.0, 400.0, 80.0);

@@ -14,24 +14,24 @@ impl ControlApi {
     pub(crate) fn surface(&self, role: SurfaceRole) -> SurfaceStyle {
         let ctx = self.0;
         let mut style = region::surface(ctx, role, for_material(ctx.material).surface_style(role, ctx.enhanced));
-        if ctx.material != crate::config::ShellMaterial::Ios27Glass { return style; }
+        if ctx.material != crate::config::ShellMaterial::LiquidGlass { return style; }
 
         let inner = matches!(role, SurfaceRole::GroupCard | SurfaceRole::NestedCard | SurfaceRole::ControlWell)
-            && (ctx.ios27_quota_detail() || ctx.ios27.inner_all_frames);
+            && (ctx.liquidglass_quota_detail() || ctx.liquidglass.inner_all_frames);
         if inner {
             let white = |alpha| skia_safe::Color::from_argb(alpha, 255, 255, 255);
-            let crest = ctx.ios27.inner_crest.strength();
-            style.fill = white((56.0 * ctx.ios27.inner_veil.strength()).round() as u8);
+            let crest = ctx.liquidglass.inner_crest.strength();
+            style.fill = white((56.0 * ctx.liquidglass.inner_veil.strength()).round() as u8);
             style.lower_fill = None;
             style.stroke = white((110.0 * crest).round() as u8);
             style.lower_stroke = Some(white((27.0 * crest).round() as u8));
-            style.inner_blur = (ctx.ios27.inner_blur.strength() > 0.0) as u8 as f32;
+            style.inner_blur = (ctx.liquidglass.inner_blur.strength() > 0.0) as u8 as f32;
         } else if matches!(role, SurfaceRole::ActivePill | SurfaceRole::Thumb) {
-            style.adaptive *= ctx.ios27.control_strength();
+            style.adaptive *= ctx.liquidglass.control_strength();
         } else if role == SurfaceRole::Popup {
-            style.adaptive *= ctx.ios27.floating_blur(1.0);
+            style.adaptive *= ctx.liquidglass.floating_blur(1.0);
         }
-        if ctx.ios27_dark_ink() && !inner {
+        if ctx.liquidglass_dark_ink() && !inner {
             let white = |alpha| skia_safe::Color::from_argb(alpha, 255, 255, 255);
             let dark = |alpha| skia_safe::Color::from_argb(alpha, 0, 0, 0);
             match role {
@@ -72,7 +72,7 @@ impl ControlApi {
         let mut on = idle;
         let green = self.0.fill_accent(AccentRole::Green);
         on.fill = green;
-        if self.0.material == crate::config::ShellMaterial::Ios27Glass && progress > 0.0 {
+        if self.0.material == crate::config::ShellMaterial::LiquidGlass && progress > 0.0 {
             on.fill = opacity(green, 0.89);
             on.lower_fill = Some(opacity(lerp_color(green, Color::BLACK, 0.22), 0.93));
             on.stroke = Color::from_argb(119, 255, 255, 255);
@@ -83,7 +83,7 @@ impl ControlApi {
 
     pub(crate) fn switch_thumb(&self) -> SurfaceStyle {
         let mut style = self.surface(SurfaceRole::Thumb);
-        if self.0.material == crate::config::ShellMaterial::Ios27Glass {
+        if self.0.material == crate::config::ShellMaterial::LiquidGlass {
             style.adaptive = 0.0;
         }
         style
@@ -92,7 +92,7 @@ impl ControlApi {
     pub(crate) fn thumb(&self, press: f32) -> SurfaceStyle {
         let mut style = self.surface(SurfaceRole::Thumb);
         let press = press.clamp(0.0, 1.0);
-        if self.0.material == crate::config::ShellMaterial::Ios27Glass {
+        if self.0.material == crate::config::ShellMaterial::LiquidGlass {
             style = style.opacity(1.0 - 0.24 * press);
         } else {
             style.fill = opacity(style.fill, 1.0 - 0.74 * press);
@@ -101,11 +101,11 @@ impl ControlApi {
     }
 
     pub(crate) fn quota_account_surface(&self) -> Option<SurfaceStyle> {
-        self.0.ios27_quota_detail().then(|| self.surface(SurfaceRole::GroupCard))
+        self.0.liquidglass_quota_detail().then(|| self.surface(SurfaceRole::GroupCard))
     }
 
     pub(crate) fn hovering_card(&self) -> SurfaceStyle {
-        let role = if self.0.material == crate::config::ShellMaterial::Ios27Glass {
+        let role = if self.0.material == crate::config::ShellMaterial::LiquidGlass {
             SurfaceRole::Popup
         } else {
             SurfaceRole::HoverSurface
@@ -125,7 +125,7 @@ impl ControlApi {
                 super::colors::dynamic_ink(ctx, ctx.text_color(TextRole::OnAccent), button.fill)
             }
         };
-        if ctx.ios27_dark_ink() {
+        if ctx.liquidglass_dark_ink() {
             let white = |alpha| Color::from_argb(alpha, 255, 255, 255);
             let dark = |alpha| Color::from_argb(alpha, 0, 0, 0);
             match role {
@@ -159,12 +159,12 @@ impl ControlApi {
             }
         }
 
-        if ctx.material == crate::config::ShellMaterial::Ios27Glass && matches!(role, ButtonRole::Accent(_)) {
+        if ctx.material == crate::config::ShellMaterial::LiquidGlass && matches!(role, ButtonRole::Accent(_)) {
             button.foreground = super::colors::dynamic_ink(ctx, button.foreground, button.fill);
         }
-        if ctx.material == crate::config::ShellMaterial::Ios27Glass && matches!(role, ButtonRole::Glass | ButtonRole::Icon) {
+        if ctx.material == crate::config::ShellMaterial::LiquidGlass && matches!(role, ButtonRole::Glass | ButtonRole::Icon) {
             let mut face = button.surface();
-            face.adaptive *= ctx.ios27.control_strength();
+            face.adaptive *= ctx.liquidglass.control_strength();
             button = ButtonColors::from_surface(face, button.foreground);
         }
         button

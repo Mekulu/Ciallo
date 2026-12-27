@@ -482,7 +482,7 @@ impl Lens {
         }
         if self.adaptive {
             u.profile[1] = 1.0;
-            u.ios27_rim[0] = self.adaptive_outline;
+            u.liquidglass_rim[0] = self.adaptive_outline;
             u.refract[0] *= self.adaptive_strength;
             u.bezel[1] *= self.adaptive_strength;
             u.frost_blur[0] = self.blur / unit;

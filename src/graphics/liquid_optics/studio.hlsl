@@ -103,7 +103,7 @@ float4 controlPixel(float4 position : SV_Position) : SV_Target {
         float key = saturate(dot(dir, float2(-0.707107, -0.707107)));
         adaptive = lerp(adaptive, 1.0, rimWidth * (0.12 + 0.53 * key * key));
         float depthDip = -dist / max(uCssPx, 1e-4);
-        adaptive = ios27Rim(adaptive, depthDip, dot(baseGlass, ADAPTIVE_LUMA), uIos27Rim.x);
+        adaptive = liquidglassRim(adaptive, depthDip, dot(baseGlass, ADAPTIVE_LUMA), uLiquidGlassRim.x);
         float coverage = mask * base.a;
         return float4(saturate(adaptive) * coverage, coverage);
     }

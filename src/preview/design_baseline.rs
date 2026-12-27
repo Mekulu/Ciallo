@@ -14,10 +14,10 @@ use std::{fs, io, path::Path, rc::Rc};
 const CASES: &[(&str, ShellMaterial, bool)] = &[
     ("plain", ShellMaterial::Plain, false),
     ("dark-glass", ShellMaterial::DarkGlass, false),
-    ("liquid", ShellMaterial::LiquidGlass, false),
-    ("ios27", ShellMaterial::Ios27Glass, false),
-    ("liquid-enhanced", ShellMaterial::LiquidGlass, true),
-    ("ios27-enhanced", ShellMaterial::Ios27Glass, true),
+    ("liquid", ShellMaterial::Legacy, false),
+    ("liquidglass", ShellMaterial::LiquidGlass, false),
+    ("liquid-enhanced", ShellMaterial::Legacy, true),
+    ("liquidglass-enhanced", ShellMaterial::LiquidGlass, true),
 ];
 
 struct Scene {
@@ -93,26 +93,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn export_ios27_comparisons_when_requested() -> io::Result<()> {
-        let Some(directory) = std::env::var_os("CIALLO_IOS27_PREVIEW") else { return Ok(()); };
+    fn export_liquidglass_comparisons_when_requested() -> io::Result<()> {
+        let Some(directory) = std::env::var_os("CIALLO_LIQUIDGLASS_PREVIEW") else { return Ok(()); };
         let out = Path::new(&directory);
         fs::create_dir_all(out)?;
         let scene = Scene::load()?;
-        use crate::graphics::liquid_shell::ios27_tests::{render_preview, render_preview_on};
-        for (name, enhanced) in [("ios27.png", false), ("ios27-enhanced.png", true)] {
+        use crate::graphics::liquid_shell::liquidglass_tests::{render_preview, render_preview_on};
+        for (name, enhanced) in [("liquidglass.png", false), ("liquidglass-enhanced.png", true)] {
             let png = render_preview(584.0, 566.0, 1.0, enhanced, |canvas| {
-                scene.draw_scene(canvas, ShellMaterial::Ios27Glass, enhanced);
+                scene.draw_scene(canvas, ShellMaterial::LiquidGlass, enhanced);
             })?;
             fs::write(out.join(name), png.as_bytes())?;
         }
         for (name, wallpaper) in [
-            ("ios27-light.png", [[232,238,248], [250,250,250]]),
-            ("ios27-dark.png", [[0,0,0], [39,42,51]]),
-            ("ios27-gray.png", [[120,120,120], [145,145,145]]),
-            ("ios27-mixed.png", [[14,14,14], [251,251,251]]),
+            ("liquidglass-light.png", [[232,238,248], [250,250,250]]),
+            ("liquidglass-dark.png", [[0,0,0], [39,42,51]]),
+            ("liquidglass-gray.png", [[120,120,120], [145,145,145]]),
+            ("liquidglass-mixed.png", [[14,14,14], [251,251,251]]),
         ] {
             let png = render_preview_on(584.0, 566.0, 1.0, false, wallpaper, |canvas| {
-                scene.draw_scene(canvas, ShellMaterial::Ios27Glass, false);
+                scene.draw_scene(canvas, ShellMaterial::LiquidGlass, false);
             })?;
             fs::write(out.join(name), png.as_bytes())?;
         }
@@ -122,9 +122,9 @@ mod tests {
     #[test]
     fn baseline_preview_is_repeatable_after_a_different_material() {
         let scene = Scene::load().unwrap();
-        let first = scene.frame(ShellMaterial::Ios27Glass, true).unwrap();
+        let first = scene.frame(ShellMaterial::LiquidGlass, true).unwrap();
         let plain = scene.frame(ShellMaterial::Plain, false).unwrap();
-        let again = scene.frame(ShellMaterial::Ios27Glass, true).unwrap();
+        let again = scene.frame(ShellMaterial::LiquidGlass, true).unwrap();
         assert!(first.as_bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(first.as_bytes() != plain.as_bytes(), "material must affect the rendered fixture");
         assert!(first.as_bytes() == again.as_bytes(), "render order changed the fixture");

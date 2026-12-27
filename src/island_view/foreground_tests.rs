@@ -27,7 +27,7 @@ fn compact_host(playing: bool) -> crate::AppHost {
     app.store.cfg.capsule.members.clear();
     app.store.cfg.region_glass.clear();
     app.store.cfg.multi_island = false;
-    app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+    app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
     app.store.cfg.copy_global_glass(Region::NotificationCard);
     app.store.cfg.region_glass.get_mut(&Region::NotificationCard).unwrap().material = ShellMaterial::Plain;
     app.live.music.active = playing;
@@ -165,7 +165,7 @@ fn approval_preview_displays_the_second_command_line() {
         island.render_agent_ask_card(surface.canvas(), Rect::from_xywh(0.0, 0.0, 424.0, 174.0), &hub, false);
         surface.image_snapshot()
     };
-    for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+    for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
         let first = with_material(material, || render("WWWWWWWWWWWWWWWWWW"));
         let second = with_material(material, || render("MMMMMMMMMMMMMMMMMM"));
         // A single centered line never paints this low in the 49 DIP command well.
@@ -191,7 +191,7 @@ fn shelf_new_marker_keeps_the_neutral_row_fill() {
             Rect::from_xywh(12.0, 48.0, 400.0, 64.0), shelf, false);
         surface.image_snapshot()
     };
-    let materials = [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass];
+    let materials = [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass];
     let recent = materials.map(|material| with_material(material, || render(&shelf)));
     shelf.tick(shelf.status_ttl + 1.0);
     assert!(!shelf.is_recent(&shelf.entries[0]));

@@ -161,7 +161,7 @@ impl IslandView {
         paint.set_color(theme::separator(20));
         canvas.save();
         canvas.clip_rect(list, ClipOp::Intersect, true);
-        let _optics = crate::graphics::ios27::clip_rect(canvas, list, ClipOp::Intersect, true);
+        let _optics = crate::graphics::liquidglass::clip_rect(canvas, list, ClipOp::Intersect, true);
         for (i, entry) in rows.into_iter().enumerate() {
             let row = Rect::from_xywh(list.left, list.top + i as f32 * DEVICE_ROW_H - scroll, list.width(), DEVICE_ROW_H);
             if !row.intersects(list) { continue; }
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn device_pictogram_has_no_plate_or_frame_in_any_material() {
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             for enhanced in [false, true] {
                 let mut surface = skia_safe::surfaces::raster_n32_premul((64, 64)).unwrap();
                 surface.canvas().clear(Color::TRANSPARENT);

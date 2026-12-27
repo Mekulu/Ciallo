@@ -57,7 +57,7 @@ impl GlassFile {
             return Err("玻璃参数文件不能超过 1 MB。".into());
         }
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let raw: Value = serde_json::from_slice(bytes).map_err(|_| "文件不是有效的 JSON。")?;
+        let mut raw: Value = serde_json::from_slice(bytes).map_err(|_| "文件不是有效的 JSON。")?;
         if raw["format"] != FILE_KIND {
             return Err("请选择从 Ciallo 材质页导出的玻璃参数文件。".into());
         }
@@ -65,6 +65,7 @@ impl GlassFile {
             return Err("当前版本不支持这个玻璃参数文件，请检查 Ciallo 版本。".into());
         }
         let file: Self = serde_json::from_slice(bytes).map_err(|_| "玻璃参数缺失或格式有误。")?;
+        normalize_material_keys(&mut raw);
         // AppConfig deliberately defaults old or incomplete settings. A portable
         // file must never silently reset a missing slider or ignore an unknown field.
         if serde_json::to_value(&file).map_err(|e| e.to_string())? != raw {
@@ -100,6 +101,31 @@ impl GlassFile {
     }
 }
 
+// Canonicalize only v1 aliases, after typed deserialization has rejected
+// duplicate keys. Unknown and missing parameters still fail the strict check.
+fn normalize_material_keys(raw: &mut Value) {
+    fn normalize_shell(profile: &mut Value) {
+        let Some(shell) = profile.get_mut("liquidShell").and_then(Value::as_object_mut) else { return };
+        if shell.get("style").and_then(Value::as_str) == Some("ios27") {
+            shell.insert("style".into(), "liquidglass".into());
+        }
+        for (old, new) in [
+            ("ios27Preset", "liquidglassPreset"),
+            ("ios27", "liquidglass"),
+            ("ios27Appearance", "liquidglassAppearance"),
+        ] {
+            if let Some(value) = shell.remove(old) { shell.insert(new.into(), value); }
+        }
+    }
+    normalize_shell(raw);
+    if let Some(regions) = raw.get_mut("regionGlass").and_then(Value::as_object_mut) {
+        for profile in regions.values_mut() {
+            if profile["material"] == "ios27Glass" { profile["material"] = "liquidglass".into(); }
+            normalize_shell(profile);
+        }
+    }
+}
+
 fn valid_amounts(value: &Value) -> bool {
     match value {
         Value::Object(fields) => fields.iter().all(|(name, child)| {
@@ -123,7 +149,7 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, ConfigStore, DataPaths, GlassRegion, Ios27GlassPreset, ShellMaterial};
+    use crate::config::{AppConfig, ConfigStore, DataPaths, GlassRegion, LiquidGlassPreset, ShellMaterial};
     use std::path::PathBuf;
 
     fn fixture(name: &str) -> PathBuf {
@@ -132,18 +158,57 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn legacy_parameters_import_and_export_under_the_new_name() {
+        let dir = fixture("legacy");
+        let path = dir.join("previous.json");
+        let current = serde_json::to_string(&GlassFile::capture(&example())).unwrap();
+        let legacy = current.replace("\"material\":\"liquidglass\"", "\"material\":\"ios27Glass\"")
+            .replace("liquidglass", "ios27");
+        std::fs::write(&path, &legacy).unwrap();
+        let imported = GlassFile::read(&path).unwrap();
+        let saved = serde_json::to_value(imported).unwrap();
+        assert_eq!(saved["liquidShell"]["style"], "liquidglass");
+        assert_eq!(saved["liquidShell"]["liquidglassPreset"], "prism");
+        assert_eq!(saved["liquidShell"]["liquidglassAppearance"]["tooltip"]["blur"]["amount"], 71);
+        let region = &saved["regionGlass"]["notificationCard"];
+        assert_eq!(region["material"], "liquidglass");
+        assert_eq!(region["liquidShell"]["liquidglass"]["bevelGlint"]["amount"], 87);
+        assert!(!saved.to_string().contains("ios27"));
+        let mut extra: Value = serde_json::from_str(&legacy).unwrap();
+        extra["liquidShell"]["unknownControl"] = true.into();
+        std::fs::write(&path, extra.to_string()).unwrap();
+        assert!(GlassFile::read(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn old_and_new_material_keys_never_select_the_wrong_style() {
+        let key = |value: &str| serde_json::from_value::<ShellMaterial>(value.into()).unwrap();
+        assert_ne!(key("liquidGlass"), key("ios27Glass"));
+        assert_eq!(key("ios27Glass"), key("liquidglass"));
+        assert_eq!(serde_json::to_value(key("ios27Glass")).unwrap(), "liquidglass");
+        let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+            "frostedPanels": true, "liquidGlassShells": true,
+            "liquidShell": {"style": "ios27", "ios27": {"outline":{"amount":42,"enabled":true}}}
+        })).unwrap();
+        assert_eq!(cfg.shell_material(), key("liquidglass"));
+        assert_eq!(serde_json::to_value(cfg).unwrap()["liquidShell"]["liquidglass"]["outline"]["amount"], 42);
+    }
+
     fn example() -> AppConfig {
         let mut cfg = AppConfig::default();
-        cfg.set_shell_material(ShellMaterial::Ios27Glass);
-        cfg.liquid_shell.ios27_preset = Some(Ios27GlassPreset::Prism);
-        cfg.liquid_shell.ios27_appearance.tooltip.blur.amount = 71;
+        cfg.set_shell_material(ShellMaterial::LiquidGlass);
+        cfg.liquid_shell.liquidglass_preset = Some(LiquidGlassPreset::Prism);
+        cfg.liquid_shell.liquidglass_appearance.tooltip.blur.amount = 71;
         cfg.liquid_controls = true;
         cfg.liquid_glass_controls = true;
         cfg.copy_global_glass(GlassRegion::NotificationCard);
         let region = cfg.region_glass.get_mut(&GlassRegion::NotificationCard).unwrap();
-        region.liquid_shell.ios27_preset = None;
-        region.liquid_shell.ios27.bevel_glint.amount = 87;
-        region.liquid_shell.ios27.bevel_glint.enabled = false;
+        region.liquid_shell.liquidglass_preset = None;
+        region.liquid_shell.liquidglass.bevel_glint.amount = 87;
+        region.liquid_shell.liquidglass.bevel_glint.enabled = false;
         cfg.translation_email = Some("private@example.org".into());
         cfg
     }
@@ -158,7 +223,7 @@ mod tests {
         store.cfg.copy_global_glass(GlassRegion::WorkspacePanel);
         store.save();
         let mut expected = store.cfg.clone();
-        expected.set_shell_material(ShellMaterial::Ios27Glass);
+        expected.set_shell_material(ShellMaterial::LiquidGlass);
         expected.liquid_shell = source.liquid_shell;
         expected.region_glass = source.region_glass.clone();
         expected.liquid_controls = true;
@@ -185,7 +250,7 @@ mod tests {
         let mut version = good.clone();
         version["version"] = 99.into();
         let mut excessive = good.clone();
-        excessive["regionGlass"]["notificationCard"]["liquidShell"]["ios27"]["bevelGlint"]["amount"] = 101.into();
+        excessive["regionGlass"]["notificationCard"]["liquidShell"]["liquidglass"]["bevelGlint"]["amount"] = 101.into();
         let mut incomplete = good.clone();
         incomplete["liquidShell"] = serde_json::json!({});
         let mut extra = good.clone();

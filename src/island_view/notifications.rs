@@ -1105,7 +1105,7 @@ impl IslandView {
         self.notice_scroll = self.notice_scroll.clamp(0.0, self.notice_scroll_max);
         canvas.save();
         canvas.clip_rect(visible, ClipOp::Intersect, true);
-        let optics = crate::graphics::ios27::clip_rect(canvas, visible, ClipOp::Intersect, true);
+        let optics = crate::graphics::liquidglass::clip_rect(canvas, visible, ClipOp::Intersect, true);
         draw(self, visible);
         drop(optics);
         canvas.restore();
@@ -1320,7 +1320,7 @@ mod tests {
         const H: i32 = 490;
         let mut surface = skia_safe::surfaces::raster_n32_premul((W * 2, H * 3)).unwrap();
         let info = skia_safe::ImageInfo::new((W, H), skia_safe::ColorType::BGRA8888, skia_safe::AlphaType::Premul, None);
-        for (column, material) in [ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass].into_iter().enumerate() {
+        for (column, material) in [ShellMaterial::Legacy, ShellMaterial::LiquidGlass].into_iter().enumerate() {
             for (row, (label, background)) in [("白色桌面", Color::WHITE), ("深色任务栏", Color::from_rgb(19,19,20)),
                 ("IDE", Color::from_rgb(38,46,59))].into_iter().enumerate() {
                 let frame = |canvas: &Canvas, rect: Rect, r: f32| {
@@ -1374,8 +1374,8 @@ mod tests {
                     let title = count(80,y-16,120,y-4,4.5);
                     let state = count(80,y+3,119,y+15,4.5);
                     let digits = count(255,y-9,286,y+9,4.5);
-                    if material == ShellMaterial::Ios27Glass && background == Color::WHITE {
-                        assert!(sample(&bare, 77, y).r() >= 250, "iOS 27 tinted its white backdrop");
+                    if material == ShellMaterial::LiquidGlass && background == Color::WHITE {
+                        assert!(sample(&bare, 77, y).r() >= 250, "Liquid Glass tinted its white backdrop");
                     } else {
                         assert!(glyph>=8 && title>=8 && state>=10 && digits>=6,
                             "{material:?} · {label} · {y}: glyph {glyph}, name {title}, state {state}, digits {digits}");
@@ -1384,7 +1384,7 @@ mod tests {
                 for (x,y) in [(36,360),(54,339),(74,377),(83,341),(132,375),(245,379),(35,282),(159,289),(174,280)] {
                     assert_eq!(sample(&bare,x,y),sample(&content,x,y),"{material:?} · {label}, detail/side frame at {x},{y}");
                 }
-                if material != ShellMaterial::Ios27Glass || background != Color::WHITE {
+                if material != ShellMaterial::LiquidGlass || background != Color::WHITE {
                     assert!(count(20,450,38,469,3.0)>=6, "{material:?} · {label}: device list glyph");
                 }
                 let dx = (column as i32 * W) as f32;
@@ -1395,7 +1395,7 @@ mod tests {
                 canvas.draw_rect(Rect::from_xywh(dx,dy,W as f32,H as f32),&wall);
                 let image = skia_safe::images::raster_from_data(&info,skia_safe::Data::new_copy(&content), W as usize*4).unwrap();
                 canvas.draw_image(&image,(dx,dy),None);
-                let header = format!("{}  ·  {label}", if column==0 {"液态玻璃"} else {"iOS 27 液态玻璃"});
+                let header = format!("{}  ·  {label}", if column==0 {"迁移前"} else {"液态玻璃"});
                 with_material(material, || view.assets.fonts.draw_text_centered_y(canvas,&header,dx+12.,dy+13.,280.,
                     &TextSpec::resolved_ui(12.0,550,if row==0 {Color::BLACK} else {Color::WHITE})));
             }

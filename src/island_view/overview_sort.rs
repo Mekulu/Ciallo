@@ -308,7 +308,7 @@ pub(super) fn draw_lift(canvas: &Canvas, rect: Rect, lift: f32) {
     canvas.draw_path(&outline(face.with_offset((0.0, 3.0 * lift)), 15.0), &shadow);
 
     let mut style = theme::surface_style(SurfaceRole::Popup);
-    let base = if ctx.ios27_dark_ink() { ctx.color(ColorRole::OnImmersive) } else { theme::lens_substrate() };
+    let base = if ctx.liquidglass_dark_ink() { ctx.color(ColorRole::OnImmersive) } else { theme::lens_substrate() };
     style.fill = crate::ui::lerp_color(base, theme::accent(AccentRole::Blue), 0.16);
     style.stroke = theme::opacity(theme::accent(AccentRole::Blue), 0.62);
     style.lower_stroke = Some(theme::divider());

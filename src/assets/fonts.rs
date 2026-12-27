@@ -97,7 +97,7 @@ impl TextSpec {
 
     pub(crate) fn adaptive_role(mut self, ctx: crate::design::context::UiCtx, role: crate::design::roles::TextRole) -> Self {
         use crate::design::roles::TextRole::*;
-        if ctx.material == crate::config::ShellMaterial::LiquidGlass
+        if ctx.material == crate::config::ShellMaterial::Legacy
             && matches!(role, Primary | Secondary | Tertiary | Muted | Link | LinkHover | Placeholder)
         {
             self.adaptive = Some((ctx, role));
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn liquid_paragraphs_distinguish_accent_labels_from_surface_and_button_colors() {
         use crate::graphics::theme::{self, AccentRole};
-        for material in [ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || {
                 for (legacy, role) in [
                     (colors::PURPLE, AccentRole::Purple), (colors::BLUE, AccentRole::Blue),
@@ -632,7 +632,7 @@ mod tests {
                         theme::opacity(label, 0.5));
                     let style = theme::button_style(ButtonRole::Accent(role));
                     assert_eq!(style.fill, theme::fill_accent(role));
-                    if material == ShellMaterial::LiquidGlass {
+                    if material == ShellMaterial::Legacy {
                         assert_eq!(style.fill, raw);
                     } else {
                         assert_ne!(style.fill, raw);
@@ -646,11 +646,11 @@ mod tests {
     }
 
     #[test]
-    fn ios27_keeps_ink_in_raster_and_frozen_pictures() {
+    fn liquidglass_keeps_ink_in_raster_and_frozen_pictures() {
         use crate::design::{context::{Region, UiCtx}, text::{TextInk, TextScale}};
         use crate::graphics::theme::{self, QuotaBackdrop};
         use skia_safe::{Rect, surfaces, PictureRecorder};
-        let ctx = UiCtx { material: ShellMaterial::Ios27Glass, enhanced: false,
+        let ctx = UiCtx { material: ShellMaterial::LiquidGlass, enhanced: false,
             ..UiCtx::current().in_region(Region::WorkspacePanel) };
         let bounds = Rect::from_xywh(0., 0., 200., 80.);
         let sample = QuotaBackdrop::new([245; 16*8*4], (200., 80.));
@@ -687,7 +687,7 @@ mod tests {
 
     #[test]
     fn paragraph_ink_handles_legacy_tokens_and_explicit_foregrounds() {
-        with_material(ShellMaterial::LiquidGlass, || {
+        with_material(ShellMaterial::Legacy, || {
             let primary = text(TextRole::Primary);
             let legacy = TextSpec::ui(13.0, 400, colors::with_alpha(colors::TEXT, 0.5));
             assert_eq!(legacy.draw_color(), colors::with_alpha(primary, 0.5));

@@ -74,22 +74,22 @@ fn lift_status_color(source: Color, minimum_luma: f32) -> Color {
 /// Small text and graph marks use separate readability targets on tinted glass.
 pub fn status_text(color: Color) -> Color {
     let ctx = crate::design::context::UiCtx::current();
-    if ctx.material == ShellMaterial::Ios27Glass {
-        return ios27_status_ink(ctx, color, if ctx.ios27_reading_surface() { 174.0 } else { 240.0 });
+    if ctx.material == ShellMaterial::LiquidGlass {
+        return liquidglass_status_ink(ctx, color, if ctx.liquidglass_reading_surface() { 174.0 } else { 240.0 });
     }
     current().status.as_ref().map_or(color, |s| lift_status_color(color, s.text_luma))
 }
 
 pub fn status_icon(color: Color) -> Color {
     let ctx = crate::design::context::UiCtx::current();
-    if ctx.material == ShellMaterial::Ios27Glass {
-        return ios27_status_ink(ctx, color, if ctx.ios27_reading_surface() { 163.0 } else { 203.0 });
+    if ctx.material == ShellMaterial::LiquidGlass {
+        return liquidglass_status_ink(ctx, color, if ctx.liquidglass_reading_surface() { 163.0 } else { 203.0 });
     }
     current().status.as_ref().map_or(color, |s| lift_status_color(color, s.icon_luma))
 }
 
-fn ios27_status_ink(ctx: crate::design::context::UiCtx, color: Color, light_luma: f32) -> Color {
-    let ink = if ctx.ios27_dark_ink() {
+fn liquidglass_status_ink(ctx: crate::design::context::UiCtx, color: Color, light_luma: f32) -> Color {
+    let ink = if ctx.liquidglass_dark_ink() {
         // A fixed reading-face reference, independent of the desktop pixels.
         crate::design::colors::badge_ink(legacy_ink(color), Color::from_rgb(183, 183, 183))
     } else {
@@ -119,7 +119,7 @@ pub fn divider() -> Color { separator(colors::SEPARATOR.a()) }
 
 pub fn separator(alpha: u8) -> Color {
     let ctx = crate::design::context::UiCtx::current();
-    let base = if ctx.ios27_dark_ink() { Color::from_rgb(54, 54, 54) } else { current().separator };
+    let base = if ctx.liquidglass_dark_ink() { Color::from_rgb(54, 54, 54) } else { current().separator };
     with_alpha(base, alpha)
 }
 
@@ -136,7 +136,7 @@ pub(crate) fn draw_tooltip_surface(canvas: &Canvas, rect: Rect, radius: f32, fal
     use skia_safe::{canvas::SaveLayerRec, image_filters, BlendMode, BlurStyle, ClipOp, MaskFilter};
 
     let ctx = crate::design::context::UiCtx::current();
-    let options = ctx.ios27.tooltip;
+    let options = ctx.liquidglass.tooltip;
     if !options.enabled {
         draw_surface(canvas, rect, radius, fallback);
         return;
@@ -154,7 +154,7 @@ pub(crate) fn draw_tooltip_surface(canvas: &Canvas, rect: Rect, radius: f32, fal
         canvas.restore();
     }
 
-    let base = if ctx.ios27_dark_ink() { Color::from_rgb(245, 247, 250) } else { Color::from_rgb(28, 30, 35) };
+    let base = if ctx.liquidglass_dark_ink() { Color::from_rgb(245, 247, 250) } else { Color::from_rgb(28, 30, 35) };
     let fill = opacity(base, options.opacity.strength());
     record_text_face(canvas, rect, fill);
     let sigma = options.blur.strength() * 10.0;
@@ -224,8 +224,8 @@ pub fn draw_styled_surface(canvas: &Canvas, rect: Rect, radius: f32, style: Surf
         }
     }
     let path = outline(rect, radius);
-    if style.adaptive > 0.0 { super::ios27::record_face(canvas, &path, style.adaptive); }
-    if style.inner_blur > 0.0 { super::ios27::record_inner_face(canvas, &path, style.inner_blur); }
+    if style.adaptive > 0.0 { super::liquidglass::record_face(canvas, &path, style.adaptive); }
+    if style.inner_blur > 0.0 { super::liquidglass::record_inner_face(canvas, &path, style.inner_blur); }
     canvas.draw_path(&path, &paint);
     let inset = style.width * 0.5;
     if inset <= 0.0 || style.stroke.a() == 0 { return; }
@@ -255,7 +255,7 @@ pub fn draw_styled_surface(canvas: &Canvas, rect: Rect, radius: f32, style: Surf
 /// recognized, and caller opacity (e.g. a fade animation) is preserved.
 pub(crate) fn legacy_ink(input: Color) -> Color {
     let opaque = with_alpha(input, 255);
-    if opaque == Color::WHITE && input.a() < 255 && surface::current_material() == ShellMaterial::Ios27Glass {
+    if opaque == Color::WHITE && input.a() < 255 && surface::current_material() == ShellMaterial::LiquidGlass {
         return input;
     }
     let target = match opaque {
@@ -284,7 +284,7 @@ pub(crate) fn legacy_text_ink(input: Color) -> Color {
     if current().status.is_none() { return mapped; }
     let ctx = crate::design::context::UiCtx::current();
     let opaque = with_alpha(mapped, 255);
-    let known = if ctx.material == ShellMaterial::Ios27Glass {
+    let known = if ctx.material == ShellMaterial::LiquidGlass {
         use AccentRole::*;
         [Blue, Cyan, Mint, Green, Red, Pink, Purple, Orange].into_iter().any(|role| ctx.accent_color(role) == opaque)
     } else {
@@ -320,10 +320,10 @@ mod tests {
         use crate::design::context::{Region, UiCtx};
         let render = |enabled: bool, blur: u8| {
             let mut ctx = UiCtx::for_host(ShellMaterial::Plain, Region::WorkspacePanel);
-            ctx.ios27.tooltip.enabled = enabled;
-            ctx.ios27.tooltip.opacity.amount = 0;
-            ctx.ios27.tooltip.shadow.amount = 0;
-            ctx.ios27.tooltip.blur.amount = blur;
+            ctx.liquidglass.tooltip.enabled = enabled;
+            ctx.liquidglass.tooltip.opacity.amount = 0;
+            ctx.liquidglass.tooltip.shadow.amount = 0;
+            ctx.liquidglass.tooltip.blur.amount = blur;
             let mut raster = skia_safe::surfaces::raster_n32_premul((96, 64)).unwrap();
             let canvas = raster.canvas();
             canvas.clear(Color::BLACK);
@@ -350,7 +350,7 @@ mod tests {
         ));
         let plain = sample(Plain);
         let dark = sample(DarkGlass);
-        let liquid = sample(LiquidGlass);
+        let liquid = sample(Legacy);
         for (a,b) in [(plain,dark), (plain,liquid), (dark,liquid)] {
             assert_ne!(a.0,b.0);
             assert_ne!(a.1,b.1);
@@ -365,14 +365,14 @@ mod tests {
     #[test]
     fn studio_uses_liquid_and_only_capture_fallback_uses_dark() {
         let dark = with_material(ShellMaterial::DarkGlass, || text(TextRole::Primary));
-        with_material(ShellMaterial::LiquidGlass, || with_contrast(true, || {
-            assert_eq!(cache_key(), (ShellMaterial::LiquidGlass, true));
+        with_material(ShellMaterial::Legacy, || with_contrast(true, || {
+            assert_eq!(cache_key(), (ShellMaterial::Legacy, true));
             with_shell_render(ShellRender::DarkFallback, || {
                 assert_eq!(cache_key(), (ShellMaterial::DarkGlass, false));
                 assert_eq!(lens_substrate(), rgb(19,23,30));
             });
         }));
-        with_material(ShellMaterial::LiquidGlass, || {
+        with_material(ShellMaterial::Legacy, || {
             let liquid = text(TextRole::Primary);
             assert_ne!(liquid, dark);
             with_shell_render(ShellRender::Studio, || assert_eq!(text(TextRole::Primary), liquid));
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn solid_button_pair_survives_legacy_text_and_icon_paths() {
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || {
                 let solid = button_style(ButtonRole::Solid);
                 assert!(solid.fill.r().abs_diff(solid.foreground.r()) > 150);
@@ -403,7 +403,7 @@ mod tests {
         use skia_safe::surfaces;
         let mut raster = surfaces::raster_n32_premul((64, 40)).unwrap();
         raster.canvas().clear(Color::TRANSPARENT);
-        with_material(ShellMaterial::LiquidGlass, || {
+        with_material(ShellMaterial::Legacy, || {
             draw_surface(raster.canvas(), Rect::from_xywh(4.0, 4.0, 56.0, 32.0), 8.0, SurfaceRole::GroupCard);
             draw_surface(raster.canvas(), Rect::from_xywh(14.0, 12.0, 36.0, 16.0), 5.0, SurfaceRole::NestedCard);
         });
@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn liquid_inner_faces_have_luminous_relief_over_a_dark_panel() {
         use skia_safe::surfaces;
-        for material in [ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || with_contrast(false, || {
                 for role in [SurfaceRole::GroupCard, SurfaceRole::NestedCard, SurfaceRole::ControlWell] {
                     let mut tile = surfaces::raster_n32_premul((60, 38)).unwrap();
@@ -431,7 +431,7 @@ mod tests {
                     let pixels = tile.peek_pixels().unwrap();
                     let center = pixels.get_color((30, 16));
                     let foot = pixels.get_color((30, 34));
-                    if material == ShellMaterial::Ios27Glass {
+                    if material == ShellMaterial::LiquidGlass {
                         assert!(center.r() == center.b() && center.b() <= 18, "{role:?}: heavy or colored backing {center:?}");
                         assert_eq!(surface_style(role).adaptive, 0.0);
                     } else {
@@ -458,9 +458,9 @@ mod tests {
     }
 
     #[test]
-    fn ios27_quota_detail_uses_fixed_deep_ink_and_saturated_semantic_colors() {
+    fn liquidglass_quota_detail_uses_fixed_deep_ink_and_saturated_semantic_colors() {
         use crate::design::context::{PluginSlot, Region, UiCtx};
-        let quota = UiCtx::for_host(ShellMaterial::Ios27Glass, Region::TaskbarPopup)
+        let quota = UiCtx::for_host(ShellMaterial::LiquidGlass, Region::TaskbarPopup)
             .in_slot(PluginSlot::DetailCard);
         let brand = crate::quota_data::agent_style("codex").1;
         surface::with_live_backdrop(true, || quota.scope(|| {
@@ -487,7 +487,7 @@ mod tests {
         }));
         assert!(quota.scope(|| super::text(TextRole::Primary).r()) > 200, "the opaque fallback pairs light ink with its dark fill");
         let mut fixed = quota;
-        fixed.ios27.ink = crate::config::Ios27Ink::Light;
+        fixed.liquidglass.ink = crate::config::LiquidGlassInk::Light;
         surface::with_live_backdrop(true, || fixed.scope(|| {
             assert!(super::text(TextRole::Primary).r() > 200);
             assert!(status_text(brand).b() - status_text(brand).g() > 25);
@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn semantic_readouts_keep_hue_contrast_and_legacy_fade_alpha() {
         use AccentRole::*;
-        for material in [ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || {
                 for enhanced in [false,true] {
                     with_contrast(enhanced, || {
@@ -549,7 +549,7 @@ mod tests {
         use crate::assets::fonts::FontSystem;
         use skia_safe::surfaces;
         let fonts = FontSystem::load();
-        for material in [ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || {
                 for enhanced in [false, true] {
                     with_contrast(enhanced, || {
@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn liquid_text_is_cool_white_and_retains_semantic_alpha_during_fades() {
-        with_material(ShellMaterial::LiquidGlass, || {
+        with_material(ShellMaterial::Legacy, || {
             let secondary = text(TextRole::Secondary);
             assert!(luminance(text(TextRole::Primary)) > 0.85);
             assert!(secondary.b() >= secondary.r() && secondary.a() < 255);
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn text_steps_recede_towards_the_material_substrate() {
         use TextRole::*;
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || {
                 for boosted in [false, true] {
                     with_contrast(boosted, || {
@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn filled_buttons_keep_readable_label_contrast_in_all_palettes() {
         use AccentRole::*;
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || {
                 let accents = [Blue, Cyan, Mint, Green, Red, Pink, Purple, Orange];
                 for role in [ButtonRole::Solid].into_iter().chain(accents.map(ButtonRole::Accent)) {
@@ -656,13 +656,13 @@ mod tests {
     }
 
     #[test]
-    fn ios27_enhancement_supports_secondary_labels_on_the_neutral_substrate() {
-        use ShellMaterial::Ios27Glass;
+    fn liquidglass_enhancement_supports_secondary_labels_on_the_neutral_substrate() {
+        use ShellMaterial::LiquidGlass;
 
         for backdrop in [Color::BLACK, Color::from_rgb(55, 55, 55)] {
             for role in [TextRole::Tertiary, TextRole::Muted] {
-                let normal = card_text_contrast(Ios27Glass, false, backdrop, role);
-                let boosted = card_text_contrast(Ios27Glass, true, backdrop, role);
+                let normal = card_text_contrast(LiquidGlass, false, backdrop, role);
+                let boosted = card_text_contrast(LiquidGlass, true, backdrop, role);
                 eprintln!("{backdrop:?} {role:?} GroupCard/NestedCard: normal {normal:.2?}, enhanced {boosted:.2?}");
                 for (before, after) in normal.into_iter().zip(boosted) {
                     assert!(after >= 4.5 && after > before, "{backdrop:?} {role:?}: {before} -> {after}");
@@ -674,14 +674,14 @@ mod tests {
     #[test]
     fn contrast_setting_strengthens_liquid_type_and_frame_only_in_scope() {
         let sample = || (text(TextRole::Tertiary), surface_style(SurfaceRole::GroupCard), font_weight(400));
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || with_contrast(false, || {
                 let base = sample();
                 with_contrast(true, || {
                     let enhanced = sample();
                     if material.is_liquid() {
                         assert!(enhanced.0.r() >= base.0.r() && enhanced.0.a() > base.0.a());
-                        if material == ShellMaterial::Ios27Glass {
+                        if material == ShellMaterial::LiquidGlass {
                             assert_eq!(enhanced.1.fill, base.1.fill);
                             assert_eq!(enhanced.1.adaptive, base.1.adaptive);
                         } else {

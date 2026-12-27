@@ -139,7 +139,7 @@ impl IslandView {
         let clip_vp = Rect::new(viewport.left - 10.0, viewport.top, viewport.right + 10.0, viewport.bottom + 6.0);
         canvas.save();
         canvas.clip_rect(clip_vp, ClipOp::Intersect, true);
-        let _optics = crate::graphics::ios27::clip_rect(canvas, clip_vp, ClipOp::Intersect, true);
+        let _optics = crate::graphics::liquidglass::clip_rect(canvas, clip_vp, ClipOp::Intersect, true);
         let mut y = viewport.top - self.quota_usage_scroll;
         if rows.is_empty() {
             fonts.draw_text(canvas, if quota.usage.ready { "今天暂无会话" } else { "正在读取本机会话…" }, viewport.left + 8.0, y + 12.0, viewport.width() - 16.0,
@@ -198,7 +198,7 @@ impl IslandView {
             let limit = Rect::new(viewport.left + 8.0, y, viewport.right - 10.0, y + desired * reveal);
             canvas.save();
             canvas.clip_rect(limit, ClipOp::Intersect, true);
-            let _round_optics = crate::graphics::ios27::clip_rect(canvas, limit, ClipOp::Intersect, true);
+            let _round_optics = crate::graphics::liquidglass::clip_rect(canvas, limit, ClipOp::Intersect, true);
             if rounds.is_empty() {
                 let note = match opened.as_deref() { None => "读取中…", Some(Err(_)) => "会话日志已不可用", _ => "没有可显示的逐轮记录" };
                 fonts.draw_text(canvas, note, limit.left, y + 7.0, limit.width(), &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));

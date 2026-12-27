@@ -930,8 +930,8 @@ impl TaskletView {
         let cap_r = cap_h * 0.5;
         let cap_path = outline(cap_rect, cap_r);
 
-        let ios27 = theme::uses_fixed_quota_ink(material);
-        let cap_shadow = if ios27 { 0.48 } else { 0.0 };
+        let liquidglass = theme::uses_fixed_quota_ink(material);
+        let cap_shadow = if liquidglass { 0.48 } else { 0.0 };
         with_shell_profile(ShellProfile::TaskbarCapsule, || draw_panel_outline(canvas, &cap_path, Some((cap_rect, cap_r)), cap_shadow, 0.0, material));
         canvas.save();
         canvas.clip_path(&cap_path, ClipOp::Intersect, true);
@@ -1070,7 +1070,7 @@ impl TaskletView {
             self.quota_hit = Some(hit);
 
             let (primary_val, tint) = primary_reading(ag);
-            let tint = tint.filter(|&color| !ios27 || color != ag.color);
+            let tint = tint.filter(|&color| !liquidglass || color != ag.color);
             let showing_value = quota_w == quota_full;
             let sample = (x + quota_w * 0.5, cy);
             self.quota_icon.update((ag.id.clone(), ag.color), !self.reduced_motion);
@@ -1083,7 +1083,7 @@ impl TaskletView {
                 let value_slot = Rect::from_xywh(q_left + 22.0, cy - 12.0, quota_value_width, 24.0);
                 self.quota_value.update((primary_val, tint), !self.reduced_motion);
                 self.quota_value.paint(canvas, value_slot, |c, (text, color)| {
-                    let style = if ios27 {
+                    let style = if liquidglass {
                         let ink = color.map_or_else(|| theme::text(TextRole::Primary), theme::quota_text);
                         quota_value_style.with_resolved_color(ink)
                     } else {
@@ -1107,13 +1107,13 @@ impl TaskletView {
         let popup = UiCtx::from_config(cfg, Region::TaskbarPopup);
         let _popup = popup.enter();
         let material = popup.material;
-        let ios27 = theme::uses_fixed_quota_ink(material);
+        let liquidglass = theme::uses_fixed_quota_ink(material);
         let effect = crate::design::context::glass_profile(Region::TaskbarPopup)
-            .map_or_else(|| cfg.resolved_liquid_shell(Region::TaskbarPopup).for_rendering().ios27, |p| p.options.ios27);
-        let shadow = if ios27 { 1.0 } else { 0.0 };
+            .map_or_else(|| cfg.resolved_liquid_shell(Region::TaskbarPopup).for_rendering().liquidglass, |p| p.options.liquidglass);
+        let shadow = if liquidglass { 1.0 } else { 0.0 };
         let [shadow_x, shadow_down] = effect.shadow_padding();
-        let inset = if ios27 { (shadow_x + 4.0).max(20.0) } else { 6.0 };
-        let outer = |rect: Rect| if ios27 {
+        let inset = if liquidglass { (shadow_x + 4.0).max(20.0) } else { 6.0 };
+        let outer = |rect: Rect| if liquidglass {
             Rect::new(rect.left - shadow_x, rect.top - shadow_x, rect.right + shadow_x, rect.bottom + shadow_down)
         } else { rect };
         let panel_frame = self.panel_ink.expanded_frame();
@@ -1155,7 +1155,7 @@ impl TaskletView {
             let indicator_x = self.indicator_x.value;
             let indicator_y = self.indicator_y.value;
             let indicator_moving = !self.indicator_x.is_settled() || !self.indicator_y.is_settled();
-            let profile = if ios27 { ShellProfile::QuotaSelector } else { ShellProfile::Clear };
+            let profile = if liquidglass { ShellProfile::QuotaSelector } else { ShellProfile::Clear };
             draw_with_ink(canvas, outer(strip_rect), panel_frame, (strip_rect.center_x(), strip_rect.center_y()), |c| {
                 with_backdrop_opacity(panel_frame.opacity, || with_shell_profile(profile, || {
                     draw_panel_outline(c, &strip_path, Some((strip_rect, ShellProfile::QUOTA_SELECTOR_RADIUS)), shadow, 0.0, material);
@@ -1190,7 +1190,7 @@ impl TaskletView {
                                 let text = percent.map_or_else(|| "—".into(), |p| format!("{:.0}%", p * 100.0));
                                 let ink = crate::account_quota_view::reading_ink_at(quota_tint(item.color, percent, None), sample, ground);
                                 let number = StyleContext::current().text(TextScale::SmallReading, TextInk::Color(ink))
-                                    .emphasized(ios27).align(TextAlign::Right);
+                                    .emphasized(liquidglass).align(TextAlign::Right);
                                 let width = right - row_x - 15.0;
                                 fonts.draw_text(c, label, row_x, top + 1.0, 16.0, &StyleContext::current().text(TextScale::Micro, TextInk::Role(TextRole::Tertiary)));
                                 fonts.draw_text(c, &text, right - width, top, width, &number);
@@ -1462,8 +1462,8 @@ mod progress_tests {
         let idle = Rect::from_xywh(6.0, 6.0, 24.0, 24.0);
         for (material, bg) in [
             (ShellMaterial::Plain, Color::BLACK), (ShellMaterial::DarkGlass, colors::rgb(24,30,40)),
+            (ShellMaterial::Legacy, colors::rgb(105,107,110)), (ShellMaterial::Legacy, colors::rgb(25,30,35)),
             (ShellMaterial::LiquidGlass, colors::rgb(105,107,110)), (ShellMaterial::LiquidGlass, colors::rgb(25,30,35)),
-            (ShellMaterial::Ios27Glass, colors::rgb(105,107,110)), (ShellMaterial::Ios27Glass, colors::rgb(25,30,35)),
         ] {
             let mut raster = surfaces::raster_n32_premul((36, 36)).unwrap();
             raster.canvas().clear(bg);
@@ -1503,7 +1503,7 @@ mod progress_tests {
         app.tasklet.reduced_motion = true;
         let mut sheet = surfaces::raster_n32_premul((288, 96)).unwrap();
         let source = crate::quota_data::agent_style("codex").1;
-        for (row, material) in [ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass].into_iter().enumerate() {
+        for (row, material) in [ShellMaterial::Legacy, ShellMaterial::LiquidGlass].into_iter().enumerate() {
             app.store.cfg.set_shell_material(material);
             for (col, bg) in [Color::WHITE, Color::from_rgb(27,30,35)].into_iter().enumerate() {
                 let mut raster = surfaces::raster_n32_premul((300, 48)).unwrap();
@@ -1517,15 +1517,15 @@ mod progress_tests {
                 let width = app.tasklet.assets.fonts.measure_width("100%", &style).ceil() + 2.0;
                 let sample = (rect.left + (24.0 + width) * 0.5, rect.center_y());
                 let ground = theme::QuotaSurface::Capsule;
-                let ios27 = material == ShellMaterial::Ios27Glass;
+                let liquidglass = material == ShellMaterial::LiquidGlass;
                 let expected = ctx.scope(|| {
-                    if ios27 { theme::text(theme::TextRole::Primary) }
+                    if liquidglass { theme::text(theme::TextRole::Primary) }
                     else { theme::quota_text_at(source, sample, ground) }
                 });
                 let icon_ink = with_material(material, || theme::quota_icon_at(source, sample, ground));
                 assert!(icon_ink.b().saturating_sub(icon_ink.g()) >= 30 && icon_ink.r() > icon_ink.g());
                 let value = app.tasklet.quota_value.current.as_ref().unwrap();
-                assert_eq!((value.0.as_str(), value.1), ("58%", (!ios27).then_some(source)));
+                assert_eq!((value.0.as_str(), value.1), ("58%", (!liquidglass).then_some(source)));
                 let q = rect.left as i32 + 2;
                 let center = rect.center_y() as i32;
                 let matches = |pixels: &skia_safe::Pixmap<'_>, left, right, ink: Color| {
@@ -1751,7 +1751,7 @@ mod progress_tests {
         use skia_safe::{surfaces, Color};
 
         let mut app = crate::AppHost::new(false);
-        app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
         app.store.cfg.tasklet_min_width = 132.0;
         app.store.cfg.tasklet_width = 480.0;
         app.store.cfg.tasklet_quota_agents = vec!["agy".into()];
@@ -1831,7 +1831,7 @@ mod progress_tests {
         app.render_tasklet(detail_surface.canvas(), 1.0);
         let detail = app.tasklet.detail_rect.expect("detail rect open");
         let clip_right = detail.right - 14.0;
-        let ctx = crate::design::context::UiCtx::for_host(ShellMaterial::Ios27Glass, crate::design::context::Region::TaskbarPopup)
+        let ctx = crate::design::context::UiCtx::for_host(ShellMaterial::LiquidGlass, crate::design::context::Region::TaskbarPopup)
             .in_slot(crate::design::context::PluginSlot::DetailCard);
         let percent_spec = ctx.text(crate::design::text::TextScale::SmallReading, crate::design::text::TextInk::Color(Color::WHITE));
         let percent_w = app.tasklet.assets.fonts.measure_width("%", &percent_spec);
@@ -1842,7 +1842,7 @@ mod progress_tests {
     #[test]
     fn quota_selector_indicator_uses_liquid_glass_lens_only_for_liquid_materials() {
         use crate::config::ShellMaterial;
-        use crate::graphics::{ios27, surface};
+        use crate::graphics::{liquidglass, surface};
         use crate::liquid_optics::Optics;
         use crate::window::{DualHost, TaskbarPlacement};
         use skia_safe::{surfaces, Rect};
@@ -1874,11 +1874,11 @@ mod progress_tests {
         for (material, want_before, want_after) in [
             (ShellMaterial::Plain, false, false),
             (ShellMaterial::DarkGlass, false, false),
-            (ShellMaterial::LiquidGlass, true, false),
-            (ShellMaterial::Ios27Glass, false, true),
+            (ShellMaterial::Legacy, true, false),
+            (ShellMaterial::LiquidGlass, false, true),
         ] {
             app.store.cfg.set_shell_material(material);
-            let ios27_mode = material == ShellMaterial::Ios27Glass;
+            let liquidglass_mode = material == ShellMaterial::LiquidGlass;
             let bounds = Rect::from_wh(400.0, 320.0);
             let mut run = || {
                 surface::with_material(material, || {
@@ -1887,13 +1887,13 @@ mod progress_tests {
                     });
                 });
             };
-            if ios27_mode {
-                let _ = ios27::record(bounds, run);
+            if liquidglass_mode {
+                let _ = liquidglass::record(bounds, run);
             } else {
                 run();
             }
             let reqs = Optics::take_requests();
-            let (before, after) = if ios27_mode {
+            let (before, after) = if liquidglass_mode {
                 reqs.split_adaptive()
             } else {
                 (reqs, Default::default())

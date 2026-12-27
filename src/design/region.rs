@@ -60,8 +60,8 @@ const WORKSPACE_GLASS: Rules = Rules {
     ..INHERIT
 };
 const MATERIAL_RULES: &[(ShellMaterial, Region, Option<PluginSlot>, Rules)] = &[
+    (ShellMaterial::Legacy, Region::WorkspacePanel, None, WORKSPACE_GLASS),
     (ShellMaterial::LiquidGlass, Region::WorkspacePanel, None, WORKSPACE_GLASS),
-    (ShellMaterial::Ios27Glass, Region::WorkspacePanel, None, WORKSPACE_GLASS),
 ];
 
 fn layers(ctx: UiCtx) -> impl Iterator<Item = &'static Rules> {
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn nested_workspace_frame_changes_width_without_losing_material_fill() {
         let mut ctx = UiCtx::current().in_region(Region::WorkspacePanel).in_slot(PluginSlot::DetailCard);
-        ctx.material = ShellMaterial::Ios27Glass;
+        ctx.material = ShellMaterial::LiquidGlass;
         let base = super::super::material::for_material(ctx.material).surface_style(SurfaceRole::NestedCard, ctx.enhanced);
         let local = ctx.controls().surface(SurfaceRole::NestedCard);
         assert_eq!(local.width, 0.75);

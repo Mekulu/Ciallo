@@ -149,7 +149,7 @@ impl ContextMenu {
         } else {
             canvas.save_layer_alpha_f(None, 1.0);
         }
-        let matte = crate::graphics::ios27::clip_path(canvas, &path, ClipOp::Difference, true);
+        let matte = crate::graphics::liquidglass::clip_path(canvas, &path, ClipOp::Difference, true);
         Some(MenuCutout { path, opacity, _matte: matte })
     }
 
@@ -289,12 +289,12 @@ impl ContextMenu {
         with_backdrop_opacity(opacity, || with_shell_profile(ShellProfile::Clear, ||
             draw_panel_outline(canvas, &path, frame.rounded(), 1.0, 0.10, menu.material)));
         canvas.clip_path(&path, ClipOp::Intersect, true);
-        let _matte = crate::graphics::ios27::clip_path(canvas, &path, ClipOp::Intersect, true);
+        let _matte = crate::graphics::liquidglass::clip_path(canvas, &path, ClipOp::Intersect, true);
         for (i, (row, bounds)) in self.layout(self.bounds(viewport)).enumerate() {
             let alpha = self.motion.row_opacity(i, self.rows.len());
             if alpha <= 0.0 { continue; }
             if alpha < 1.0 { canvas.save_layer_alpha_f(bounds.with_outset((0.0, GAP)), alpha); }
-            let _ink = crate::graphics::ios27::opacity_scope(alpha);
+            let _ink = crate::graphics::liquidglass::opacity_scope(alpha);
             if row.separated {
                 let mut pen = Paint::default();
                 pen.set_color(theme::separator(17));
@@ -339,7 +339,7 @@ impl ContextMenu {
 pub(super) struct MenuCutout {
     path: skia_safe::Path,
     opacity: f32,
-    _matte: crate::graphics::ios27::CoverageClip,
+    _matte: crate::graphics::liquidglass::CoverageClip,
 }
 
 impl MenuCutout {

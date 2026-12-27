@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{Ios27GlassPreset, Ios27Ink};
+use crate::config::{LiquidGlassPreset, LiquidGlassInk};
 
 fn hit(app: &AppHost, focus: bool, action: &str) -> io::Result<Rect> {
     app.island.timer_preview_hit(focus, action)
@@ -37,7 +37,7 @@ fn save_view(app: &mut AppHost, path: &Path, height: f32) -> io::Result<()> {
         app.render_island(canvas, SCALE);
     };
     let png = if material.is_liquid() {
-        crate::graphics::liquid_shell::ios27_tests::render_preview_with_options(
+        crate::graphics::liquid_shell::liquidglass_tests::render_preview_with_options(
             WIDTH, height, SCALE, options, [[198, 215, 232], [229, 218, 213]], draw)?
     } else {
         capture_png(WIDTH, height, SCALE, |canvas| {
@@ -54,9 +54,9 @@ fn timer_wheels_drag_start_land_and_pause_in_each_material() -> io::Result<()> {
     for (style, material, preset) in [
         ("black", ShellMaterial::Plain, None),
         ("dark-glass", ShellMaterial::DarkGlass, None),
-        ("liquid-glass", ShellMaterial::LiquidGlass, None),
-        ("glass", ShellMaterial::Ios27Glass, Some(Ios27GlassPreset::ClearRim)),
-        ("frosted", ShellMaterial::Ios27Glass, Some(Ios27GlassPreset::Frost)),
+        ("liquid-glass", ShellMaterial::Legacy, None),
+        ("glass", ShellMaterial::LiquidGlass, Some(LiquidGlassPreset::ClearRim)),
+        ("frosted", ShellMaterial::LiquidGlass, Some(LiquidGlassPreset::Frost)),
     ] {
         for focus in [false, true] {
             let id = if focus { "activity:pomodoro" } else { "activity:timer" };
@@ -77,8 +77,8 @@ fn timer_wheels_drag_start_land_and_pause_in_each_material() -> io::Result<()> {
             app.store.cfg.sound = false;
             app.store.cfg.hide_in_fullscreen = false;
             app.store.cfg.set_shell_material(material);
-            app.store.cfg.liquid_shell.ios27_preset = preset;
-            app.store.cfg.liquid_shell.ios27_appearance.ink = Ios27Ink::Dark;
+            app.store.cfg.liquid_shell.liquidglass_preset = preset;
+            app.store.cfg.liquid_shell.liquidglass_appearance.ink = LiquidGlassInk::Dark;
             app.sync_reduced_motion(false);
 
             let stills = out.as_ref().map(|dir| dir.join(style));

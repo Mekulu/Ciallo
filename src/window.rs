@@ -183,8 +183,8 @@ pub struct TaskbarPlacement {
 fn taskbar_shadow_reserve(config: &crate::config::AppConfig) -> f32 {
     let region = GlassRegion::TaskbarPopup;
     let profile = config.glass_for(region);
-    if profile.is_ios27() {
-        (profile.for_rendering().options.ios27.shadow_padding()[0] + 4.0).max(22.0)
+    if profile.is_liquidglass() {
+        (profile.for_rendering().options.liquidglass.shadow_padding()[0] + 4.0).max(22.0)
     } else { 0.0 }
 }
 
@@ -1201,8 +1201,8 @@ impl DCompWindow {
                             effects_changed || pointer_changed,
                         )?;
                         if presented {
-                            if frame.is_ios27() {
-                                frame.draw_ios27_controls(&mut gpu.control_optics.borrow_mut(),
+                            if frame.is_liquidglass() {
+                                frame.draw_liquidglass_controls(&mut gpu.control_optics.borrow_mut(),
                                     &gpu.d3d_device, &gpu.d3d_context, &back, self.dpi_scale);
                             }
                             unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?; }
@@ -1225,10 +1225,10 @@ impl DCompWindow {
         };
         let live_backdrop = (studio.is_some() || self.backdrop.is_some())
             && gpu.transparency_enabled.get() && self.visibility.alpha >= 0.01;
-        let ios27 = self.glass_profiles.uses_ios27(self.glass_scope);
+        let liquidglass = self.glass_profiles.uses_liquidglass(self.glass_scope);
         let shell_render = match self.shell_frame.as_ref() {
             Some(_) => ShellRender::Studio,
-            None if self.shell_requested && ios27 => ShellRender::Ios27Host(self.glass_profiles.global.options.ios27),
+            None if self.shell_requested && liquidglass => ShellRender::LiquidGlassHost(self.glass_profiles.global.options.liquidglass),
             None if self.shell_requested => ShellRender::DarkFallback,
             None => ShellRender::Default,
         };
@@ -1264,9 +1264,9 @@ impl DCompWindow {
         });
         let (((used_quota_backdrop, backdrop_regions), coverage), shadows) =
             crate::graphics::surface::collect_studio_shadows(|| {
-                if ios27 && studio.is_some() {
+                if liquidglass && studio.is_some() {
                     let bounds = skia_safe::Rect::from_wh(self.phys_w as f32, self.phys_h as f32);
-                    crate::graphics::ios27::record(bounds, paint)
+                    crate::graphics::liquidglass::record(bounds, paint)
                 } else { (paint(), None) }
             });
         crate::graphics::surface::paint_studio_shadows(self.surface.canvas(), &backdrop_regions, &shadows);
@@ -1275,29 +1275,29 @@ impl DCompWindow {
         }
 
         if let (Some((desktop, pipeline)), Some(_)) = (studio, self.shell_frame.as_ref()) {
-            // Classic controls enter the foreground before the shell; iOS
+            // Classic controls enter the foreground before the shell. Liquid Glass
             // lenses sample the composited shell and receive their ink afterward.
             let requests = crate::liquid_optics::Optics::take_requests();
-            let (before, after) = if ios27 { requests.split_adaptive() } else { (requests, Default::default()) };
+            let (before, after) = if liquidglass { requests.split_adaptive() } else { (requests, Default::default()) };
             let result = (|| {
                 if let Some(target) = target.as_ref().filter(|_| !before.is_empty()) {
                     self.upload_pixels(gpu, &back_buffer);
                     gpu.control_optics.borrow_mut().draw_requests(
                         &gpu.d3d_device, &gpu.d3d_context, &back_buffer, target, self.dpi_scale, &before);
                     let frame = self.shell_frame.as_mut().unwrap();
-                    frame.set_ios27_content(coverage, after);
+                    frame.set_liquidglass_content(coverage, after);
                     frame.capture_foreground(&gpu.d3d_context, &back_buffer, backdrop_regions)?;
                 } else {
                     let pixels = self.surface.peek_pixels().expect("Skia raster pixels");
                     let frame = self.shell_frame.as_mut().unwrap();
-                    frame.set_ios27_content(coverage, after);
+                    frame.set_liquidglass_content(coverage, after);
                     frame.upload_foreground(&gpu.d3d_context, pixels.bytes().expect("Skia raster pixels"),
                         pixels.row_bytes() as u32, backdrop_regions)?;
                 }
                 let frame = self.shell_frame.as_mut().unwrap();
                 frame.draw(&gpu.d3d_device, &gpu.d3d_context, pipeline, &back_buffer,
                     desktop, self.pos, self.dpi_scale, true)?;
-                frame.draw_ios27_controls(&mut gpu.control_optics.borrow_mut(),
+                frame.draw_liquidglass_controls(&mut gpu.control_optics.borrow_mut(),
                     &gpu.d3d_device, &gpu.d3d_context, &back_buffer, self.dpi_scale);
                 Ok::<_, windows::core::Error>(())
             })();

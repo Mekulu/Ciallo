@@ -367,14 +367,14 @@ mod tests {
         let shell = layout(SHELL_SOURCE);
         let optics = layout(SOURCE);
         assert_eq!(shell, optics);
-        assert_eq!(&shell[shell.len() - 3..], ["uIos27Depth", "uIos27Lens", "uIos27Edge"]);
+        assert_eq!(&shell[shell.len() - 3..], ["uLiquidGlassDepth", "uLiquidGlassLens", "uLiquidGlassEdge"]);
         let slots: usize = shell.iter().map(|entry| {
             entry.split_once('[').map_or(1, |(_, size)| size.trim_end_matches(']').parse().unwrap())
         }).sum();
         assert_eq!(size_of::<Uniforms>(), 16 * slots);
-        assert_eq!(offset_of!(Uniforms, ios27_depth), 16 * (slots - 3));
-        assert_eq!(offset_of!(Uniforms, ios27_lens), 16 * (slots - 2));
-        assert_eq!(offset_of!(Uniforms, ios27_edge), 16 * (slots - 1));
+        assert_eq!(offset_of!(Uniforms, liquidglass_depth), 16 * (slots - 3));
+        assert_eq!(offset_of!(Uniforms, liquidglass_lens), 16 * (slots - 2));
+        assert_eq!(offset_of!(Uniforms, liquidglass_edge), 16 * (slots - 1));
 
         let flags = D3DCOMPILE_OPTIMIZATION_LEVEL3
             | windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_WARNINGS_ARE_ERRORS;

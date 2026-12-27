@@ -35,15 +35,15 @@ fn lens_surface() -> [f32; 3] {
     rgb(theme::lens_substrate())
 }
 
-fn ios27_control() -> bool {
-    crate::graphics::surface::current_material() == crate::config::ShellMaterial::Ios27Glass
+fn liquidglass_control() -> bool {
+    crate::graphics::surface::current_material() == crate::config::ShellMaterial::LiquidGlass
 }
 
 fn adaptive_lens(lens: &mut Lens) {
     use crate::design::context::{glass_profile, UiCtx};
     let ctx = UiCtx::current();
-    let optics = glass_profile(ctx.region).map_or_else(crate::config::Ios27GlassOptions::default, |p| p.options.ios27);
-    let strength = ctx.ios27.control_strength();
+    let optics = glass_profile(ctx.region).map_or_else(crate::config::LiquidGlassOptions::default, |p| p.options.liquidglass);
+    let strength = ctx.liquidglass.control_strength();
     lens.adaptive = true;
     lens.adaptive_strength = strength;
     lens.adaptive_outline = optics.outline.strength() * strength;
@@ -567,7 +567,7 @@ impl<K: Clone + PartialEq> Controls<K> {
         let x = (track.left + 2.0 + d * 0.5 + switch_travel(track) * f)
             .clamp(track.left + d * 0.42, track.right - d * 0.42);
         let knob = Box2::around([x, track.center_y()], w, h);
-        if ios27_control() {
+        if liquidglass_control() {
             draw_switch_thumb(canvas, knob.rect(), pc);
             return true;
         }
@@ -655,7 +655,7 @@ impl<K: Clone + PartialEq> Controls<K> {
         lens.border_alpha = (pill.stroke.a() as f32 / 255.0) * mix(1.0, 1.4, pc);
         lens.bezel_shine = mix(0.24, 0.52, pc);
         lens.rim_boost = 1.2;
-        if ios27_control() { adaptive_lens(&mut lens); }
+        if liquidglass_control() { adaptive_lens(&mut lens); }
         // Labels use the deferred Skia pass, never the refracted background texture.
         lens.front = false;
         let held = g.state.pressed;
@@ -832,7 +832,7 @@ impl<K: Clone + PartialEq> Controls<K> {
         lens.rim_boost = mix(0.85, 1.15, pc);
 
         let glass_face = matches!(style.role, ButtonRole::Glass | ButtonRole::Icon);
-        if glass_face && ios27_control() { adaptive_lens(&mut lens); }
+        if glass_face && liquidglass_control() { adaptive_lens(&mut lens); }
         let glow = if glass_face {
             let contact = if held_this { self.pointer } else { b.release_point };
             ContactGlow::from_press(&mut lens, contact, held_this, self.reduced)
@@ -850,7 +850,7 @@ impl<K: Clone + PartialEq> Controls<K> {
 
         // 延后绘制图标和文字，让它们覆盖当前按钮的玻璃表面。
         let gpu_ready = !self.reduced && liquid_optics::active()
-            && (!ios27_control() || lens.adaptive && active_motion && crate::graphics::ios27::live_lenses());
+            && (!liquidglass_control() || lens.adaptive && active_motion && crate::graphics::liquidglass::live_lenses());
         if gpu_ready {
             let fg_bounds = shape_rect.with_outset((6.0, 6.0));
             let fg = liquid_optics::record_ink(canvas, fg_bounds, draw_transformed);
@@ -908,7 +908,7 @@ pub(crate) fn render_liquid_tabs<F>(
 
     if !pose.reduced && liquid_optics::active()
         && (!pose.lens.adaptive || (pose.moving || pose.hover || pose.glow.is_some())
-            && crate::graphics::ios27::live_lenses()) {
+            && crate::graphics::liquidglass::live_lenses()) {
         let mut bounds = pill;
         for slot in &pose.items {
             bounds.join(slot.rect());
@@ -941,8 +941,8 @@ where
     if reduced || !material.is_liquid() || !liquid_optics::active() {
         return false;
     }
-    let ios27 = material == crate::config::ShellMaterial::Ios27Glass;
-    if ios27 && !crate::graphics::ios27::live_lenses() {
+    let liquidglass = material == crate::config::ShellMaterial::LiquidGlass;
+    if liquidglass && !crate::graphics::liquidglass::live_lenses() {
         return false;
     }
     let bounds = Box2::new(pill.left, pill.top, pill.width(), pill.height());
@@ -959,13 +959,13 @@ where
     lens.border_alpha = (style.stroke.a() as f32 / 255.0).max(0.28);
     lens.bezel_shine = if moving { 0.48 } else { 0.34 };
     lens.rim_boost = 1.25;
-    if ios27 {
+    if liquidglass {
         adaptive_lens(&mut lens);
         lens.bezel_shine = if moving { 0.44 } else { 0.30 };
         lens.rim_boost = 1.15;
     }
     let Some(fg) = liquid_optics::record_ink(canvas, content_bounds, |c| {
-        let _mute = crate::graphics::ios27::opacity_scope(0.0);
+        let _mute = crate::graphics::liquidglass::opacity_scope(0.0);
         draw_content(c);
     }) else {
         return false;
@@ -976,8 +976,8 @@ where
 /// Renders a floating popover across all 4 shell materials:
 /// - `Plain`: crisp solid `SurfaceRole::Popup` card with soft drop shadow
 /// - `DarkGlass`: frosted Skia backdrop blur + dark glass `Popup` surface
-/// - `LiquidGlass`: real GPU liquid glass lens when settled (frosted fallback while animating)
-/// - `Ios27Glass`: real GPU adaptive liquid glass lens sampling the composited shell when settled
+/// - `Legacy`: real GPU liquid glass lens when settled (frosted fallback while animating)
+/// - `LiquidGlass`: real GPU adaptive liquid glass lens sampling the composited shell when settled
 pub(crate) fn draw_liquid_popover<F>(
     canvas: &Canvas,
     rect: Rect,
@@ -989,20 +989,20 @@ pub(crate) fn draw_liquid_popover<F>(
     F: FnOnce(&Canvas),
 {
     let material = crate::design::context::UiCtx::current().material;
-    let ios27 = material == crate::config::ShellMaterial::Ios27Glass;
+    let liquidglass = material == crate::config::ShellMaterial::LiquidGlass;
     let settled = progress >= 0.99;
     let gpu_ready = settled
         && !reduced
         && material.is_liquid()
         && liquid_optics::active()
-        && (!ios27 || crate::graphics::ios27::live_lenses());
+        && (!liquidglass || crate::graphics::liquidglass::live_lenses());
 
     if gpu_ready {
         let bounds = Box2::new(rect.left, rect.top, rect.width(), rect.height());
         let mut lens = Lens::new(bounds, bounds.w.min(bounds.h), lens_surface());
         lens.radius = radius;
         lens.design = 120.0;
-        lens.refraction = Some(if ios27 { 20.0 } else { 18.0 });
+        lens.refraction = Some(if liquidglass { 20.0 } else { 18.0 });
         lens.front = false;
         let style = theme::surface_style(SurfaceRole::Popup);
         lens.tint = rgb(style.fill);
@@ -1011,9 +1011,9 @@ pub(crate) fn draw_liquid_popover<F>(
         lens.border_alpha = (style.stroke.a() as f32 / 255.0).max(0.32);
         lens.bezel_shine = 0.36;
         lens.rim_boost = 1.2;
-        if ios27 {
+        if liquidglass {
             let ctx = crate::design::context::UiCtx::current();
-            let strength = ctx.ios27.control_strength();
+            let strength = ctx.liquidglass.control_strength();
             adaptive_lens(&mut lens);
             lens.blur = (if ctx.enhanced { 7.5 } else { 5.5 }) * strength;
             lens.bezel_shine = 0.34;
@@ -1021,7 +1021,7 @@ pub(crate) fn draw_liquid_popover<F>(
         }
         let mut body_opt = Some(draw_body);
         let fg = liquid_optics::record_ink(canvas, rect, |c| {
-            let _mute = crate::graphics::ios27::opacity_scope(0.0);
+            let _mute = crate::graphics::liquidglass::opacity_scope(0.0);
             c.save();
             c.clip_rrect(skia_safe::RRect::new_rect_xy(rect, radius, radius), ClipOp::Intersect, true);
             if let Some(f) = body_opt.take() {
@@ -1053,9 +1053,9 @@ fn draw_popover_fallback<F>(
     let blur = match material {
         crate::config::ShellMaterial::Plain => 0.0,
         crate::config::ShellMaterial::DarkGlass => 10.0,
-        crate::config::ShellMaterial::LiquidGlass => 8.0,
-        crate::config::ShellMaterial::Ios27Glass => {
-            10.0 * crate::design::context::UiCtx::current().ios27.floating_blur(1.0)
+        crate::config::ShellMaterial::Legacy => 8.0,
+        crate::config::ShellMaterial::LiquidGlass => {
+            10.0 * crate::design::context::UiCtx::current().liquidglass.floating_blur(1.0)
         }
     };
     theme::draw_popover_backdrop(canvas, rect, radius, blur);
@@ -1160,7 +1160,7 @@ pub(crate) fn thumb(
     active: bool,
 ) {
     let pc = sat(press);
-    let adaptive = ios27_control();
+    let adaptive = liquidglass_control();
     let unpressed = if adaptive { unpressed.max(13.0) } else { unpressed };
     let b = Box2::around(
         [x, track.center_y()],
@@ -1178,7 +1178,7 @@ pub(crate) fn thumb(
     if adaptive { adaptive_lens(&mut lens); }
     use_thumb_palette(&mut lens);
     let use_gpu = if adaptive {
-        active && crate::graphics::ios27::live_lenses()
+        active && crate::graphics::liquidglass::live_lenses()
     } else {
         active && (pc > 0.002 || stretch.abs() > 0.001)
     };
@@ -1543,9 +1543,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ios27_glass_button_labels_keep_their_role_while_filled_buttons_keep_paired_ink() {
+    fn liquidglass_glass_button_labels_keep_their_role_while_filled_buttons_keep_paired_ink() {
         use crate::design::{colors::{composite, luminance}, context::{Region, UiCtx}, text::TextScale};
-        let ctx = UiCtx::for_host(crate::config::ShellMaterial::Ios27Glass, Region::SettingsPanel);
+        let ctx = UiCtx::for_host(crate::config::ShellMaterial::LiquidGlass, Region::SettingsPanel);
         ctx.scope(|| {
             let mut target = skia_safe::surfaces::raster_n32_premul((80, 32)).unwrap();
             let bounds = Rect::from_wh(80.0, 32.0);
@@ -1577,7 +1577,7 @@ mod tests {
     fn slide_confirmation_uses_the_window_spring_outside_paint() {
         use crate::{config::ShellMaterial, design::context::{Region, UiCtx}};
         let mut positions = Vec::new();
-        for material in [ShellMaterial::Plain, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::LiquidGlass] {
             let ctx = UiCtx::for_host(material, Region::WorkspacePanel);
             let mut slider = LiquidSlideConfirm::default();
             slider.arm();
@@ -1690,7 +1690,7 @@ mod tests {
     #[test]
     fn liquid_tab_glow_requires_pointer_contact_even_when_a_selection_animates() {
         use crate::{config::ShellMaterial, graphics::surface::with_material};
-        with_material(ShellMaterial::LiquidGlass, || {
+        with_material(ShellMaterial::Legacy, || {
             let mut controls = Controls::<i32>::default();
             controls.mode(true, false);
             let rail = Rect::from_xywh(4.0, 4.0, 150.0, 28.0);
@@ -1739,7 +1739,7 @@ mod tests {
     #[test]
     fn liquid_button_light_follows_contact_without_recoloring_its_foreground() {
         use crate::{config::ShellMaterial, graphics::surface::with_material};
-        with_material(ShellMaterial::LiquidGlass, || {
+        with_material(ShellMaterial::Legacy, || {
             let mut controls = Controls::<i32>::default();
             controls.mode(true, true);
             let rect = Rect::from_xywh(4.0, 4.0, 80.0, 24.0);
@@ -1773,7 +1773,7 @@ mod tests {
     fn themed_gpu_thumb_uses_material_fill_and_contact_shadow() {
         use crate::{config::ShellMaterial, graphics::surface::with_material};
         use crate::liquid_optics::{Pixels, material::Tuning};
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy] {
             with_material(material, || {
                 let mut lens = Lens::new(Box2::new(8.0, 8.0, 16.0, 16.0), 24.0, lens_surface());
                 lens.kind = Shape::Tsl;
@@ -1782,7 +1782,7 @@ mod tests {
                 use_thumb_palette(&mut lens);
                 let roi = Pixels { x: 0, y: 0, w: 32, h: 32 };
                 let uniforms = lens.uniforms(roi, [32, 32], 1.0, &Tuning::default());
-                if material == ShellMaterial::LiquidGlass {
+                if material == ShellMaterial::Legacy {
                     assert_eq!(uniforms.tsl_frost_center[..3], rgb(theme::surface_style(SurfaceRole::Thumb).fill));
                     assert!(uniforms.tsl_frost_edge[0] < uniforms.tsl_frost_center[0]);
                     assert!(uniforms.shadow[0] > 0.0);
@@ -1797,7 +1797,7 @@ mod tests {
     #[test]
     fn solid_button_and_icon_keep_their_theme_pair_in_both_skia_paths() {
         use crate::{config::ShellMaterial, graphics::surface::with_material};
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy] {
             with_material(material, || {
                 for enabled in [false, true] {
                     let mut controls = Controls::default();

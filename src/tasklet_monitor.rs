@@ -259,7 +259,7 @@ mod tests {
             0.2126 * linear(pixel.r()) + 0.7152 * linear(pixel.g()) + 0.0722 * linear(pixel.b())
         };
 
-        for material in [ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             // Glass output for the light Windows taskbar, and an unlit dark taskbar.
             for bg in [colors::rgb(105,107,110), colors::rgb(27,30,35)] {
                 let mut raster = surfaces::raster_n32_premul((150, 36)).unwrap();

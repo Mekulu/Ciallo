@@ -678,12 +678,12 @@ impl IslandView {
         let hero = Rect::from_xywh(body.left, body.top + 36.0, body.width(), 86.0);
         self.draw_weather_hero(canvas, hero, weather, sky);
 
-        // design-allow: material the revised forecast grid belongs to the iOS 27 design
-        let ios27 = detail().material == crate::config::ShellMaterial::Ios27Glass;
+        // design-allow: material the revised forecast grid belongs to the Liquid Glass design
+        let liquidglass = detail().material == crate::config::ShellMaterial::LiquidGlass;
         // 2. 逐小时通透玻璃条
         let hourly = Rect::from_xywh(body.left, hero.bottom + 12.0, body.width(), 106.0);
         if !weather.hourly.is_empty() {
-            self.draw_weather_hours(canvas, hourly, weather, sky.on_card(), ios27);
+            self.draw_weather_hours(canvas, hourly, weather, sky.on_card(), liquidglass);
         }
 
         // 3. 未来 5 日极净玻璃列表
@@ -693,7 +693,7 @@ impl IslandView {
             hourly.bottom + 10.0
         };
         let daily = Rect::new(body.left, daily_top, body.right, body.bottom);
-        self.draw_weather_days(canvas, daily, weather, sky.on_card(), ios27);
+        self.draw_weather_days(canvas, daily, weather, sky.on_card(), liquidglass);
         anchor
     }
 
@@ -880,7 +880,7 @@ impl IslandView {
 
                 canvas.save();
                 canvas.clip_rect(list_vp, ClipOp::Intersect, true);
-                let _optics = crate::graphics::ios27::clip_rect(canvas, list_vp, ClipOp::Intersect, true);
+                let _optics = crate::graphics::liquidglass::clip_rect(canvas, list_vp, ClipOp::Intersect, true);
                 let mut y = list_vp.top - self.weather_picker.scroll;
                 let start_y = y;
                 let mut row_idx = 0usize;
@@ -1156,7 +1156,7 @@ impl IslandView {
         }
     }
 
-    fn draw_weather_hours(&self, canvas: &Canvas, rect: Rect, weather: &WeatherState, sky: WeatherSky, ios27: bool) {
+    fn draw_weather_hours(&self, canvas: &Canvas, rect: Rect, weather: &WeatherState, sky: WeatherSky, liquidglass: bool) {
         theme::draw_surface(canvas, rect, 18.0, SurfaceRole::NestedCard);
         let fonts = &self.assets.fonts;
         let inner = rect.with_inset((10.0, 0.0));
@@ -1166,8 +1166,8 @@ impl IslandView {
         let temps: Vec<f32> = hours.iter().map(|hour| hour.temp_c).collect();
 
         // 温度曲线精准对齐各列中心，且只画纯净利落的线条与节点（无奇怪渐变光帘）
-        let curve_top = rect.top + if ios27 { 60.0 } else { 25.0 };
-        let curve_h = if ios27 { 13.0 } else { 18.0 };
+        let curve_top = rect.top + if liquidglass { 60.0 } else { 25.0 };
+        let curve_h = if liquidglass { 13.0 } else { 18.0 };
         let chart = Rect::from_xywh(
             inner.left + width * 0.5,
             curve_top,
@@ -1195,13 +1195,13 @@ impl IslandView {
 
             // 小图标（19px，纯净无灰雾光晕）
             WeatherIcon::new(hour.weather_code, hour.is_day, None)
-                .draw(canvas, (cx, rect.top + if ios27 { 34.0 } else { 64.0 }), 19.0, 0.0, false);
+                .draw(canvas, (cx, rect.top + if liquidglass { 34.0 } else { 64.0 }), 19.0, 0.0, false);
 
             // 底部时间 + 降水概率
             let label_y = rect.top + 88.0;
             let time_role = if i == 0 { TextRole::Primary } else { TextRole::Tertiary };
             let label_spec = sky.text((cx, label_y), TextScale::SmallReading, TextInk::Role(time_role));
-            if ios27 {
+            if liquidglass {
                 let time = rect.top + 13.0;
                 let spec = sky.text((cx, time), TextScale::SmallReading, TextInk::Role(time_role)).align(TextAlign::Center);
                 fonts.draw_text_centered_y(canvas, &hour.hour_label, x, time, width, &spec);
@@ -1231,7 +1231,7 @@ impl IslandView {
         }
     }
 
-    fn draw_weather_days(&self, canvas: &Canvas, rect: Rect, weather: &WeatherState, sky: WeatherSky, ios27: bool) {
+    fn draw_weather_days(&self, canvas: &Canvas, rect: Rect, weather: &WeatherState, sky: WeatherSky, liquidglass: bool) {
         if weather.daily.is_empty() {
             return;
         }
@@ -1245,7 +1245,7 @@ impl IslandView {
         let pad_y = 6.0;
         let count = weather.daily.len().max(1);
         let row_h = ((rect.height() - pad_y * 2.0) / count as f32).clamp(24.0, 32.0);
-        let track_start = left + if ios27 { ((right - left) * 0.43).clamp(195.0, 226.0) } else { 190.0 };
+        let track_start = left + if liquidglass { ((right - left) * 0.43).clamp(195.0, 226.0) } else { 190.0 };
 
         for (i, day) in weather.daily.iter().enumerate() {
             let top = rect.top + pad_y + i as f32 * row_h;
@@ -1272,7 +1272,7 @@ impl IslandView {
             let desc = wmo_code_zh(day.weather_code);
             let desc_spec = sky.text((left + 90.0, y), TextScale::Caption, TextInk::Role(TextRole::Tertiary));
             let desc_x = left + 76.0;
-            let desc_limit = if ios27 {
+            let desc_limit = if liquidglass {
                 let precip = if day.precip_prob >= 20 { 43.0 } else { 0.0 };
                 (track_start - 54.0 - desc_x - precip).max(24.0)
             } else { 48.0 };
@@ -1357,17 +1357,17 @@ mod tests {
     use crate::config::ShellMaterial;
     use crate::design::context::Region;
     #[test]
-    fn ios27_weather_transmits_the_wallpaper_with_stable_ink() {
+    fn liquidglass_weather_transmits_the_wallpaper_with_stable_ink() {
         use crate::config::{LiquidGlassStyle, LiquidShellOptions};
-        use crate::graphics::{liquid_shell::ios27_tests::Fixture, surface};
+        use crate::graphics::{liquid_shell::liquidglass_tests::Fixture, surface};
         let shell = Rect::from_wh(560.0, 420.0);
         let card = Rect::from_xywh(18.0, 150.0, 524.0, 100.0);
         let points = [(90, 94), (450, 40), (120, 195)];
         let mut fixture = Fixture::new([560, 420]);
-        let mut ctx = UiCtx::for_host(ShellMaterial::Ios27Glass, Region::WorkspacePanel).in_slot(PluginSlot::DetailCard);
+        let mut ctx = UiCtx::for_host(ShellMaterial::LiquidGlass, Region::WorkspacePanel).in_slot(PluginSlot::DetailCard);
         for enhanced in [false, true] {
             ctx.enhanced = enhanced;
-            let options = LiquidShellOptions { style: LiquidGlassStyle::Ios27, text_contrast: enhanced, ..Default::default() };
+            let options = LiquidShellOptions { style: LiquidGlassStyle::LiquidGlass, text_contrast: enhanced, ..Default::default() };
             for (code, day) in [(0, true), (0, false), (65, true), (71, false)] {
                 let (icon, art, sky) = ctx.scope(|| {
                     let icon = WeatherIcon::new(code, day, None);
@@ -1401,7 +1401,7 @@ mod tests {
     #[test]
     fn weather_select_popover_floats_below_trigger_and_toggles_favorites() {
         let mut app = crate::AppHost::new(false);
-        app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
         let weather_cfg = app.store.cfg.plugins.entry("weather".into()).or_default();
         weather_cfg.city = Some("呈贡区".into());
         weather_cfg.at = Some("24.8893,102.8214".into());
@@ -1432,7 +1432,7 @@ mod tests {
         surface.canvas().scale((2.0, 2.0));
         surface.canvas().clear(colors::rgb(18, 24, 34));
         let body = Rect::from_xywh(24.0, 20.0, 532.0, 420.0);
-        let ctx = UiCtx::for_host(ShellMaterial::Ios27Glass, Region::WorkspacePanel);
+        let ctx = UiCtx::for_host(ShellMaterial::LiquidGlass, Region::WorkspacePanel);
         ctx.scope(|| {
             app.island.buttons.clear();
             app.island.render_overview_weather(surface.canvas(), body, &app.store, &app.live, true);
@@ -1449,7 +1449,7 @@ mod tests {
 
     #[test]
     fn weather_select_popover_adapts_to_all_four_materials() {
-        use crate::graphics::{ios27, surface};
+        use crate::graphics::{liquidglass, surface};
         use crate::liquid_optics::Optics;
 
         let mut app = crate::AppHost::new(false);
@@ -1464,11 +1464,11 @@ mod tests {
         for (material, want_before, want_after) in [
             (ShellMaterial::Plain, false, false),
             (ShellMaterial::DarkGlass, false, false),
-            (ShellMaterial::LiquidGlass, true, false),
-            (ShellMaterial::Ios27Glass, false, true),
+            (ShellMaterial::Legacy, true, false),
+            (ShellMaterial::LiquidGlass, false, true),
         ] {
             app.store.cfg.set_shell_material(material);
-            let ios27_mode = material == ShellMaterial::Ios27Glass;
+            let liquidglass_mode = material == ShellMaterial::LiquidGlass;
             let bounds = Rect::from_wh(600.0, 480.0);
             let mut run = || {
                 surface::with_material(material, || {
@@ -1481,13 +1481,13 @@ mod tests {
                     });
                 });
             };
-            if ios27_mode {
-                let _ = ios27::record(bounds, run);
+            if liquidglass_mode {
+                let _ = liquidglass::record(bounds, run);
             } else {
                 run();
             }
             let reqs = Optics::take_requests();
-            let (before, after) = if ios27_mode {
+            let (before, after) = if liquidglass_mode {
                 reqs.split_adaptive()
             } else {
                 (reqs, Default::default())

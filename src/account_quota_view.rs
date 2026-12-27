@@ -233,7 +233,7 @@ pub fn draw_rail(
     let mut tooltip = None;
     canvas.save();
     canvas.clip_rect(rail, ClipOp::Intersect, false);
-    let clip = crate::graphics::ios27::clip_rect(canvas, rail, ClipOp::Intersect, false);
+    let clip = crate::graphics::liquidglass::clip_rect(canvas, rail, ClipOp::Intersect, false);
     for (index, card) in cards.iter().enumerate() {
         let offset = (index / PAGE_SIZE) as f32 - position;
         let rect = Rect::from_xywh(rail.left + offset * (rail.width() + GAP),
@@ -579,7 +579,7 @@ mod tests {
         let codex = crate::quota_data::agent_style("codex").1;
         let claude = crate::quota_data::agent_style("claude").1;
         let rect = Rect::from_xywh(8.0, 8.0, 158.0, ROW);
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass, ShellMaterial::Ios27Glass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy, ShellMaterial::LiquidGlass] {
             with_material(material, || {
                 for (brand, remaining, balance, source) in [
                     (codex, Some(0.83), None, Some(codex)),

@@ -58,14 +58,14 @@ fn timer_plugins_share_state_across_the_workspace_and_side_island() -> io::Resul
     if let Some(dir) = &out {
         let previous = app.store.cfg.shell_material();
         let options = app.store.cfg.liquid_shell;
-        app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
         let height = app.island.notification_preview_bounds().bottom + 26.0;
         for (ink, wall, name) in [
-            (crate::config::Ios27Ink::Dark, [[208, 224, 241], [240, 229, 215]], "liquid-focus-light-desktop.png"),
-            (crate::config::Ios27Ink::Light, [[36, 50, 76], [72, 62, 80]], "liquid-focus-dark-desktop.png"),
+            (crate::config::LiquidGlassInk::Dark, [[208, 224, 241], [240, 229, 215]], "liquid-focus-light-desktop.png"),
+            (crate::config::LiquidGlassInk::Light, [[36, 50, 76], [72, 62, 80]], "liquid-focus-dark-desktop.png"),
         ] {
-            app.store.cfg.liquid_shell.ios27_appearance.ink = ink;
-            let png = crate::graphics::liquid_shell::ios27_tests::render_preview_with_options(
+            app.store.cfg.liquid_shell.liquidglass_appearance.ink = ink;
+            let png = crate::graphics::liquid_shell::liquidglass_tests::render_preview_with_options(
                 760.0, height, 1.25, app.store.cfg.liquid_shell, wall, |canvas| {
                     canvas.translate(((760.0 - ISLAND_CANVAS_W) * 0.5, 8.0));
                     app.render_island(canvas, 1.25);
@@ -153,26 +153,26 @@ fn real_region_roots_render_with_the_global_material() -> io::Result<()> {
     fs::create_dir(&profile.0)?;
     let paths = DataPaths::for_program(profile.0.clone(), Some(profile.0.join("profile")));
     let mut app = AppHost::with_store(false, ConfigStore::load_from(paths));
-    let material = ShellMaterial::Ios27Glass;
+    let material = ShellMaterial::LiquidGlass;
     app.store.cfg.set_shell_material(material);
     app.store.cfg.multi_island = true;
     app.store.cfg.hide_in_fullscreen = false;
     app.sync_reduced_motion(true);
-    let clear_out = std::env::var_os("CIALLO_IOS27_CLEAR_PREVIEW").map(std::path::PathBuf::from);
+    let clear_out = std::env::var_os("CIALLO_LIQUIDGLASS_CLEAR_PREVIEW").map(std::path::PathBuf::from);
     let comparison = if let Some(dir) = &clear_out {
         fs::create_dir_all(dir)?;
-        app.store.cfg.liquid_shell.ios27_appearance.ink = crate::config::Ios27Ink::Dark;
+        app.store.cfg.liquid_shell.liquidglass_appearance.ink = crate::config::LiquidGlassInk::Dark;
         let mut baseline = app.store.cfg.liquid_shell;
-        if let Some(path) = std::env::var_os("CIALLO_IOS27_CLEAR_BASELINE") {
+        if let Some(path) = std::env::var_os("CIALLO_LIQUIDGLASS_CLEAR_BASELINE") {
             baseline = serde_json::from_reader(fs::File::open(path)?)?;
         }
-        baseline.style = crate::config::LiquidGlassStyle::Ios27;
+        baseline.style = crate::config::LiquidGlassStyle::LiquidGlass;
         Some(baseline)
     } else {
         None
     };
     let out = std::env::var_os("CIALLO_REGION_PREVIEW").map(std::path::PathBuf::from);
-    let ios27_out = std::env::var_os("CIALLO_IOS27_PREVIEW").map(std::path::PathBuf::from);
+    let liquidglass_out = std::env::var_os("CIALLO_LIQUIDGLASS_PREVIEW").map(std::path::PathBuf::from);
     if let Some(path) = &out { fs::create_dir_all(path)?; }
     let capture_region = |name: &str, expected: Region, slot: Option<PluginSlot>, w: f32, h: f32,
                           draw: &mut dyn FnMut(&Canvas)| -> io::Result<()> {
@@ -185,12 +185,12 @@ fn real_region_roots_render_with_the_global_material() -> io::Result<()> {
             _ => w,
         };
         let samples = QuotaBackdrop::new(samples, (sample_width, h));
-        let live_workspace = matches!(name, "workspace-panel" | "workspace-panel-idle") && ios27_out.is_some();
+        let live_workspace = matches!(name, "workspace-panel" | "workspace-panel-idle") && liquidglass_out.is_some();
         let (png, seen) = observe_render(|| {
             if live_workspace {
-                crate::graphics::liquid_shell::ios27_tests::render_preview(w, h, 1.25, true, &mut *draw)
+                crate::graphics::liquid_shell::liquidglass_tests::render_preview(w, h, 1.25, true, &mut *draw)
             } else if matches!(name, "settings-panel" | "settings-material" | "settings-controls") && out.is_some() {
-                crate::graphics::liquid_shell::ios27_tests::render_preview_on(
+                crate::graphics::liquid_shell::liquidglass_tests::render_preview_on(
                     w, h, 1.25, true, [[234; 3], [220; 3]], &mut *draw)
             } else {
                 capture_png(w, h, 1.25, |canvas| {
@@ -205,11 +205,11 @@ fn real_region_roots_render_with_the_global_material() -> io::Result<()> {
         if let Some(path) = &out { fs::write(path.join(format!("{name}.png")), png.as_bytes())?; }
         if let (Some(path), Some(baseline)) = (&clear_out, comparison) {
             if matches!(name, "main-capsule" | "workspace-panel" | "taskbar-popup" | "taskbar-capsule") {
-                crate::graphics::liquid_shell::ios27_tests::export_clear_rim_region(
+                crate::graphics::liquid_shell::liquidglass_tests::export_clear_rim_region(
                     path, name, [w, h], 1.25, baseline, draw)?;
             }
         }
-        if let Some(path) = ios27_out.as_ref().filter(|_| live_workspace) {
+        if let Some(path) = liquidglass_out.as_ref().filter(|_| live_workspace) {
             let regions = path.join("regions");
             fs::create_dir_all(&regions)?;
             fs::write(regions.join(format!("{name}.png")), png.as_bytes())?;
@@ -251,7 +251,7 @@ fn real_region_roots_render_with_the_global_material() -> io::Result<()> {
     let hover_coverage = |app: &mut AppHost| {
         let mut raster = surfaces::raster_n32_premul((ISLAND_CANVAS_W.ceil() as i32, workspace_height.ceil() as i32)).unwrap();
         let canvas = raster.canvas();
-        let (_, coverage) = crate::graphics::ios27::record(skia_safe::Rect::from_wh(ISLAND_CANVAS_W, workspace_height), || {
+        let (_, coverage) = crate::graphics::liquidglass::record(skia_safe::Rect::from_wh(ISLAND_CANVAS_W, workspace_height), || {
             app.render_island(canvas, 1.0);
         });
         canvas.clear(skia_safe::Color::TRANSPARENT);
@@ -310,23 +310,23 @@ fn real_region_roots_render_with_the_global_material() -> io::Result<()> {
     capture_region("taskbar-popup", Region::TaskbarPopup, None, 720.0, 486.0,
         &mut |canvas| app.render_tasklet(canvas, 1.25))?;
 
-    if let Some(dir) = std::env::var_os("CIALLO_IOS27_INNER_PREVIEW").map(std::path::PathBuf::from) {
-        use crate::config::{Ios27GlassPreset, Ios27Ink};
-        use crate::graphics::liquid_shell::ios27_tests::render_preview_with_options;
+    if let Some(dir) = std::env::var_os("CIALLO_LIQUIDGLASS_INNER_PREVIEW").map(std::path::PathBuf::from) {
+        use crate::config::{LiquidGlassPreset, LiquidGlassInk};
+        use crate::graphics::liquid_shell::liquidglass_tests::render_preview_with_options;
         fs::create_dir_all(&dir)?;
         let mut options = app.store.cfg.liquid_shell;
-        options.ios27_preset = Some(Ios27GlassPreset::Frost);
+        options.liquidglass_preset = Some(LiquidGlassPreset::Frost);
         let desktop = [[237, 237, 237], [214, 214, 214]];
         let png = render_preview_with_options(720.0, 486.0, 1.25, options, desktop,
             |canvas| app.render_tasklet(canvas, 1.25))?;
         fs::write(dir.join("quota-default.png"), png.as_bytes())?;
-        options.ios27_appearance.inner_blur.amount = 76;
-        options.ios27_appearance.inner_veil.amount = 86;
-        options.ios27_appearance.inner_crest.amount = 91;
+        options.liquidglass_appearance.inner_blur.amount = 76;
+        options.liquidglass_appearance.inner_veil.amount = 86;
+        options.liquidglass_appearance.inner_crest.amount = 91;
         let png = render_preview_with_options(720.0, 486.0, 1.25, options, desktop,
             |canvas| app.render_tasklet(canvas, 1.25))?;
         fs::write(dir.join("quota-tuned.png"), png.as_bytes())?;
-        options.ios27_appearance.ink = Ios27Ink::Light;
+        options.liquidglass_appearance.ink = LiquidGlassInk::Light;
         let png = render_preview_with_options(720.0, 486.0, 1.25, options, [[44; 3], [64; 3]],
             |canvas| app.render_tasklet(canvas, 1.25))?;
         fs::write(dir.join("quota-light-ink.png"), png.as_bytes())?;
@@ -339,12 +339,12 @@ fn real_region_roots_render_with_the_global_material() -> io::Result<()> {
 }
 
 #[test]
-fn monitor_cockpit_renders_across_ios27_gpu_glass_presets() -> io::Result<()> {
+fn monitor_cockpit_renders_across_liquidglass_gpu_glass_presets() -> io::Result<()> {
     let Some(dir) = std::env::var_os("CIALLO_MONITOR_GPU_PREVIEW").map(std::path::PathBuf::from) else {
         return Ok(());
     };
-    use crate::config::{Ios27GlassPreset, Ios27Ink, MONITOR_WIDGET};
-    use crate::graphics::liquid_shell::ios27_tests::render_preview_with_options;
+    use crate::config::{LiquidGlassPreset, LiquidGlassInk, MONITOR_WIDGET};
+    use crate::graphics::liquid_shell::liquidglass_tests::render_preview_with_options;
     use crate::island_view::OverviewSubView;
     use crate::sysmon::HISTORY_LEN;
 
@@ -354,7 +354,7 @@ fn monitor_cockpit_renders_across_ios27_gpu_glass_presets() -> io::Result<()> {
     fs::create_dir(&profile.0)?;
     let paths = DataPaths::for_program(profile.0.clone(), Some(profile.0.join("profile")));
     let mut app = AppHost::with_store(false, ConfigStore::load_from(paths));
-    app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+    app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
     app.store.cfg.plugins.entry("monitor".into()).or_default().on = true;
     app.store.cfg.capsule.set_mode(MONITOR_WIDGET, "open");
     app.store.cfg.hide_in_fullscreen = false;
@@ -419,14 +419,14 @@ fn monitor_cockpit_renders_across_ios27_gpu_glass_presets() -> io::Result<()> {
     app.island.snap_mode(IslandMode::Workspace, width);
 
     for (name, preset, ink, inner_all, wall) in [
-        ("gpu-clear-dark-wall.png", Ios27GlassPreset::ClearRim, Ios27Ink::Light, false, [[22, 26, 36], [42, 48, 62]]),
-        ("gpu-frost-light-wall-dark-ink.png", Ios27GlassPreset::Frost, Ios27Ink::Dark, false, [[236, 238, 244], [214, 218, 228]]),
-        ("gpu-frost-inner-frames.png", Ios27GlassPreset::Frost, Ios27Ink::Light, true, [[28, 32, 44], [52, 60, 74]]),
+        ("gpu-clear-dark-wall.png", LiquidGlassPreset::ClearRim, LiquidGlassInk::Light, false, [[22, 26, 36], [42, 48, 62]]),
+        ("gpu-frost-light-wall-dark-ink.png", LiquidGlassPreset::Frost, LiquidGlassInk::Dark, false, [[236, 238, 244], [214, 218, 228]]),
+        ("gpu-frost-inner-frames.png", LiquidGlassPreset::Frost, LiquidGlassInk::Light, true, [[28, 32, 44], [52, 60, 74]]),
     ] {
         let mut options = app.store.cfg.liquid_shell;
-        options.ios27_preset = Some(preset);
-        options.ios27_appearance.ink = ink;
-        options.ios27_appearance.inner_all_frames = inner_all;
+        options.liquidglass_preset = Some(preset);
+        options.liquidglass_appearance.ink = ink;
+        options.liquidglass_appearance.inner_all_frames = inner_all;
         app.store.cfg.liquid_shell = options;
         let png = render_preview_with_options(760.0, 492.0, 1.25, options, wall, |canvas| {
             canvas.translate(((760.0 - ISLAND_CANVAS_W) * 0.5, 6.0));

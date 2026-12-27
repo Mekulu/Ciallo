@@ -34,7 +34,7 @@ use crate::assets::tokens::colors;
 use crate::design::context::{PluginSlot, Region, UiCtx};
 use crate::assets::AssetLibrary;
 use crate::config::{
-    AppConfig, ConfigStore, GlassConfigTable, GlassEffectOptions, GlassProfile, Ios27GlassOptions, Ios27GlassPreset, Ios27Ink, LiquidGlassStyle,
+    AppConfig, ConfigStore, GlassConfigTable, GlassEffectOptions, GlassProfile, LiquidGlassOptions, LiquidGlassPreset, LiquidGlassInk, LiquidGlassStyle,
     LiquidShellOptions, ShellMaterial, TodoAutoClean, TodoCompactStyle,
 };
 use crate::hw_sensors::HardwareSnapshot;
@@ -92,7 +92,7 @@ const SHELL_CHOICES: [(ShellMaterial, &str); 3] = [
     // design-allow: material persisted option presented in the shell material picker
     (ShellMaterial::DarkGlass, "深色玻璃"),
     // design-allow: material persisted option presented in the shell material picker
-    (ShellMaterial::Ios27Glass, "液态玻璃"),
+    (ShellMaterial::LiquidGlass, "液态玻璃"),
 ];
 
 /// 主岛与任务栏共用的 Agent 目录（图标、显示名、品牌色）
@@ -186,7 +186,7 @@ pub enum GlassEffect {
 }
 
 impl GlassEffect {
-    const IOS27_COMMON: [(Self, &'static str); 6] = [
+    const LIQUIDGLASS_COMMON: [(Self, &'static str); 6] = [
         (Self::Blur, "背景模糊"),
         (Self::Refraction, "折射强度"),
         (Self::Dispersion, "色散强度"),
@@ -194,7 +194,7 @@ impl GlassEffect {
         (Self::BackgroundDim, "背景压暗"),
         (Self::BackgroundLift, "背景提亮"),
     ];
-    const IOS27_LENS: [(Self, &'static str); 7] = [
+    const LIQUIDGLASS_LENS: [(Self, &'static str); 7] = [
         (Self::BevelWidth, "折射带宽"),
         (Self::BevelCurve, "斜角曲率"),
         (Self::GlassIor, "玻璃折射率"),
@@ -203,13 +203,13 @@ impl GlassEffect {
         (Self::CenterLens, "中心放大"),
         (Self::LensDome, "穹顶曲率"),
     ];
-    const IOS27_FACE: [(Self, &'static str); 4] = [
+    const LIQUIDGLASS_FACE: [(Self, &'static str); 4] = [
         (Self::Saturation, "底图饱和度"),
         (Self::Diffusion, "雾面散射"),
         (Self::FaceSheen, "中心柔光"),
         (Self::FaceAdaptation, "局部明暗适应"),
     ];
-    const IOS27_LIGHTING: [(Self, &'static str); 12] = [
+    const LIQUIDGLASS_LIGHTING: [(Self, &'static str); 12] = [
         (Self::BevelGlint, "内棱高光"),
         (Self::Reflection, "镜面高光"),
         (Self::GrazingReflection, "掠角反光"),
@@ -224,12 +224,12 @@ impl GlassEffect {
         (Self::BevelCaustic, "底部焦散"),
     ];
 
-    const IOS27_INNER: [(Self, &'static str); 3] = [
+    const LIQUIDGLASS_INNER: [(Self, &'static str); 3] = [
         (Self::InnerBlur, "内框柔化"),
         (Self::InnerVeil, "中性微膜"),
         (Self::InnerCrest, "顶棱清晰度"),
     ];
-    const IOS27_FLOATING: [(Self, &'static str); 2] = [
+    const LIQUIDGLASS_FLOATING: [(Self, &'static str); 2] = [
         (Self::FloatingBlur, "独立浮层模糊"),
         (Self::AdaptiveVeil, "子玻璃微膜"),
     ];
@@ -249,100 +249,100 @@ impl GlassEffect {
             Self::Blur => "glass.blur",
             Self::Refraction => "glass.refraction",
             Self::Dispersion => "glass.dispersion",
-            Self::CenterLens => "glass.ios27.center_lens",
-            Self::BevelWidth => "glass.ios27.bevel_width",
-            Self::BevelCurve => "glass.ios27.bevel_curve",
-            Self::DispersionWidth => "glass.ios27.dispersion_width",
-            Self::Outline => "glass.ios27.outline",
-            Self::Reflection => "glass.ios27.reflection",
-            Self::GrazingReflection => "glass.ios27.grazing_reflection",
-            Self::ReflectionSoftness => "glass.ios27.reflection_softness",
-            Self::AdaptiveVeil => "glass.ios27.adaptive_veil",
-            Self::BackgroundDim => "glass.ios27.background_dim",
-            Self::BackgroundLift => "glass.ios27.background_lift",
-            Self::Saturation => "glass.ios27.saturation",
-            Self::Diffusion => "glass.ios27.diffusion",
-            Self::FaceSheen => "glass.ios27.face_sheen",
-            Self::FaceAdaptation => "glass.ios27.face_adaptation",
-            Self::BevelGlint => "glass.ios27.bevel_glint",
-            Self::LensDome => "glass.ios27.lens_dome",
-            Self::GlassIor => "glass.ios27.glass_ior",
-            Self::DispersionSoftness => "glass.ios27.dispersion_softness",
-            Self::OuterShadow => "glass.ios27.outer_shadow",
-            Self::ShadowBlur => "glass.ios27.shadow_blur",
-            Self::ShadowElevation => "glass.ios27.shadow_elevation",
-            Self::ContactShadow => "glass.ios27.contact_shadow",
-            Self::InnerShadow => "glass.ios27.inner_shadow",
-            Self::InnerShadowDepth => "glass.ios27.inner_shadow_depth",
-            Self::RimSeam => "glass.ios27.rim_seam",
-            Self::BevelCaustic => "glass.ios27.bevel_caustic",
-            Self::InnerBlur => "glass.ios27.inner_blur",
-            Self::InnerVeil => "glass.ios27.inner_veil",
-            Self::InnerCrest => "glass.ios27.inner_crest",
-            Self::FloatingBlur => "glass.ios27.floating_blur",
+            Self::CenterLens => "glass.liquidglass.center_lens",
+            Self::BevelWidth => "glass.liquidglass.bevel_width",
+            Self::BevelCurve => "glass.liquidglass.bevel_curve",
+            Self::DispersionWidth => "glass.liquidglass.dispersion_width",
+            Self::Outline => "glass.liquidglass.outline",
+            Self::Reflection => "glass.liquidglass.reflection",
+            Self::GrazingReflection => "glass.liquidglass.grazing_reflection",
+            Self::ReflectionSoftness => "glass.liquidglass.reflection_softness",
+            Self::AdaptiveVeil => "glass.liquidglass.adaptive_veil",
+            Self::BackgroundDim => "glass.liquidglass.background_dim",
+            Self::BackgroundLift => "glass.liquidglass.background_lift",
+            Self::Saturation => "glass.liquidglass.saturation",
+            Self::Diffusion => "glass.liquidglass.diffusion",
+            Self::FaceSheen => "glass.liquidglass.face_sheen",
+            Self::FaceAdaptation => "glass.liquidglass.face_adaptation",
+            Self::BevelGlint => "glass.liquidglass.bevel_glint",
+            Self::LensDome => "glass.liquidglass.lens_dome",
+            Self::GlassIor => "glass.liquidglass.glass_ior",
+            Self::DispersionSoftness => "glass.liquidglass.dispersion_softness",
+            Self::OuterShadow => "glass.liquidglass.outer_shadow",
+            Self::ShadowBlur => "glass.liquidglass.shadow_blur",
+            Self::ShadowElevation => "glass.liquidglass.shadow_elevation",
+            Self::ContactShadow => "glass.liquidglass.contact_shadow",
+            Self::InnerShadow => "glass.liquidglass.inner_shadow",
+            Self::InnerShadowDepth => "glass.liquidglass.inner_shadow_depth",
+            Self::RimSeam => "glass.liquidglass.rim_seam",
+            Self::BevelCaustic => "glass.liquidglass.bevel_caustic",
+            Self::InnerBlur => "glass.liquidglass.inner_blur",
+            Self::InnerVeil => "glass.liquidglass.inner_veil",
+            Self::InnerCrest => "glass.liquidglass.inner_crest",
+            Self::FloatingBlur => "glass.liquidglass.floating_blur",
             Self::TooltipBlur => "glass.tooltip.blur",
             Self::TooltipOpacity => "glass.tooltip.opacity",
             Self::TooltipHighlight => "glass.tooltip.highlight",
             Self::TooltipShadow => "glass.tooltip.shadow",
-            Self::ControlGlass => "glass.ios27.control_glass",
-            Self::AccentStrength => "glass.ios27.accent_strength",
+            Self::ControlGlass => "glass.liquidglass.control_glass",
+            Self::AccentStrength => "glass.liquidglass.accent_strength",
         }
     }
 
     fn options(self, material: &mut LiquidShellOptions, region: Option<Region>) -> &mut GlassEffectOptions {
-        let ios27 = material.style == LiquidGlassStyle::Ios27;
+        let liquidglass = material.style == LiquidGlassStyle::LiquidGlass;
         match self {
-            Self::Blur if ios27 => {
+            Self::Blur if liquidglass => {
                 let default = material.background_blur(region);
-                material.ios27.blur.get_or_insert(default)
+                material.liquidglass.blur.get_or_insert(default)
             }
-            Self::Refraction if ios27 => material.ios27.refraction.get_or_insert(material.refraction),
-            Self::Dispersion if ios27 => material.ios27.dispersion.get_or_insert(material.dispersion),
+            Self::Refraction if liquidglass => material.liquidglass.refraction.get_or_insert(material.refraction),
+            Self::Dispersion if liquidglass => material.liquidglass.dispersion.get_or_insert(material.dispersion),
             Self::Blur => &mut material.blur,
             Self::Refraction => &mut material.refraction,
             Self::Dispersion => &mut material.dispersion,
-            Self::CenterLens => &mut material.ios27.center_lens,
-            Self::BevelWidth => &mut material.ios27.bevel_width,
-            Self::BevelCurve => &mut material.ios27.bevel_curve,
-            Self::DispersionWidth => &mut material.ios27.dispersion_width,
-            Self::Outline => &mut material.ios27.outline,
-            Self::Reflection => &mut material.ios27.reflection,
-            Self::GrazingReflection => material.ios27.grazing_reflection.get_or_insert(material.ios27.reflection),
-            Self::ReflectionSoftness => &mut material.ios27.reflection_softness,
-            Self::AdaptiveVeil => &mut material.ios27.adaptive_veil,
-            Self::BackgroundDim => &mut material.ios27.background_dim,
-            Self::BackgroundLift => &mut material.ios27.background_lift,
-            Self::Saturation => &mut material.ios27.saturation,
-            Self::Diffusion => &mut material.ios27.diffusion,
-            Self::FaceSheen => &mut material.ios27.face_sheen,
-            Self::FaceAdaptation => &mut material.ios27.face_adaptation,
-            Self::BevelGlint => &mut material.ios27.bevel_glint,
-            Self::LensDome => &mut material.ios27.lens_dome,
-            Self::GlassIor => &mut material.ios27.glass_ior,
-            Self::DispersionSoftness => &mut material.ios27.dispersion_softness,
-            Self::OuterShadow => &mut material.ios27.outer_shadow,
-            Self::ShadowBlur => &mut material.ios27.shadow_blur,
-            Self::ShadowElevation => &mut material.ios27.shadow_elevation,
-            Self::ContactShadow => &mut material.ios27.contact_shadow,
-            Self::InnerShadow => &mut material.ios27.inner_shadow,
-            Self::InnerShadowDepth => &mut material.ios27.inner_shadow_depth,
-            Self::RimSeam => &mut material.ios27.rim_seam,
-            Self::BevelCaustic => &mut material.ios27.bevel_caustic,
-            Self::InnerBlur => &mut material.ios27_appearance.inner_blur,
-            Self::InnerVeil => &mut material.ios27_appearance.inner_veil,
-            Self::InnerCrest => &mut material.ios27_appearance.inner_crest,
-            Self::FloatingBlur => &mut material.ios27_appearance.floating_blur,
-            Self::TooltipBlur => &mut material.ios27_appearance.tooltip.blur,
-            Self::TooltipOpacity => &mut material.ios27_appearance.tooltip.opacity,
-            Self::TooltipHighlight => &mut material.ios27_appearance.tooltip.highlight,
-            Self::TooltipShadow => &mut material.ios27_appearance.tooltip.shadow,
-            Self::ControlGlass => &mut material.ios27_appearance.control_glass,
-            Self::AccentStrength => &mut material.ios27_appearance.accent_strength,
+            Self::CenterLens => &mut material.liquidglass.center_lens,
+            Self::BevelWidth => &mut material.liquidglass.bevel_width,
+            Self::BevelCurve => &mut material.liquidglass.bevel_curve,
+            Self::DispersionWidth => &mut material.liquidglass.dispersion_width,
+            Self::Outline => &mut material.liquidglass.outline,
+            Self::Reflection => &mut material.liquidglass.reflection,
+            Self::GrazingReflection => material.liquidglass.grazing_reflection.get_or_insert(material.liquidglass.reflection),
+            Self::ReflectionSoftness => &mut material.liquidglass.reflection_softness,
+            Self::AdaptiveVeil => &mut material.liquidglass.adaptive_veil,
+            Self::BackgroundDim => &mut material.liquidglass.background_dim,
+            Self::BackgroundLift => &mut material.liquidglass.background_lift,
+            Self::Saturation => &mut material.liquidglass.saturation,
+            Self::Diffusion => &mut material.liquidglass.diffusion,
+            Self::FaceSheen => &mut material.liquidglass.face_sheen,
+            Self::FaceAdaptation => &mut material.liquidglass.face_adaptation,
+            Self::BevelGlint => &mut material.liquidglass.bevel_glint,
+            Self::LensDome => &mut material.liquidglass.lens_dome,
+            Self::GlassIor => &mut material.liquidglass.glass_ior,
+            Self::DispersionSoftness => &mut material.liquidglass.dispersion_softness,
+            Self::OuterShadow => &mut material.liquidglass.outer_shadow,
+            Self::ShadowBlur => &mut material.liquidglass.shadow_blur,
+            Self::ShadowElevation => &mut material.liquidglass.shadow_elevation,
+            Self::ContactShadow => &mut material.liquidglass.contact_shadow,
+            Self::InnerShadow => &mut material.liquidglass.inner_shadow,
+            Self::InnerShadowDepth => &mut material.liquidglass.inner_shadow_depth,
+            Self::RimSeam => &mut material.liquidglass.rim_seam,
+            Self::BevelCaustic => &mut material.liquidglass.bevel_caustic,
+            Self::InnerBlur => &mut material.liquidglass_appearance.inner_blur,
+            Self::InnerVeil => &mut material.liquidglass_appearance.inner_veil,
+            Self::InnerCrest => &mut material.liquidglass_appearance.inner_crest,
+            Self::FloatingBlur => &mut material.liquidglass_appearance.floating_blur,
+            Self::TooltipBlur => &mut material.liquidglass_appearance.tooltip.blur,
+            Self::TooltipOpacity => &mut material.liquidglass_appearance.tooltip.opacity,
+            Self::TooltipHighlight => &mut material.liquidglass_appearance.tooltip.highlight,
+            Self::TooltipShadow => &mut material.liquidglass_appearance.tooltip.shadow,
+            Self::ControlGlass => &mut material.liquidglass_appearance.control_glass,
+            Self::AccentStrength => &mut material.liquidglass_appearance.accent_strength,
         }
     }
 
     fn edit(self, options: &mut LiquidShellOptions, region: Option<Region>) -> &mut GlassEffectOptions {
-        if !self.is_tooltip() { options.customize_ios27(); }
+        if !self.is_tooltip() { options.customize_liquidglass(); }
         self.options(options, region)
     }
 
@@ -363,14 +363,14 @@ const GLASS_TARGETS: [(Option<Region>, &str); 9] = [
     (Some(Region::ContextMenu), "右键菜单"),
 ];
 
-const IOS27_PRESETS: [(Option<Ios27GlassPreset>, &str); 8] = [
-    (Some(Ios27GlassPreset::Clear), "通透"),
-    (Some(Ios27GlassPreset::Frost), "磨砂"),
-    (Some(Ios27GlassPreset::Adaptive), "智能适应"),
-    (Some(Ios27GlassPreset::Droplet), "水滴"),
-    (Some(Ios27GlassPreset::Prism), "棱镜"),
-    (Some(Ios27GlassPreset::ClearRim), "清透折射"),
-    (Some(Ios27GlassPreset::DeepRim), "强折射"),
+const LIQUIDGLASS_PRESETS: [(Option<LiquidGlassPreset>, &str); 8] = [
+    (Some(LiquidGlassPreset::Clear), "通透"),
+    (Some(LiquidGlassPreset::Frost), "磨砂"),
+    (Some(LiquidGlassPreset::Adaptive), "智能适应"),
+    (Some(LiquidGlassPreset::Droplet), "水滴"),
+    (Some(LiquidGlassPreset::Prism), "棱镜"),
+    (Some(LiquidGlassPreset::ClearRim), "清透折射"),
+    (Some(LiquidGlassPreset::DeepRim), "强折射"),
     (None, "自定义"),
 ];
 
@@ -381,10 +381,10 @@ pub(crate) const MATERIAL_CONTROLS: usize = 2;
 const MATERIAL_COLORS: usize = 3;
 const MATERIAL_PREVIEW_RANGE: &str = "material.preview.range";
 const MATERIAL_ROW_H: f32 = 36.0;
-const IOS27_INKS: [(Ios27Ink, &str); 3] = [
-    (Ios27Ink::Interface, "界面默认"),
-    (Ios27Ink::Dark, "固定深字"),
-    (Ios27Ink::Light, "固定浅字"),
+const LIQUIDGLASS_INKS: [(LiquidGlassInk, &str); 3] = [
+    (LiquidGlassInk::Interface, "界面默认"),
+    (LiquidGlassInk::Dark, "固定深字"),
+    (LiquidGlassInk::Light, "固定浅字"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,14 +417,14 @@ pub enum SettingsAction {
     ImportGlass,
     ExportGlass,
     SetShellMaterial(ShellMaterial),
-    SetIos27Preset(Option<Ios27GlassPreset>),
-    SetIos27Section(usize),
+    SetLiquidGlassPreset(Option<LiquidGlassPreset>),
+    SetLiquidGlassSection(usize),
     ToggleMaterialDetails,
     MaterialPreviewButton,
     MaterialPreviewSwitch,
     MaterialPreviewRange,
-    SetIos27Ink(Ios27Ink),
-    ToggleIos27InnerFrames,
+    SetLiquidGlassInk(LiquidGlassInk),
+    ToggleLiquidGlassInnerFrames,
     ToggleTooltipFrost,
     ToggleGlassEffect(GlassEffect),
     GlassAmount(GlassEffect),
@@ -550,7 +550,7 @@ pub struct SettingsPanel {
     glass_target_progress: f32,
     glass_target_cursor: Option<usize>,
     glass_feedback: Option<(SettingsAction, Instant)>,
-    ios27_section: usize,
+    liquidglass_section: usize,
     material_details: bool,
     material_preview_on: bool,
     material_preview_amount: u8,
@@ -610,7 +610,7 @@ impl SettingsPanel {
             glass_target_progress: 0.0,
             glass_target_cursor: None,
             glass_feedback: None,
-            ios27_section: OUTER_GLASS,
+            liquidglass_section: OUTER_GLASS,
             material_details: false,
             material_preview_on: true,
             material_preview_amount: 54,
@@ -726,7 +726,7 @@ impl SettingsPanel {
         self.select_tab(MATERIAL_TAB);
         self.tab_slider = TabSlider::new(MATERIAL_TAB, 68.0, 64.0);
         self.page_push = None;
-        self.ios27_section = section;
+        self.liquidglass_section = section;
         self.scroll_y[MATERIAL_TAB] = 0.0;
     }
 
@@ -994,7 +994,7 @@ impl SettingsPanel {
         self.scroll_y[MATERIAL_TAB] = 0.0;
         self.glass_target = target;
         self.cancel_liquid();
-        for key in ["look.shell_material", "look.ios27_ink"] {
+        for key in ["look.shell_material", "look.liquidglass_ink"] {
             self.seg_sliders.remove(key);
         }
     }
@@ -1261,17 +1261,17 @@ impl SettingsPanel {
                 self.nudge_seg("look.shell_material", index);
                 store.save();
             }
-            SettingsAction::SetIos27Preset(preset) => {
+            SettingsAction::SetLiquidGlassPreset(preset) => {
                 self.glass_menu = None;
                 if let Some(options) = self.editable_glass(&mut store.cfg) {
-                    if options.style == LiquidGlassStyle::Ios27 && options.ios27_preset != preset {
-                        if preset.is_none() { options.customize_ios27(); } else { options.ios27_preset = preset; }
+                    if options.style == LiquidGlassStyle::LiquidGlass && options.liquidglass_preset != preset {
+                        if preset.is_none() { options.customize_liquidglass(); } else { options.liquidglass_preset = preset; }
                         store.save();
                     }
                 }
             }
-            SettingsAction::SetIos27Section(section) => {
-                self.ios27_section = section;
+            SettingsAction::SetLiquidGlassSection(section) => {
+                self.liquidglass_section = section;
                 self.scroll_y[MATERIAL_TAB] = 0.0;
                 self.cancel_liquid();
             }
@@ -1284,26 +1284,26 @@ impl SettingsPanel {
                 self.nudge_switch("material.preview.switch", self.material_preview_on);
             }
             SettingsAction::MaterialPreviewButton | SettingsAction::MaterialPreviewRange => {}
-            SettingsAction::SetIos27Ink(ink) => {
+            SettingsAction::SetLiquidGlassInk(ink) => {
                 if let Some(options) = self.editable_glass(&mut store.cfg) {
-                    options.customize_ios27();
-                    options.ios27_appearance.ink = ink;
-                    let index = IOS27_INKS.iter().position(|&(value, _)| value == ink).unwrap();
-                    self.nudge_seg("look.ios27_ink", index);
+                    options.customize_liquidglass();
+                    options.liquidglass_appearance.ink = ink;
+                    let index = LIQUIDGLASS_INKS.iter().position(|&(value, _)| value == ink).unwrap();
+                    self.nudge_seg("look.liquidglass_ink", index);
                     store.save();
                 }
             }
-            SettingsAction::ToggleIos27InnerFrames => {
+            SettingsAction::ToggleLiquidGlassInnerFrames => {
                 if let Some(options) = self.editable_glass(&mut store.cfg) {
-                    options.customize_ios27();
-                    let appearance = &mut options.ios27_appearance;
+                    options.customize_liquidglass();
+                    let appearance = &mut options.liquidglass_appearance;
                     appearance.inner_all_frames = !appearance.inner_all_frames;
-                    self.nudge_switch("glass.ios27.all_inner", appearance.inner_all_frames);
+                    self.nudge_switch("glass.liquidglass.all_inner", appearance.inner_all_frames);
                     store.save();
                 }
             }
             SettingsAction::ToggleTooltipFrost => {
-                let tooltip = &mut store.cfg.liquid_shell.ios27_appearance.tooltip;
+                let tooltip = &mut store.cfg.liquid_shell.liquidglass_appearance.tooltip;
                 tooltip.enabled = !tooltip.enabled;
                 self.nudge_switch("glass.tooltip.enabled", tooltip.enabled);
                 store.save();
@@ -1319,7 +1319,7 @@ impl SettingsPanel {
             SettingsAction::GlassAmount(_) => {}
             SettingsAction::ToggleGlassTextContrast => {
                 if let Some(options) = self.editable_glass(&mut store.cfg) {
-                    options.customize_ios27();
+                    options.customize_liquidglass();
                     options.text_contrast = !options.text_contrast;
                     self.nudge_switch("glass.text", options.text_contrast);
                     store.save();
@@ -1936,7 +1936,7 @@ impl SettingsPanel {
 
         canvas.save();
         canvas.clip_rect(clip_vp, ClipOp::Intersect, true);
-        let coverage_clip = crate::graphics::ios27::clip_rect(canvas, clip_vp, ClipOp::Intersect, true);
+        let coverage_clip = crate::graphics::liquidglass::clip_rect(canvas, clip_vp, ClipOp::Intersect, true);
 
         let push_sample = self.page_push.as_ref().map(|p| (p.from_tab, p.sample()));
         if let Some((from_tab, (leave_dx, leave_alpha, _, _))) = push_sample {
@@ -1944,7 +1944,7 @@ impl SettingsPanel {
                 let prev_scroll = self.scroll_y[from_tab];
                 self.collect_hits = false;
                 canvas.save_layer_alpha_f(clip_vp, leave_alpha);
-                let _coverage = crate::graphics::ios27::opacity_scope(leave_alpha);
+                let _coverage = crate::graphics::liquidglass::opacity_scope(leave_alpha);
                 canvas.translate((leave_dx, 0.0));
                 let _ = self.render_tab_body(
                     from_tab,
@@ -1969,7 +1969,7 @@ impl SettingsPanel {
         let start_y = vp.top - scroll;
         let content_end_y = if let Some((_, (_, _, enter_dx, enter_alpha))) = push_sample {
             canvas.save_layer_alpha_f(clip_vp, enter_alpha);
-            let _coverage = crate::graphics::ios27::opacity_scope(enter_alpha);
+            let _coverage = crate::graphics::liquidglass::opacity_scope(enter_alpha);
             canvas.translate((enter_dx, 0.0));
             let end_y = crate::liquid_optics::suspend(|| {
                 self.render_tab_body(
@@ -2096,7 +2096,7 @@ impl SettingsPanel {
             GlassEffect::FloatingBlur if !options.enabled => "跟随".into(),
             GlassEffect::CenterLens => format!("{:.2}×", 1.0 + 0.28 * strength),
             GlassEffect::GlassIor => format!("{:.2}", 1.15 + 0.50 * strength),
-            GlassEffect::Saturation => format!("{}%", Ios27GlassOptions::saturation_percent(amount as u8)),
+            GlassEffect::Saturation => format!("{}%", LiquidGlassOptions::saturation_percent(amount as u8)),
             _ => format!("{amount}%"),
         };
         assets.fonts.draw_text_centered_y(canvas, &shown, right - 107.0, center, 44.0,
@@ -2136,9 +2136,9 @@ impl SettingsPanel {
         let mut separator = Paint::default();
         separator.set_color(theme::divider());
         for (index, &(effect, label)) in rows.iter().enumerate() {
-            let label = if effect == GlassEffect::Blur && options.ios27.auto_blur && options.ios27.blur.is_none() {
+            let label = if effect == GlassEffect::Blur && options.liquidglass.auto_blur && options.liquidglass.blur.is_none() {
                 "背景模糊（自动）"
-            } else if effect == GlassEffect::FloatingBlur && !options.ios27_appearance.floating_blur.enabled {
+            } else if effect == GlassEffect::FloatingBlur && !options.liquidglass_appearance.floating_blur.enabled {
                 "浮层跟随背景"
             } else { label };
             let row = Rect::from_xywh(x, y, w, MATERIAL_ROW_H);
@@ -2166,9 +2166,9 @@ impl SettingsPanel {
         options: LiquidShellOptions, editable: bool,
     ) -> f32 {
         y = self.glass_fields(canvas, editable, |this| {
-            theme::draw_surface(canvas, Rect::from_xywh(x, y, w, MATERIAL_ROW_H * GlassEffect::IOS27_COMMON.len() as f32),
+            theme::draw_surface(canvas, Rect::from_xywh(x, y, w, MATERIAL_ROW_H * GlassEffect::LIQUIDGLASS_COMMON.len() as f32),
                 16.0, SurfaceRole::GroupCard);
-            this.draw_glass_rows(canvas, assets, x, y, w, options, &GlassEffect::IOS27_COMMON)
+            this.draw_glass_rows(canvas, assets, x, y, w, options, &GlassEffect::LIQUIDGLASS_COMMON)
         });
         let toggle = Rect::from_xywh(x + w - 132.0, y + 8.0, 132.0, 27.0);
         let label = if self.material_details { "收起详细设置 ▴" } else { "详细设置 ▾" };
@@ -2178,9 +2178,9 @@ impl SettingsPanel {
         self.glass_fields(canvas, editable, |this| {
             let mut top = toggle.bottom;
             for (label, rows) in [
-                ("折射与色散", &GlassEffect::IOS27_LENS[..]),
-                ("玻璃表面", &GlassEffect::IOS27_FACE[..]),
-                ("反光与阴影", &GlassEffect::IOS27_LIGHTING[..]),
+                ("折射与色散", &GlassEffect::LIQUIDGLASS_LENS[..]),
+                ("玻璃表面", &GlassEffect::LIQUIDGLASS_FACE[..]),
+                ("反光与阴影", &GlassEffect::LIQUIDGLASS_LIGHTING[..]),
             ] {
                 top = this.draw_glass_group(canvas, assets, Rect::from_xywh(x, top, w, 0.0), label, options, rows);
             }
@@ -2192,14 +2192,14 @@ impl SettingsPanel {
         &mut self, canvas: &Canvas, assets: &AssetLibrary, x: f32, mut y: f32, w: f32, profile: GlassProfile,
     ) -> f32 {
         let options = profile.options;
-        theme::draw_surface(canvas, Rect::from_xywh(x, y, w, 120.0 + MATERIAL_ROW_H * GlassEffect::IOS27_INNER.len() as f32),
+        theme::draw_surface(canvas, Rect::from_xywh(x, y, w, 120.0 + MATERIAL_ROW_H * GlassEffect::LIQUIDGLASS_INNER.len() as f32),
             16.0, SurfaceRole::GroupCard);
         y = self.draw_switch_row(canvas, assets, x, y, w, "应用到其他内框",
-            "额度详情始终使用这组参数", "glass.ios27.all_inner",
-            options.ios27_appearance.inner_all_frames, SettingsAction::ToggleIos27InnerFrames, false);
+            "额度详情始终使用这组参数", "glass.liquidglass.all_inner",
+            options.liquidglass_appearance.inner_all_frames, SettingsAction::ToggleLiquidGlassInnerFrames, false);
         let sample = Rect::from_xywh(x + 14.0, y + 6.0, w - 28.0, 52.0);
         let mut ctx = UiCtx::for_profile(profile, Region::SettingsPanel).in_slot(PluginSlot::DetailCard);
-        ctx.ios27.inner_all_frames = true;
+        ctx.liquidglass.inner_all_frames = true;
         ctx.scope(|| {
             theme::draw_surface(canvas, sample, 12.0, SurfaceRole::NestedCard);
             assets.fonts.draw_text_centered_y(canvas, "内框预览", sample.left + 12.0, sample.center_y(), 112.0,
@@ -2207,15 +2207,15 @@ impl SettingsPanel {
             assets.fonts.draw_text_centered_y(canvas, "61%", sample.right - 68.0, sample.center_y(), 56.0,
                 &ctx.text(TextScale::Reading, TextInk::Accent(AccentRole::Purple)).align(TextAlign::Right));
         });
-        y = self.draw_glass_rows(canvas, assets, x, y + 66.0, w, options, &GlassEffect::IOS27_INNER);
+        y = self.draw_glass_rows(canvas, assets, x, y + 66.0, w, options, &GlassEffect::LIQUIDGLASS_INNER);
         self.draw_glass_group(canvas, assets, Rect::from_xywh(x, y, w, 0.0), "浮层与子玻璃",
-            options, &GlassEffect::IOS27_FLOATING) + 10.0
+            options, &GlassEffect::LIQUIDGLASS_FLOATING) + 10.0
     }
 
     fn draw_tooltip_settings(
         &mut self, canvas: &Canvas, assets: &AssetLibrary, x: f32, y: f32, w: f32, options: LiquidShellOptions,
     ) -> f32 {
-        let enabled = options.ios27_appearance.tooltip.enabled;
+        let enabled = options.liquidglass_appearance.tooltip.enabled;
         draw_section_title(canvas, &assets.fonts, x + 4.0, y + 6.0, w, "悬浮提示框");
         let top = y + 28.0;
         let height = 54.0 + MATERIAL_ROW_H * GlassEffect::TOOLTIP.len() as f32;
@@ -2232,13 +2232,13 @@ impl SettingsPanel {
         &mut self, canvas: &Canvas, assets: &AssetLibrary, x: f32, y: f32, w: f32, options: LiquidShellOptions,
     ) -> f32 {
         theme::draw_surface(canvas, Rect::from_xywh(x, y, w, 95.0), 16.0, SurfaceRole::GroupCard);
-        let selected = IOS27_INKS.iter().position(|&(value, _)| value == options.ios27_appearance.ink).unwrap();
-        let hover = IOS27_INKS.iter().position(|&(value, _)| self.hovered == Some(SettingsAction::SetIos27Ink(value)));
+        let selected = LIQUIDGLASS_INKS.iter().position(|&(value, _)| value == options.liquidglass_appearance.ink).unwrap();
+        let hover = LIQUIDGLASS_INKS.iter().position(|&(value, _)| self.hovered == Some(SettingsAction::SetLiquidGlassInk(value)));
         let row = Rect::from_xywh(x + 12.0, y + 13.0, w - 24.0, 31.0);
-        let labels = IOS27_INKS.map(|(_, label)| label);
-        let hits = self.draw_seg_control(canvas, assets, "look.ios27_ink", row, &labels, selected, hover);
-        for (rect, (option, _)) in hits.into_iter().zip(IOS27_INKS) {
-            self.push_viewport_btn(rect, SettingsAction::SetIos27Ink(option));
+        let labels = LIQUIDGLASS_INKS.map(|(_, label)| label);
+        let hits = self.draw_seg_control(canvas, assets, "look.liquidglass_ink", row, &labels, selected, hover);
+        for (rect, (option, _)) in hits.into_iter().zip(LIQUIDGLASS_INKS) {
+            self.push_viewport_btn(rect, SettingsAction::SetLiquidGlassInk(option));
         }
         self.draw_glass_rows(canvas, assets, x, y + 57.0, w, options,
             &[(GlassEffect::AccentStrength, "强调色饱和度")]) + 10.0
@@ -2264,7 +2264,7 @@ impl SettingsPanel {
         ctx.scope(|| self.draw_material_control_sample(canvas, assets, x, y, w));
 
         let bottom = y + 67.0;
-        if !profile.is_ios27() { return bottom + 10.0; }
+        if !profile.is_liquidglass() { return bottom + 10.0; }
         self.glass_fields(canvas, editable, |this| {
             let top = bottom + 8.0;
             theme::draw_surface(canvas, Rect::from_xywh(x, top, w, MATERIAL_ROW_H), 16.0, SurfaceRole::GroupCard);
@@ -2461,7 +2461,7 @@ impl SettingsPanel {
     /// 全新双形态可视化「外观」板块：顶部灵动岛 / 任务栏胶囊自由切换 + 实时微缩预览 + 固定/轮播/仅展开完整配置
 
     fn glass_chrome(profile: GlassProfile) -> (f32, f32) {
-        if profile.is_ios27() { (73.0, 113.0) } else { (73.0, 83.0) }
+        if profile.is_liquidglass() { (73.0, 113.0) } else { (73.0, 83.0) }
     }
 
     fn draw_tab_material(
@@ -2494,16 +2494,16 @@ impl SettingsPanel {
         let menu_clip = menu_shape.map(|(bounds, radius)| {
             let path = crate::graphics::shape::outline(bounds, radius);
             canvas.clip_path(&path, ClipOp::Difference, true);
-            crate::graphics::ios27::clip_path(canvas, &path, ClipOp::Difference, true)
+            crate::graphics::liquidglass::clip_path(canvas, &path, ClipOp::Difference, true)
         });
         canvas.save();
         let clip = Rect::new(visible.left - 6.0, visible.top, visible.right + 3.0, visible.bottom + 8.0);
         canvas.clip_rect(clip, ClipOp::Intersect, true);
-        let body_matte = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
+        let body_matte = crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
         self.viewport_rect = visible;
         self.collect_hits = collect && !self.glass_menu_visible();
 
-        let section = if profile.is_ios27() { self.ios27_section } else { MATERIAL_CONTROLS };
+        let section = if profile.is_liquidglass() { self.liquidglass_section } else { MATERIAL_CONTROLS };
         let end = match section {
             INNER_GLASS => self.glass_fields(canvas, editable, |this|
                 this.draw_material_inner(canvas, assets, x, origin, w, profile)),
@@ -2512,7 +2512,7 @@ impl SettingsPanel {
                 this.draw_material_colors(canvas, assets, x, origin, w, profile.options)),
             _ => self.draw_material_outer(canvas, assets, x, origin, w, profile.options, editable),
         };
-        let end = if self.glass_target.is_none() && (section == INNER_GLASS || !profile.is_ios27()) {
+        let end = if self.glass_target.is_none() && (section == INNER_GLASS || !profile.is_liquidglass()) {
             self.draw_tooltip_settings(canvas, assets, x, end, w, profile.options)
         } else { end };
         drop(body_matte);
@@ -2750,9 +2750,9 @@ impl SettingsPanel {
         if self.collect_hits { fields(self); } else { crate::liquid_optics::suspend(|| fields(self)); }
         self.collect_hits = header_live && self.glass_menu.is_none();
 
-        if profile.is_ios27() {
-            let preset = profile.options.ios27_preset;
-            let label = IOS27_PRESETS.iter().find(|(value, _)| *value == preset).unwrap().1;
+        if profile.is_liquidglass() {
+            let preset = profile.options.liquidglass_preset;
+            let label = LIQUIDGLASS_PRESETS.iter().find(|(value, _)| *value == preset).unwrap().1;
             let hits = self.collect_hits;
             self.collect_hits = header_live && editable && matches!(self.glass_menu, None | Some(GlassMenu::Presets));
             if !editable { canvas.save_layer_alpha_f(None, 0.62); }
@@ -2762,10 +2762,10 @@ impl SettingsPanel {
             self.collect_hits = hits;
 
             let sections = Rect::from_xywh(card.left, card.bottom + 5.0, card.width(), 28.0);
-            let hover = match self.hovered { Some(SettingsAction::SetIos27Section(i)) => Some(i), _ => None };
+            let hover = match self.hovered { Some(SettingsAction::SetLiquidGlassSection(i)) => Some(i), _ => None };
             let hits = self.draw_glass_segments(canvas, assets, "material.sections", sections, &MATERIAL_SECTIONS,
-                self.ios27_section, hover);
-            for (i, hit) in hits.into_iter().enumerate() { self.push_viewport_btn(hit, SettingsAction::SetIos27Section(i)); }
+                self.liquidglass_section, hover);
+            for (i, hit) in hits.into_iter().enumerate() { self.push_viewport_btn(hit, SettingsAction::SetLiquidGlassSection(i)); }
         }
         self.collect_hits = collect;
     }
@@ -2776,7 +2776,7 @@ impl SettingsPanel {
 
     fn glass_preset_bounds(card: Rect) -> Rect {
         let anchor = Self::glass_preset_rect(card);
-        let height = 13.0 + IOS27_PRESETS.len().div_ceil(2) as f32 * 33.0;
+        let height = 13.0 + LIQUIDGLASS_PRESETS.len().div_ceil(2) as f32 * 33.0;
         Rect::from_xywh(anchor.right - 212.0, anchor.bottom + 4.0, 212.0, height)
     }
 
@@ -2784,8 +2784,8 @@ impl SettingsPanel {
         theme::draw_tooltip_surface(canvas, card, 14.0, SurfaceRole::Popup);
         match self.glass_menu {
             Some(GlassMenu::Presets) => {
-                let preset = self.selected_glass(config).options.ios27_preset;
-                self.draw_ios27_preset_menu(canvas, assets, card, preset);
+                let preset = self.selected_glass(config).options.liquidglass_preset;
+                self.draw_liquidglass_preset_menu(canvas, assets, card, preset);
             }
             Some(GlassMenu::Options) => {
                 for (i, (label, action)) in [("复制全局参数", SettingsAction::CopyGlobalGlass),
@@ -2836,14 +2836,14 @@ impl SettingsPanel {
         }
     }
 
-    fn draw_ios27_preset_menu(&mut self, canvas: &Canvas, assets: &AssetLibrary, card: Rect,
-        preset: Option<Ios27GlassPreset>,
+    fn draw_liquidglass_preset_menu(&mut self, canvas: &Canvas, assets: &AssetLibrary, card: Rect,
+        preset: Option<LiquidGlassPreset>,
     ) {
         let cell_w = (card.width() - 21.0) * 0.5;
-        for (i, (value, label)) in IOS27_PRESETS.into_iter().enumerate() {
+        for (i, (value, label)) in LIQUIDGLASS_PRESETS.into_iter().enumerate() {
             let hit = Rect::from_xywh(card.left + 8.0 + (i % 2) as f32 * (cell_w + 5.0),
                 card.top + 8.0 + (i / 2) as f32 * 33.0, cell_w, 29.0);
-            let action = SettingsAction::SetIos27Preset(value);
+            let action = SettingsAction::SetLiquidGlassPreset(value);
             let role = if value == preset { SurfaceRole::ActivePill }
                 else if self.hovered.as_ref() == Some(&action) { SurfaceRole::HoverSurface }
                 else { SurfaceRole::ControlWell };
@@ -4887,7 +4887,7 @@ mod tests {
         surface.canvas().translate((12.0, 10.0));
         for (region, custom) in [(None, false), (Some(Region::WorkspacePanel), false),
                                  (Some(Region::TaskbarCapsule), true), (Some(Region::SettingsPanel), true)] {
-            app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+            app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
             if let Some(region) = region {
                 if custom { app.store.cfg.copy_global_glass(region); }
                 else { app.store.cfg.follow_global_glass(region); }
@@ -4919,7 +4919,7 @@ mod tests {
     fn material_target_select_reveals_rows_then_reverses_without_click_through() {
         let assets = AssetLibrary::load();
         let mut app = crate::AppHost::new(false);
-        app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
         app.store.cfg.copy_global_glass(Region::TaskbarCapsule);
         let mut panel = SettingsPanel::new();
         panel.material_section_for_preview(OUTER_GLASS);
@@ -4974,7 +4974,7 @@ mod tests {
     fn material_page_opens_with_common_sliders_and_modal_menus() {
         let assets = AssetLibrary::load();
         let mut app = crate::AppHost::new(false);
-        app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
         let mut panel = SettingsPanel::new();
         panel.material_section_for_preview(OUTER_GLASS);
         panel.viewport_rect = Rect::from_wh(564.0, 360.0);
@@ -5000,8 +5000,8 @@ mod tests {
         panel.glass_menu = Some(GlassMenu::Presets);
         panel.tick(0.01, true);
         paint(&mut panel, raster.canvas());
-        assert_eq!(panel.buttons.iter().filter(|b| matches!(b.action, SettingsAction::SetIos27Preset(_))).count(),
-            IOS27_PRESETS.len());
+        assert_eq!(panel.buttons.iter().filter(|b| matches!(b.action, SettingsAction::SetLiquidGlassPreset(_))).count(),
+            LIQUIDGLASS_PRESETS.len());
         assert!(!panel.buttons.iter().any(|b| matches!(b.action, SettingsAction::GlassAmount(_))));
     }
 
@@ -5013,7 +5013,7 @@ mod tests {
         panel.glass_target = Some(Region::WorkspacePanel);
         panel.viewport_rect = Rect::from_wh(562.0, 360.0);
         let mut config = AppConfig::default();
-        config.set_shell_material(ShellMaterial::Ios27Glass);
+        config.set_shell_material(ShellMaterial::LiquidGlass);
         config.liquid_controls = true;
         panel.sync_liquid(true, false);
         let mut raster = skia_safe::surfaces::raster_n32_premul((572, 370)).unwrap();
@@ -5036,7 +5036,7 @@ mod tests {
     fn material_picker_shows_three_complete_clickable_choices() {
         use crate::graphics::surface::with_material;
         let assets = AssetLibrary::load();
-        with_material(ShellMaterial::Ios27Glass, || theme::with_contrast(true, || {
+        with_material(ShellMaterial::LiquidGlass, || theme::with_contrast(true, || {
             let mut panel = SettingsPanel::new();
             panel.material_section_for_preview(OUTER_GLASS);
             let body_w = SETTINGS_W - 2.0 * 20.0 - 10.0;
@@ -5046,7 +5046,7 @@ mod tests {
             canvas.clear(colors::rgb(22, 29, 40));
             canvas.scale((2.0, 2.0));
             canvas.translate((10.0, 10.0));
-            panel.draw_shell_material_picker(canvas, &assets, 0.0, 0.0, body_w, ShellMaterial::Ios27Glass, true);
+            panel.draw_shell_material_picker(canvas, &assets, 0.0, 0.0, body_w, ShellMaterial::LiquidGlass, true);
 
             assert_eq!(panel.buttons.len(), SHELL_CHOICES.len() + 1);
             assert!(panel.buttons.iter().any(|b| b.action == SettingsAction::ToggleGlassTextContrast));
@@ -5066,7 +5066,7 @@ mod tests {
     }
 
     #[test]
-    fn ios27_background_dim_previews_the_slider_value_during_drag() {
+    fn liquidglass_background_dim_previews_the_slider_value_during_drag() {
         let mut panel = SettingsPanel::new();
         let assets = AssetLibrary::load();
         let row = Rect::from_xywh(0.0, 0.0, 480.0, 44.0);
@@ -5076,20 +5076,20 @@ mod tests {
         let settings = LiquidShellOptions::default();
         let mut raster = skia_safe::surfaces::raster_n32_premul((480, 44)).unwrap();
         panel.draw_glass_amount_row(raster.canvas(), &assets, row, effect, "背景压暗",
-            settings.ios27.background_dim);
+            settings.liquidglass.background_dim);
 
         let slider = panel.buttons.iter().find(|b| b.action == SettingsAction::GlassAmount(effect)).unwrap().rect;
         panel.on_mouse_down(slider.center_x(), slider.center_y());
-        assert_eq!(panel.preview_glass_options(settings).ios27.background_dim.amount, 50);
+        assert_eq!(panel.preview_glass_options(settings).liquidglass.background_dim.amount, 50);
         panel.on_mouse_move(slider.right - 20.0, slider.center_y());
-        assert!(panel.preview_glass_options(settings).ios27.background_dim.amount > 80);
-        assert_eq!(settings.ios27.background_dim.amount, 0);
+        assert!(panel.preview_glass_options(settings).liquidglass.background_dim.amount > 80);
+        assert_eq!(settings.liquidglass.background_dim.amount, 0);
         panel.cancel_liquid();
-        assert_eq!(panel.preview_glass_options(settings).ios27.background_dim.amount, 0);
+        assert_eq!(panel.preview_glass_options(settings).liquidglass.background_dim.amount, 0);
     }
 
     #[test]
-    fn ios27_preset_buttons_fit_and_a_drag_previews_a_custom_copy() {
+    fn liquidglass_preset_buttons_fit_and_a_drag_previews_a_custom_copy() {
         let mut panel = SettingsPanel::new();
         let assets = AssetLibrary::load();
         let header = Rect::from_wh(480.0, 80.0);
@@ -5099,14 +5099,14 @@ mod tests {
         let mut raster = skia_safe::surfaces::raster_n32_premul((480, menu.bottom.ceil() as i32)).unwrap();
         let canvas = raster.canvas();
         let settings = LiquidShellOptions {
-            style: LiquidGlassStyle::Ios27,
-            ios27_preset: Some(Ios27GlassPreset::Frost),
+            style: LiquidGlassStyle::LiquidGlass,
+            liquidglass_preset: Some(LiquidGlassPreset::Frost),
             ..Default::default()
         };
-        panel.draw_ios27_preset_menu(canvas, &assets, menu, settings.ios27_preset);
-        assert_eq!(panel.buttons.len(), IOS27_PRESETS.len());
-        for (value, label) in IOS27_PRESETS {
-            let action = SettingsAction::SetIos27Preset(value);
+        panel.draw_liquidglass_preset_menu(canvas, &assets, menu, settings.liquidglass_preset);
+        assert_eq!(panel.buttons.len(), LIQUIDGLASS_PRESETS.len());
+        for (value, label) in LIQUIDGLASS_PRESETS {
+            let action = SettingsAction::SetLiquidGlassPreset(value);
             let hit = panel.buttons.iter().find(|b| b.action == action).unwrap().rect;
             assert!(menu.contains(hit) && hit.height() == 29.0);
             assert!(assets.fonts.measure_width(label, &theme::text_spec(TextRole::Primary, 12.0, 600)) + 12.0 < hit.width());
@@ -5122,10 +5122,10 @@ mod tests {
         let hit = panel.buttons.iter().find(|b| b.action == SettingsAction::GlassAmount(effect)).unwrap().rect;
         panel.on_mouse_down(hit.center_x(), hit.center_y());
         let preview = panel.preview_glass_options(settings);
-        assert!(preview.ios27_preset.is_none());
+        assert!(preview.liquidglass_preset.is_none());
         assert_eq!(preview.for_rendering().blur.amount, 50);
         assert_eq!(preview.blur, settings.blur);
-        assert_eq!(preview.ios27.center_lens, render_options.ios27.center_lens);
+        assert_eq!(preview.liquidglass.center_lens, render_options.liquidglass.center_lens);
         panel.cancel_liquid();
         assert_eq!(panel.preview_glass_options(settings), settings);
     }
@@ -5133,8 +5133,8 @@ mod tests {
     #[test]
     fn tooltip_settings_share_one_profile_and_preserve_the_shell_preset() {
         let mut config = AppConfig::default();
-        config.set_shell_material(ShellMaterial::Ios27Glass);
-        config.liquid_shell.ios27_preset = Some(Ios27GlassPreset::Frost);
+        config.set_shell_material(ShellMaterial::LiquidGlass);
+        config.liquid_shell.liquidglass_preset = Some(LiquidGlassPreset::Frost);
         config.copy_global_glass(Region::WorkspacePanel);
         let mut panel = SettingsPanel::new();
         panel.viewport_rect = Rect::from_wh(520.0, 340.0);
@@ -5148,35 +5148,35 @@ mod tests {
             panel.cancel_liquid();
             assert_eq!(effect.read(config.liquid_shell, None).amount, 50);
         }
-        assert_eq!(config.liquid_shell.ios27_preset, Some(Ios27GlassPreset::Frost));
+        assert_eq!(config.liquid_shell.liquidglass_preset, Some(LiquidGlassPreset::Frost));
         let restored: AppConfig = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-        assert_eq!(restored.glass_for(Region::WorkspacePanel).options.ios27_appearance.tooltip,
-            config.liquid_shell.ios27_appearance.tooltip);
+        assert_eq!(restored.glass_for(Region::WorkspacePanel).options.liquidglass_appearance.tooltip,
+            config.liquid_shell.liquidglass_appearance.tooltip);
         panel.buttons.clear();
-        config.liquid_shell.ios27_appearance.tooltip.enabled = false;
+        config.liquid_shell.liquidglass_appearance.tooltip.enabled = false;
         panel.draw_tooltip_settings(surface.canvas(), &assets, 0.0, 0.0, 520.0, config.liquid_shell);
         assert!(panel.buttons.iter().any(|b| b.action == SettingsAction::ToggleTooltipFrost));
         assert!(!panel.buttons.iter().any(|b| matches!(b.action, SettingsAction::GlassAmount(_))));
     }
 
     #[test]
-    fn ios27_inner_slider_has_live_preview_and_preserves_preset_optics() {
+    fn liquidglass_inner_slider_has_live_preview_and_preserves_preset_optics() {
         let mut panel = SettingsPanel::new();
-        panel.ios27_section = INNER_GLASS;
+        panel.liquidglass_section = INNER_GLASS;
         let assets = AssetLibrary::load();
         panel.viewport_rect = Rect::from_wh(520.0, 340.0);
         let mut raster = skia_safe::surfaces::raster_n32_premul((520, 340)).unwrap();
         let settings = LiquidShellOptions {
-            style: LiquidGlassStyle::Ios27, ios27_preset: Some(Ios27GlassPreset::Frost),
+            style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(LiquidGlassPreset::Frost),
             ..Default::default()
         };
         panel.draw_material_inner(raster.canvas(), &assets, 0.0, 0.0, 520.0,
-            GlassProfile { material: ShellMaterial::Ios27Glass, options: settings }.for_rendering());
+            GlassProfile { material: ShellMaterial::LiquidGlass, options: settings }.for_rendering());
         let slider = panel.buttons.iter().find(|b| b.action == SettingsAction::GlassAmount(GlassEffect::InnerBlur)).unwrap().rect;
         panel.on_mouse_down(slider.center_x(), slider.center_y());
         let preview = panel.preview_glass_options(settings);
-        assert_eq!(preview.ios27_appearance.inner_blur.amount, 50);
-        assert!(preview.ios27_preset.is_none());
+        assert_eq!(preview.liquidglass_appearance.inner_blur.amount, 50);
+        assert!(preview.liquidglass_preset.is_none());
         assert_eq!(preview.for_rendering().blur, settings.for_rendering().blur);
         panel.cancel_liquid();
         assert_eq!(panel.preview_glass_options(settings), settings);

@@ -1329,7 +1329,7 @@ impl IslandView {
         let mut x = visible.left + 25.0;
         canvas.save();
         canvas.clip_rect(rect, ClipOp::Intersect, true);
-        let optics = crate::graphics::ios27::clip_rect(canvas, rect, ClipOp::Intersect, true);
+        let optics = crate::graphics::liquidglass::clip_rect(canvas, rect, ClipOp::Intersect, true);
         for (quick, label, width) in QuickTime::OPTIONS {
             let clear = quick == QuickTime::Clear;
             let left = if clear {
@@ -1420,7 +1420,7 @@ impl IslandView {
         let clip = viewport.with_outset((8.0, 0.0));
         canvas.save();
         canvas.clip_rect(clip, ClipOp::Intersect, true);
-        let optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
+        let optics = crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
         if self.todo.filter == Filter::Completed {
             let y = self.draw_todo_rows(
                 canvas,
@@ -1457,8 +1457,8 @@ impl IslandView {
                     canvas.save();
                     canvas.clip_rect(clip, ClipOp::Intersect, true);
                     canvas.save_layer_alpha_f(Some(clip), fraction);
-                    let _clip = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
-                    let _alpha = crate::graphics::ios27::opacity_scope(fraction);
+                    let _clip = crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
+                    let _alpha = crate::graphics::liquidglass::opacity_scope(fraction);
                     self.draw_todo_fold(canvas, shown, y, completed.len(), true, false);
                     canvas.restore();
                     canvas.restore();
@@ -1475,7 +1475,7 @@ impl IslandView {
                     canvas.save();
                     canvas.clip_rect(clip, ClipOp::Intersect, true);
                     let fold_clip =
-                        crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
+                        crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
                     self.draw_todo_rows(canvas, reveal, y, &completed, now, interactive, caret_on);
                     drop(fold_clip);
                     canvas.restore();

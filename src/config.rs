@@ -16,20 +16,25 @@ pub enum ShellMaterial {
     #[default]
     Plain,
     DarkGlass,
+    // The original mixed-case key needs the existing profile migration on load.
+    // It is never offered by the material picker.
+    #[serde(rename = "liquidGlass")]
+    Legacy,
+    #[serde(rename = "liquidglass", alias = "ios27Glass")]
     LiquidGlass,
-    Ios27Glass,
 }
 
 impl ShellMaterial {
     pub fn is_liquid(self) -> bool {
-        matches!(self, Self::LiquidGlass | Self::Ios27Glass)
+        matches!(self, Self::Legacy | Self::LiquidGlass)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LiquidGlassStyle {
-    Ios27,
+    #[serde(rename = "liquidglass", alias = "ios27")]
+    LiquidGlass,
     #[default]
     #[serde(other)]
     Classic,
@@ -58,9 +63,9 @@ impl GlassEffectOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct Ios27GlassOptions {
+pub struct LiquidGlassOptions {
     // Old profiles used the three shared Shell settings. Keep their values
-    // until iOS 27 gets its own slider edit or preset.
+    // until Liquid Glass gets its own slider edit or preset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blur: Option<GlassEffectOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,7 +104,7 @@ pub struct Ios27GlassOptions {
     pub bevel_caustic: GlassEffectOptions,
 }
 
-impl Default for Ios27GlassOptions {
+impl Default for LiquidGlassOptions {
     fn default() -> Self {
         let effect = GlassEffectOptions::at;
         Self {
@@ -138,7 +143,7 @@ impl Default for Ios27GlassOptions {
     }
 }
 
-impl Ios27GlassOptions {
+impl LiquidGlassOptions {
     fn is_default(&self) -> bool { *self == Self::default() }
 
     pub(crate) fn frost(self) -> f32 { 0.065 * self.adaptive_veil.strength() }
@@ -232,7 +237,7 @@ impl Ios27GlassOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Ios27GlassPreset {
+pub enum LiquidGlassPreset {
     Clear,
     Frost,
     Adaptive,
@@ -242,12 +247,12 @@ pub enum Ios27GlassPreset {
     DeepRim,
 }
 
-impl Ios27GlassPreset {
-    fn options(self) -> Ios27GlassOptions {
+impl LiquidGlassPreset {
+    fn options(self) -> LiquidGlassOptions {
         let effect = GlassEffectOptions::at;
         let subtle_dispersion = Some(effect(14));
         match self {
-            Self::Clear => Ios27GlassOptions {
+            Self::Clear => LiquidGlassOptions {
                 blur: Some(effect(2)),
                 refraction: Some(effect(59)),
                 dispersion: Some(effect(24)),
@@ -276,7 +281,7 @@ impl Ios27GlassPreset {
                 bevel_caustic: effect(32),
                 ..Default::default()
             },
-            Self::Frost => Ios27GlassOptions {
+            Self::Frost => LiquidGlassOptions {
                 blur: Some(effect(91)),
                 refraction: Some(effect(66)),
                 dispersion: Some(effect(44)),
@@ -306,7 +311,7 @@ impl Ios27GlassPreset {
                 bevel_caustic: effect(26),
                 ..Default::default()
             },
-            Self::Adaptive => Ios27GlassOptions {
+            Self::Adaptive => LiquidGlassOptions {
                 blur: Some(effect(32)),
                 refraction: Some(effect(53)),
                 dispersion: subtle_dispersion,
@@ -334,7 +339,7 @@ impl Ios27GlassPreset {
                 bevel_caustic: effect(32),
                 ..Default::default()
             },
-            Self::Droplet => Ios27GlassOptions {
+            Self::Droplet => LiquidGlassOptions {
                 blur: Some(effect(3)),
                 refraction: Some(effect(86)),
                 dispersion: Some(effect(32)),
@@ -364,7 +369,7 @@ impl Ios27GlassPreset {
             },
             Self::ClearRim | Self::DeepRim => {
                 let deep = self == Self::DeepRim;
-                Ios27GlassOptions {
+                LiquidGlassOptions {
                     auto_blur: true,
                     refraction: Some(effect(if deep { 74 } else { 55 })),
                     dispersion: Some(GlassEffectOptions { enabled: deep, amount: 49 }),
@@ -390,7 +395,7 @@ impl Ios27GlassPreset {
                     ..Default::default()
                 }
             }
-            Self::Prism => Ios27GlassOptions {
+            Self::Prism => LiquidGlassOptions {
                 auto_blur: true,
                 blur: Some(effect(0)),
                 refraction: Some(effect(38)),
@@ -425,7 +430,7 @@ impl Ios27GlassPreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Ios27Ink {
+pub enum LiquidGlassInk {
     #[default]
     Interface,
     Dark,
@@ -456,7 +461,7 @@ impl Default for TooltipAppearance {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct Ios27Appearance {
+pub struct LiquidGlassAppearance {
     pub tooltip: TooltipAppearance,
     pub inner_blur: GlassEffectOptions,
     pub inner_veil: GlassEffectOptions,
@@ -464,11 +469,11 @@ pub struct Ios27Appearance {
     pub inner_all_frames: bool,
     pub floating_blur: GlassEffectOptions,
     pub control_glass: GlassEffectOptions,
-    pub ink: Ios27Ink,
+    pub ink: LiquidGlassInk,
     pub accent_strength: GlassEffectOptions,
 }
 
-impl Default for Ios27Appearance {
+impl Default for LiquidGlassAppearance {
     fn default() -> Self {
         Self {
             tooltip: TooltipAppearance::default(),
@@ -478,13 +483,13 @@ impl Default for Ios27Appearance {
             inner_all_frames: false,
             floating_blur: GlassEffectOptions { enabled: false, amount: 35 },
             control_glass: GlassEffectOptions { enabled: false, amount: 75 },
-            ink: Ios27Ink::Interface,
+            ink: LiquidGlassInk::Interface,
             accent_strength: GlassEffectOptions::at(100),
         }
     }
 }
 
-impl Ios27Appearance {
+impl LiquidGlassAppearance {
     fn is_default(&self) -> bool { *self == Self::default() }
 
     pub(crate) fn floating_blur(self, global: f32) -> f32 {
@@ -504,13 +509,13 @@ pub struct LiquidShellOptions {
     pub refraction: GlassEffectOptions,
     pub dispersion: GlassEffectOptions,
     pub text_contrast: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ios27_preset: Option<Ios27GlassPreset>,
-    #[serde(skip_serializing_if = "Ios27GlassOptions::is_default")]
-    pub ios27: Ios27GlassOptions,
+    #[serde(alias = "ios27Preset", skip_serializing_if = "Option::is_none")]
+    pub liquidglass_preset: Option<LiquidGlassPreset>,
+    #[serde(alias = "ios27", skip_serializing_if = "LiquidGlassOptions::is_default")]
+    pub liquidglass: LiquidGlassOptions,
     // These controls belong to the material, independently of the outer preset.
-    #[serde(skip_serializing_if = "Ios27Appearance::is_default")]
-    pub ios27_appearance: Ios27Appearance,
+    #[serde(alias = "ios27Appearance", skip_serializing_if = "LiquidGlassAppearance::is_default")]
+    pub liquidglass_appearance: LiquidGlassAppearance,
 }
 
 impl Default for LiquidShellOptions {
@@ -521,18 +526,18 @@ impl Default for LiquidShellOptions {
             refraction: GlassEffectOptions { enabled: true, amount: 35 },
             dispersion: GlassEffectOptions { enabled: false, amount: 30 },
             text_contrast: true,
-            ios27_preset: None,
-            ios27: Ios27GlassOptions::default(),
-            ios27_appearance: Ios27Appearance::default(),
+            liquidglass_preset: None,
+            liquidglass: LiquidGlassOptions::default(),
+            liquidglass_appearance: LiquidGlassAppearance::default(),
         }
     }
 }
 
 impl LiquidShellOptions {
     pub(crate) fn background_blur(self, region: Option<GlassRegion>) -> GlassEffectOptions {
-        if self.style != LiquidGlassStyle::Ios27 { return self.blur; }
-        if let Some(blur) = self.ios27.blur { return blur; }
-        if !self.ios27.auto_blur { return self.blur; }
+        if self.style != LiquidGlassStyle::LiquidGlass { return self.blur; }
+        if let Some(blur) = self.liquidglass.blur { return blur; }
+        if !self.liquidglass.auto_blur { return self.blur; }
         GlassEffectOptions::at(match region {
             Some(GlassRegion::MainCapsule | GlassRegion::TaskbarCapsule | GlassRegion::SideIsland) => 0,
             Some(GlassRegion::WorkspacePanel | GlassRegion::SettingsPanel) => 32,
@@ -543,45 +548,45 @@ impl LiquidShellOptions {
 
     pub(crate) fn blur_for_region(self, region: GlassRegion) -> f32 {
         let blur = self.background_blur(Some(region)).strength();
-        if self.style == LiquidGlassStyle::Ios27 && region.floating() {
-            self.ios27_appearance.floating_blur(blur)
+        if self.style == LiquidGlassStyle::LiquidGlass && region.floating() {
+            self.liquidglass_appearance.floating_blur(blur)
         } else { blur }
     }
 
     pub(crate) fn set_material_style(&mut self, material: ShellMaterial) {
         match material {
-            ShellMaterial::LiquidGlass => self.style = LiquidGlassStyle::Classic,
-            ShellMaterial::Ios27Glass => self.style = LiquidGlassStyle::Ios27,
+            ShellMaterial::Legacy => self.style = LiquidGlassStyle::Classic,
+            ShellMaterial::LiquidGlass => self.style = LiquidGlassStyle::LiquidGlass,
             ShellMaterial::Plain | ShellMaterial::DarkGlass => {}
         }
     }
 
     pub(crate) fn for_rendering(mut self) -> Self {
-        let preset = self.ios27_preset.take();
-        if self.style == LiquidGlassStyle::Ios27 {
-            if let Some(preset) = preset { self.ios27 = preset.options(); }
-            self.blur = self.ios27.blur.unwrap_or(self.blur);
-            self.refraction = self.ios27.refraction.unwrap_or(self.refraction);
-            self.dispersion = self.ios27.dispersion.unwrap_or(self.dispersion);
+        let preset = self.liquidglass_preset.take();
+        if self.style == LiquidGlassStyle::LiquidGlass {
+            if let Some(preset) = preset { self.liquidglass = preset.options(); }
+            self.blur = self.liquidglass.blur.unwrap_or(self.blur);
+            self.refraction = self.liquidglass.refraction.unwrap_or(self.refraction);
+            self.dispersion = self.liquidglass.dispersion.unwrap_or(self.dispersion);
         }
         self
     }
 
-    pub(crate) fn customize_ios27(&mut self) {
-        if self.style == LiquidGlassStyle::Ios27 {
-            if let Some(preset) = self.ios27_preset.take() { self.ios27 = preset.options(); }
+    pub(crate) fn customize_liquidglass(&mut self) {
+        if self.style == LiquidGlassStyle::LiquidGlass {
+            if let Some(preset) = self.liquidglass_preset.take() { self.liquidglass = preset.options(); }
         }
     }
 
     fn upgrade_classic_glass(&mut self) {
-        self.style = LiquidGlassStyle::Ios27;
-        if self.ios27_preset.is_none() && self.ios27.is_default() {
-            self.ios27 = Ios27GlassPreset::ClearRim.options();
+        self.style = LiquidGlassStyle::LiquidGlass;
+        if self.liquidglass_preset.is_none() && self.liquidglass.is_default() {
+            self.liquidglass = LiquidGlassPreset::ClearRim.options();
         }
-        self.customize_ios27();
-        self.ios27.blur = Some(self.blur);
-        self.ios27.refraction = Some(self.refraction);
-        self.ios27.dispersion = Some(self.dispersion);
+        self.customize_liquidglass();
+        self.liquidglass.blur = Some(self.blur);
+        self.liquidglass.refraction = Some(self.refraction);
+        self.liquidglass.dispersion = Some(self.dispersion);
     }
 }
 
@@ -637,7 +642,7 @@ pub(crate) struct GlassProfile {
 }
 
 impl GlassProfile {
-    pub(crate) fn is_ios27(self) -> bool { self.material == ShellMaterial::Ios27Glass }
+    pub(crate) fn is_liquidglass(self) -> bool { self.material == ShellMaterial::LiquidGlass }
 
     pub(crate) fn for_rendering(mut self) -> Self {
         self.options.set_material_style(self.material);
@@ -686,8 +691,8 @@ impl GlassConfigTable {
         self.any(regions, ShellMaterial::is_liquid)
     }
 
-    pub(crate) fn uses_ios27(&self, regions: &[GlassRegion]) -> bool {
-        self.any(regions, |material| material == ShellMaterial::Ios27Glass)
+    pub(crate) fn uses_liquidglass(&self, regions: &[GlassRegion]) -> bool {
+        self.any(regions, |material| material == ShellMaterial::LiquidGlass)
     }
 
     pub(crate) fn any(&self, regions: &[GlassRegion], matches: impl Fn(ShellMaterial) -> bool) -> bool {
@@ -1221,8 +1226,8 @@ impl AppConfig {
             (false, _) => ShellMaterial::Plain,
             (true, false) => ShellMaterial::DarkGlass,
             (true, true) => match self.liquid_shell.style {
-                LiquidGlassStyle::Classic => ShellMaterial::LiquidGlass,
-                LiquidGlassStyle::Ios27 => ShellMaterial::Ios27Glass,
+                LiquidGlassStyle::Classic => ShellMaterial::Legacy,
+                LiquidGlassStyle::LiquidGlass => ShellMaterial::LiquidGlass,
             },
         }
     }
@@ -1234,11 +1239,11 @@ impl AppConfig {
     }
 
     fn upgrade_classic_glass(&mut self) -> bool {
-        let mut changed = self.shell_material() == ShellMaterial::LiquidGlass;
+        let mut changed = self.shell_material() == ShellMaterial::Legacy;
         if changed { self.liquid_shell.upgrade_classic_glass(); }
         for profile in self.region_glass.values_mut() {
-            if profile.material == ShellMaterial::LiquidGlass {
-                profile.material = ShellMaterial::Ios27Glass;
+            if profile.material == ShellMaterial::Legacy {
+                profile.material = ShellMaterial::LiquidGlass;
                 profile.liquid_shell.upgrade_classic_glass();
                 changed = true;
             }
@@ -1262,7 +1267,7 @@ impl AppConfig {
     pub fn resolved_liquid_shell(&self, region: GlassRegion) -> LiquidShellOptions {
         let mut options = self.region_glass_override(region).map_or(self.liquid_shell, |entry| entry.liquid_shell);
         // In-panel hover tips share one setting even when the shell has a regional override.
-        options.ios27_appearance.tooltip = self.liquid_shell.ios27_appearance.tooltip;
+        options.liquidglass_appearance.tooltip = self.liquid_shell.liquidglass_appearance.tooltip;
         options.set_material_style(self.resolved_shell_material(region));
         options
     }
@@ -1324,9 +1329,9 @@ mod monitor_tests {
     fn shell_material_is_opt_in_and_survives_reload() {
         let mut cfg: AppConfig = serde_json::from_value(json!({ "frostedPanels": true })).unwrap();
         assert_eq!(cfg.shell_material(), ShellMaterial::DarkGlass);
-        cfg.set_shell_material(ShellMaterial::LiquidGlass);
+        cfg.set_shell_material(ShellMaterial::Legacy);
         let mut cfg: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
-        assert_eq!(cfg.shell_material(), ShellMaterial::LiquidGlass);
+        assert_eq!(cfg.shell_material(), ShellMaterial::Legacy);
         cfg.set_shell_material(ShellMaterial::Plain);
         assert_eq!(cfg.shell_material(), ShellMaterial::Plain);
         cfg.set_shell_material(ShellMaterial::DarkGlass);
@@ -1339,11 +1344,11 @@ mod monitor_tests {
             "frostedPanels": true, "liquidGlassShells": true,
             "liquidShell": { "dispersion": { "enabled": true, "amount": 57 } }
         })).unwrap();
-        assert_eq!(cfg.shell_material(), ShellMaterial::LiquidGlass);
-        for material in [ShellMaterial::Ios27Glass, ShellMaterial::DarkGlass, ShellMaterial::Plain, ShellMaterial::LiquidGlass] {
+        assert_eq!(cfg.shell_material(), ShellMaterial::Legacy);
+        for material in [ShellMaterial::LiquidGlass, ShellMaterial::DarkGlass, ShellMaterial::Plain, ShellMaterial::Legacy] {
             cfg.set_shell_material(material);
             let saved = serde_json::to_value(&cfg).unwrap();
-            if material == ShellMaterial::Ios27Glass { assert_eq!(saved["liquidShell"]["style"], "ios27"); }
+            if material == ShellMaterial::LiquidGlass { assert_eq!(saved["liquidShell"]["style"], "liquidglass"); }
             cfg = serde_json::from_value(saved).unwrap();
             assert_eq!(cfg.shell_material(), material);
             assert_eq!(cfg.liquid_shell.dispersion.amount, 57);
@@ -1363,48 +1368,48 @@ mod monitor_tests {
         assert_eq!(restored.liquid_shell.blur.strength(), 0.0);
         assert_eq!(restored.liquid_shell.blur.amount, 73);
         assert!(restored.liquid_shell.dispersion.enabled);
-        restored.set_shell_material(ShellMaterial::LiquidGlass);
+        restored.set_shell_material(ShellMaterial::Legacy);
         restored.liquid_shell.blur.enabled = true;
         assert_eq!(restored.liquid_shell.blur.strength(), 0.73);
     }
 
     #[test]
-    fn ios27_background_dim_defaults_to_clear_and_saves_the_selected_amount() {
+    fn liquidglass_background_dim_defaults_to_clear_and_saves_the_selected_amount() {
         let mut settings: LiquidShellOptions = serde_json::from_value(json!({
-            "style": "ios27",
-            "ios27": { "outline": { "enabled": true, "amount": 73 } }
+            "style": "liquidglass",
+            "liquidglass": { "outline": { "enabled": true, "amount": 73 } }
         })).unwrap();
-        assert!(settings.ios27.background_dim.enabled);
-        assert_eq!(settings.ios27.background_dim.strength(), 0.0);
-        assert_eq!(settings.ios27.outline.amount, 73);
+        assert!(settings.liquidglass.background_dim.enabled);
+        assert_eq!(settings.liquidglass.background_dim.strength(), 0.0);
+        assert_eq!(settings.liquidglass.outline.amount, 73);
 
-        settings.ios27.background_dim = GlassEffectOptions { enabled: false, amount: 42 };
+        settings.liquidglass.background_dim = GlassEffectOptions { enabled: false, amount: 42 };
         let mut restored: LiquidShellOptions = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
         assert_eq!(restored, settings);
-        assert_eq!(restored.ios27.background_dim.strength(), 0.0);
-        restored.ios27.background_dim.enabled = true;
-        assert_eq!(restored.ios27.background_dim.strength(), 0.42);
+        assert_eq!(restored.liquidglass.background_dim.strength(), 0.0);
+        restored.liquidglass.background_dim.enabled = true;
+        assert_eq!(restored.liquidglass.background_dim.strength(), 0.42);
     }
 
     #[test]
-    fn ios27_layers_and_ink_survive_preset_changes() {
+    fn liquidglass_layers_and_ink_survive_preset_changes() {
         let mut settings = LiquidShellOptions {
-            style: LiquidGlassStyle::Ios27,
-            ios27_preset: Some(Ios27GlassPreset::Frost),
+            style: LiquidGlassStyle::LiquidGlass,
+            liquidglass_preset: Some(LiquidGlassPreset::Frost),
             ..Default::default()
         };
         let default_outer = settings.for_rendering();
-        settings.ios27_appearance.inner_blur.amount = 74;
-        settings.ios27_appearance.inner_veil.amount = 21;
-        settings.ios27_appearance.ink = Ios27Ink::Light;
-        settings.ios27_appearance.floating_blur.enabled = true;
+        settings.liquidglass_appearance.inner_blur.amount = 74;
+        settings.liquidglass_appearance.inner_veil.amount = 21;
+        settings.liquidglass_appearance.ink = LiquidGlassInk::Light;
+        settings.liquidglass_appearance.floating_blur.enabled = true;
         let rendered = settings.for_rendering();
         assert_eq!(rendered.blur, default_outer.blur);
-        assert_eq!(rendered.ios27, default_outer.ios27);
+        assert_eq!(rendered.liquidglass, default_outer.liquidglass);
         let saved: LiquidShellOptions = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
         assert_eq!(saved, settings);
-        settings.ios27_preset = Some(Ios27GlassPreset::Prism);
-        assert_eq!(settings.for_rendering().ios27_appearance, rendered.ios27_appearance);
+        settings.liquidglass_preset = Some(LiquidGlassPreset::Prism);
+        assert_eq!(settings.for_rendering().liquidglass_appearance, rendered.liquidglass_appearance);
     }
 
 
@@ -1412,7 +1417,7 @@ mod monitor_tests {
     #[test]
     fn legacy_material_migrates_global_and_per_region_values_once() {
         let mut cfg = AppConfig::default();
-        cfg.set_shell_material(ShellMaterial::LiquidGlass);
+        cfg.set_shell_material(ShellMaterial::Legacy);
         cfg.liquid_shell.blur = GlassEffectOptions::at(32);
         cfg.liquid_shell.refraction = GlassEffectOptions::at(68);
         cfg.liquid_shell.dispersion = GlassEffectOptions::at(17);
@@ -1423,37 +1428,37 @@ mod monitor_tests {
             RegionGlassOverride { enabled: true, material: ShellMaterial::DarkGlass, ..Default::default() });
 
         assert!(cfg.upgrade_classic_glass());
-        assert_eq!(cfg.shell_material(), ShellMaterial::Ios27Glass);
+        assert_eq!(cfg.shell_material(), ShellMaterial::LiquidGlass);
         let options = cfg.global_glass().for_rendering().options;
         assert_eq!(options.blur, GlassEffectOptions::at(32));
         assert_eq!(options.refraction, GlassEffectOptions::at(68));
         assert_eq!(options.dispersion, GlassEffectOptions::at(17));
         let popup = cfg.glass_for(GlassRegion::TaskbarPopup).for_rendering();
-        assert_eq!(popup.material, ShellMaterial::Ios27Glass);
+        assert_eq!(popup.material, ShellMaterial::LiquidGlass);
         assert_eq!(popup.options.blur, GlassEffectOptions::at(49));
         assert_eq!(cfg.resolved_shell_material(GlassRegion::SideIsland), ShellMaterial::DarkGlass);
         assert!(!cfg.upgrade_classic_glass());
     }
 
     #[test]
-    fn ios27_clear_rim_defaults_follow_the_region_until_blur_is_explicit() {
+    fn liquidglass_clear_rim_defaults_follow_the_region_until_blur_is_explicit() {
         let mut options = LiquidShellOptions {
-            style: LiquidGlassStyle::Ios27, ios27_preset: Some(Ios27GlassPreset::ClearRim), ..Default::default()
+            style: LiquidGlassStyle::LiquidGlass, liquidglass_preset: Some(LiquidGlassPreset::ClearRim), ..Default::default()
         }.for_rendering();
         assert_eq!(options.blur_for_region(GlassRegion::TaskbarCapsule), 0.0);
         assert_eq!(options.blur_for_region(GlassRegion::WorkspacePanel), 0.32);
         assert_eq!(options.blur_for_region(GlassRegion::SettingsPanel), 0.32);
         assert_eq!(options.blur_for_region(GlassRegion::TaskbarPopup), 0.25);
-        options.ios27.blur = Some(GlassEffectOptions::at(0));
+        options.liquidglass.blur = Some(GlassEffectOptions::at(0));
         assert_eq!(options.blur_for_region(GlassRegion::WorkspacePanel), 0.0);
-        options.ios27_appearance.floating_blur = GlassEffectOptions::at(31);
+        options.liquidglass_appearance.floating_blur = GlassEffectOptions::at(31);
         assert_eq!(options.blur_for_region(GlassRegion::TaskbarPopup), 0.31);
         assert_eq!(options.blur_for_region(GlassRegion::WorkspacePanel), 0.0);
     }
 
     #[test]
-    fn ios27_lab_bevel_keeps_the_optical_scale_and_independent_controls() {
-        let options = Ios27GlassOptions::default();
+    fn liquidglass_lab_bevel_keeps_the_optical_scale_and_independent_controls() {
+        let options = LiquidGlassOptions::default();
         let optics = |side| options.bevel_optics(side, options.optics(side, 1.0)[1], 0.0, 1.0, 1.0, 1.0);
         let capsule = optics(83.0);
         assert_eq!(optics(210.0), capsule);
@@ -1469,22 +1474,22 @@ mod monitor_tests {
     }
 
     #[test]
-    fn ios27_presets_survive_reload_without_overwriting_custom_or_classic_settings() {
+    fn liquidglass_presets_survive_reload_without_overwriting_custom_or_classic_settings() {
         let mut settings: LiquidShellOptions = serde_json::from_value(json!({
-            "style": "ios27",
+            "style": "liquidglass",
             "blur": { "enabled": true, "amount": 73 },
             "refraction": { "enabled": true, "amount": 85 },
-            "ios27": { "backgroundDim": { "enabled": true, "amount": 12 } }
+            "liquidglass": { "backgroundDim": { "enabled": true, "amount": 12 } }
         })).unwrap();
         let manual = settings;
         assert_eq!(manual.for_rendering().blur.amount, 73);
-        assert_eq!(manual.ios27.face(), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(manual.liquidglass.face(), [1.0, 0.0, 0.0, 0.0]);
 
-        for preset in [Ios27GlassPreset::Clear, Ios27GlassPreset::Frost, Ios27GlassPreset::Adaptive, Ios27GlassPreset::Droplet, Ios27GlassPreset::Prism, Ios27GlassPreset::ClearRim, Ios27GlassPreset::DeepRim] {
-            settings.ios27_preset = Some(preset);
+        for preset in [LiquidGlassPreset::Clear, LiquidGlassPreset::Frost, LiquidGlassPreset::Adaptive, LiquidGlassPreset::Droplet, LiquidGlassPreset::Prism, LiquidGlassPreset::ClearRim, LiquidGlassPreset::DeepRim] {
+            settings.liquidglass_preset = Some(preset);
             settings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
-            assert_eq!(settings.ios27_preset, Some(preset));
-            assert_eq!(settings.ios27, manual.ios27);
+            assert_eq!(settings.liquidglass_preset, Some(preset));
+            assert_eq!(settings.liquidglass, manual.liquidglass);
             let rendered = settings.for_rendering();
             assert_ne!(rendered.background_blur(None), manual.background_blur(None));
             assert_ne!(rendered.refraction, manual.refraction);
@@ -1497,30 +1502,30 @@ mod monitor_tests {
             assert_eq!(classic.dispersion, manual.dispersion);
         }
 
-        settings.ios27_preset = None;
+        settings.liquidglass_preset = None;
         assert_eq!(settings, manual);
 
-        settings.ios27_preset = Some(Ios27GlassPreset::Adaptive);
+        settings.liquidglass_preset = Some(LiquidGlassPreset::Adaptive);
         let adaptive = settings.for_rendering();
-        settings.customize_ios27();
-        settings.ios27.background_lift.amount = 24;
-        assert!(settings.ios27_preset.is_none());
+        settings.customize_liquidglass();
+        settings.liquidglass.background_lift.amount = 24;
+        assert!(settings.liquidglass_preset.is_none());
         assert_eq!(settings.for_rendering().blur, adaptive.blur);
-        assert_eq!(settings.ios27.face_adaptation, adaptive.ios27.face_adaptation);
+        assert_eq!(settings.liquidglass.face_adaptation, adaptive.liquidglass.face_adaptation);
     }
 
     #[test]
     fn taskbar_and_tray_resume_global_blur_when_floating_override_is_off() {
         let mut cfg = AppConfig::default();
-        cfg.set_shell_material(ShellMaterial::Ios27Glass);
-        cfg.liquid_shell.ios27_preset = None;
-        cfg.liquid_shell.ios27.blur = Some(GlassEffectOptions::at(7));
-        cfg.liquid_shell.ios27_appearance.floating_blur = GlassEffectOptions::at(60);
+        cfg.set_shell_material(ShellMaterial::LiquidGlass);
+        cfg.liquid_shell.liquidglass_preset = None;
+        cfg.liquid_shell.liquidglass.blur = Some(GlassEffectOptions::at(7));
+        cfg.liquid_shell.liquidglass_appearance.floating_blur = GlassEffectOptions::at(60);
         for (independent, expected) in [(true, 0.60), (false, 0.07)] {
-            cfg.liquid_shell.ios27_appearance.floating_blur.enabled = independent;
+            cfg.liquid_shell.liquidglass_appearance.floating_blur.enabled = independent;
             for region in [GlassRegion::TaskbarPopup, GlassRegion::ContextMenu] {
                 let profile = cfg.glass_for(region).for_rendering();
-                assert!(profile.is_ios27());
+                assert!(profile.is_liquidglass());
                 assert_eq!(profile.options.blur_for_region(region), expected);
             }
         }
@@ -1529,10 +1534,10 @@ mod monitor_tests {
     #[test]
     fn plain_suspends_regional_glass_across_reload_without_losing_tuning() {
         let mut cfg = AppConfig::default();
-        cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        cfg.set_shell_material(ShellMaterial::LiquidGlass);
         for region in GlassRegion::ALL {
             cfg.copy_global_glass(region);
-            cfg.region_glass.get_mut(&region).unwrap().liquid_shell.ios27.outer_shadow.amount = 37;
+            cfg.region_glass.get_mut(&region).unwrap().liquid_shell.liquidglass.outer_shadow.amount = 37;
         }
         let before = cfg.glass_config();
         cfg.set_shell_material(ShellMaterial::Plain);
@@ -1542,7 +1547,7 @@ mod monitor_tests {
             assert_eq!(cfg.glass_for(region).material, ShellMaterial::Plain);
             assert_eq!(table.resolve(region).material, ShellMaterial::Plain);
         }
-        cfg.set_shell_material(ShellMaterial::Ios27Glass);
+        cfg.set_shell_material(ShellMaterial::LiquidGlass);
         assert_eq!(cfg.glass_config(), before);
     }
 
@@ -1550,31 +1555,31 @@ mod monitor_tests {
     fn every_glass_region_can_snapshot_edit_and_resume_its_legacy_global_profile() {
         let mut cfg: AppConfig = serde_json::from_value(json!({
             "frostedPanels": true, "liquidGlassShells": true,
-            "liquidShell": { "style": "ios27", "ios27Appearance": {
+            "liquidShell": { "style": "liquidglass", "liquidglassAppearance": {
                 "floatingBlur": { "enabled": true, "amount": 23 }
             }}
         })).unwrap();
         assert!(cfg.region_glass.is_empty());
         for (index, region) in GlassRegion::ALL.into_iter().enumerate() {
-            assert_eq!(cfg.resolved_shell_material(region), ShellMaterial::Ios27Glass);
+            assert_eq!(cfg.resolved_shell_material(region), ShellMaterial::LiquidGlass);
             let inherited = cfg.resolved_liquid_shell(region);
             assert_eq!(inherited, cfg.liquid_shell);
             assert_eq!(inherited.blur_for_region(region), if region.floating() { 0.23 } else { 0.20 });
             cfg.copy_global_glass(region);
             let entry = cfg.region_glass.get_mut(&region).unwrap();
-            entry.liquid_shell.ios27.outer_shadow.amount = index as u8 * 10;
-            entry.material = if index % 2 == 0 { ShellMaterial::Ios27Glass } else { ShellMaterial::DarkGlass };
+            entry.liquid_shell.liquidglass.outer_shadow.amount = index as u8 * 10;
+            entry.material = if index % 2 == 0 { ShellMaterial::LiquidGlass } else { ShellMaterial::DarkGlass };
         }
         cfg.liquid_shell.text_contrast = false;
         let json = serde_json::to_value(&cfg).unwrap();
-        assert_eq!(json["regionGlass"]["taskbarPopup"]["material"], "ios27Glass");
+        assert_eq!(json["regionGlass"]["taskbarPopup"]["material"], "liquidglass");
         let restored: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(restored.glass_config(), cfg.glass_config());
         for (index, region) in GlassRegion::ALL.into_iter().enumerate() {
             assert!(cfg.resolved_liquid_shell(region).text_contrast);
-            assert_eq!(cfg.resolved_liquid_shell(region).ios27.outer_shadow.amount, index as u8 * 10);
+            assert_eq!(cfg.resolved_liquid_shell(region).liquidglass.outer_shadow.amount, index as u8 * 10);
             cfg.follow_global_glass(region);
-            assert_eq!(cfg.resolved_shell_material(region), ShellMaterial::Ios27Glass);
+            assert_eq!(cfg.resolved_shell_material(region), ShellMaterial::LiquidGlass);
             assert!(!cfg.resolved_liquid_shell(region).text_contrast);
         }
         assert!(serde_json::to_value(&cfg).unwrap().get("regionGlass").is_none());

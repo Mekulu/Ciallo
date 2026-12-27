@@ -244,8 +244,8 @@ pub fn draw_with_ink_offset(
         let layer_bounds = bounds.with_outset((pad, pad));
         let rec = SaveLayerRec::default().bounds(&layer_bounds).paint(&paint);
         canvas.save_layer(&rec);
-        let _coverage = (crate::graphics::surface::current_material() == crate::config::ShellMaterial::Ios27Glass)
-            .then(|| crate::graphics::ios27::opacity_scope(ink.opacity));
+        let _coverage = (crate::graphics::surface::current_material() == crate::config::ShellMaterial::LiquidGlass)
+            .then(|| crate::graphics::liquidglass::opacity_scope(ink.opacity));
         draw_fn(canvas);
         canvas.restore();
     } else {
@@ -327,8 +327,8 @@ pub fn freeze_page(bounds: Rect, kind: LayerKind, draw: impl FnOnce(&Canvas)) ->
     let style = crate::design::context::UiCtx::current();
     let mut recorder = skia_safe::PictureRecorder::new();
     let paint = || crate::graphics::theme::with_text_faces(|| draw(recorder.begin_recording(bounds, false)));
-    let coverage = if style.material == crate::config::ShellMaterial::Ios27Glass {
-        crate::graphics::ios27::record_page(bounds, paint)
+    let coverage = if style.material == crate::config::ShellMaterial::LiquidGlass {
+        crate::graphics::liquidglass::record_page(bounds, paint)
     } else {
         paint();
         None
@@ -362,7 +362,7 @@ impl FrozenPage {
         canvas.translate(offset);
         let origin = self.kind.scale_origin(self.bounds);
         if let Some(coverage) = self.coverage.as_ref().filter(|_| include_coverage) {
-            crate::graphics::ios27::replay(canvas, coverage, self.bounds, ink, origin);
+            crate::graphics::liquidglass::replay(canvas, coverage, self.bounds, ink, origin);
         }
         draw_with_ink(canvas, self.bounds, ink, origin, |c| {
             c.draw_picture(&self.picture, None, None);
@@ -498,7 +498,7 @@ impl ContentMorph {
 
     pub fn paint(&mut self, canvas: &Canvas, shell: Rect, current_page: FrozenPage) {
         let crossing = self.outgoing.as_ref().is_some_and(|old|
-            old.style.crosses_ios27_region(current_page.style) && !old.same_appearance(&current_page));
+            old.style.crosses_liquidglass_region(current_page.style) && !old.same_appearance(&current_page));
         if !crossing && self.outgoing.as_ref().is_some_and(|old| !old.same_appearance(&current_page)) {
             self.clear();
         }
@@ -555,7 +555,7 @@ mod controller_tests {
         use crate::design::context::{Region, UiCtx};
         use skia_safe::{surfaces, Color};
 
-        let host = UiCtx::for_host(ShellMaterial::Ios27Glass, Region::WorkspacePanel);
+        let host = UiCtx::for_host(ShellMaterial::LiquidGlass, Region::WorkspacePanel);
         let rect = Rect::from_wh(8.0, 8.0);
         let frame = |ink| freeze_page(rect, LayerKind::ExpandedPanel, |c| { c.clear(ink); }).unwrap();
         let mut surface = surfaces::raster_n32_premul((8, 8)).unwrap();
@@ -570,7 +570,7 @@ mod controller_tests {
                 let pixels = surface.image_snapshot();
                 let actual = pixels.peek_pixels().unwrap().get_color((4, 4));
 
-                assert_eq!(morph.active(), target.same_appearance(host) || host.crosses_ios27_region(target));
+                assert_eq!(morph.active(), target.same_appearance(host) || host.crosses_liquidglass_region(target));
                 assert_eq!(actual, if morph.active() { Color::RED } else { Color::BLUE });
             });
         }
@@ -582,7 +582,7 @@ mod controller_tests {
         use crate::design::context::{Region, UiCtx};
         use skia_safe::{surfaces, Color};
 
-        let from = UiCtx::for_host(ShellMaterial::Ios27Glass, Region::MainCapsule);
+        let from = UiCtx::for_host(ShellMaterial::LiquidGlass, Region::MainCapsule);
         let to = UiCtx::for_host(ShellMaterial::DarkGlass, Region::WorkspacePanel);
         let rect = Rect::from_wh(32.0, 32.0);
         let page = |color| freeze_page(rect, LayerKind::ExpandedPanel, |canvas| { canvas.clear(color); }).unwrap();

@@ -9,7 +9,7 @@ const SERIES: [AccentRole; 8] = [
 
 pub(crate) const COLOR_COUNT: usize = SERIES.len();
 
-/// Each material resolves its own inks, including the adaptive iOS 27 substrate.
+/// Each material resolves its own inks, including the adaptive Liquid Glass substrate.
 pub(crate) fn ink(ctx: UiCtx, slot: Option<usize>) -> Color {
     match slot {
         Some(index) => ctx.accent_color(SERIES[index % COLOR_COUNT]),

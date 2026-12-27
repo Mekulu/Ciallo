@@ -648,14 +648,14 @@ mod tests {
     #[test]
     fn only_the_liquid_thumb_casts_a_contact_shadow() {
         use crate::{config::ShellMaterial, graphics::surface::with_material};
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy] {
             with_material(material, || {
                 let mut surface = skia_safe::surfaces::raster_n32_premul((32, 32)).unwrap();
                 surface.canvas().clear(Color::TRANSPARENT);
                 draw_control_thumb(surface.canvas(), Rect::from_xywh(6.0, 6.0, 18.0, 18.0), 0.0);
                 let pixels = surface.peek_pixels().unwrap();
                 assert_eq!(pixels.get_color((15, 15)), theme::surface_style(SurfaceRole::Thumb).fill);
-                assert_eq!(pixels.get_color((15, 24)).a() > 0, material == ShellMaterial::LiquidGlass);
+                assert_eq!(pixels.get_color((15, 24)).a() > 0, material == ShellMaterial::Legacy);
             });
         }
     }
@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn switch_thumb_and_active_track_use_the_material_palette() {
         use crate::{config::ShellMaterial, graphics::surface::with_material};
-        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::Legacy] {
             with_material(material, || {
                 let mut surface = skia_safe::surfaces::raster_n32_premul((44, 28)).unwrap();
                 let rect = Rect::from_xywh(2.0, 2.0, 40.0, 24.0);

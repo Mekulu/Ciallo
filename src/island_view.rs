@@ -3811,7 +3811,7 @@ impl IslandView {
         let material = ctx.material;
         let _surface = ctx.enter();
         if let Some(old) = self.render_context.filter(|old| !old.same_appearance(ctx)) {
-            if !old.crosses_ios27_region(ctx) {
+            if !old.crosses_liquidglass_region(ctx) {
                 self.main_content.forget();
             }
             self.board_content.forget();
@@ -4428,7 +4428,7 @@ impl IslandView {
         let clip = Rect::new(viewport.left - 10.0, viewport.top - 4.0, viewport.right + 10.0, viewport.bottom + 6.0);
         canvas.save();
         canvas.clip_rect(clip, ClipOp::Intersect, true);
-        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
         let mut y = viewport.top - self.drawer_scroll;
         let rows = self.drawer_rows.clone();
         for (hidden, heading) in [(false, "空间收纳"), (true, "已隐藏")] {
@@ -4988,7 +4988,7 @@ impl IslandView {
             freeze_page(fresh.bounds, LayerKind::ExpandedPanel, |c| {
                 c.save();
                 c.clip_rect(header_exclude, ClipOp::Difference, false);
-                let _coverage_clip = crate::graphics::ios27::clip_rect(c, header_exclude, ClipOp::Difference, false);
+                let _coverage_clip = crate::graphics::liquidglass::clip_rect(c, header_exclude, ClipOp::Difference, false);
                 exchange.draw(c, &fresh);
                 c.restore();
             })
@@ -5149,7 +5149,7 @@ impl IslandView {
         self.overview_clip = Some(viewport);
         canvas.save();
         canvas.clip_rect(viewport, ClipOp::Intersect, false);
-        let coverage = crate::graphics::ios27::clip_rect(canvas, viewport, ClipOp::Intersect, false);
+        let coverage = crate::graphics::liquidglass::clip_rect(canvas, viewport, ClipOp::Intersect, false);
 
         let draw_hairline = |canvas: &Canvas, ly: f32| {
             let mut p = Paint::default();
@@ -5465,7 +5465,7 @@ impl IslandView {
         let clip = Rect::new(list_rect.left - 10.0, list_rect.top, list_rect.right + 10.0, list_rect.bottom + 6.0);
         canvas.save();
         canvas.clip_rect(clip, ClipOp::Intersect, true);
-        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
 
         for (i, m) in items.iter().enumerate() {
             let ry = list_rect.top + i as f32 * row_h - self.mail_scroll;
@@ -5825,7 +5825,7 @@ impl IslandView {
         let clip = Rect::new(body.left - 10.0, body.top, body.right + 10.0, body.bottom + 6.0);
         canvas.save();
         canvas.clip_rect(clip, ClipOp::Intersect, true);
-        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
         let row_h = 52.0;
         let max_scroll = (shelf.entries.len() as f32 * row_h - body.height()).max(0.0);
         self.shelf_scroll = self.shelf_scroll.clamp(0.0, max_scroll);
@@ -6387,7 +6387,7 @@ impl IslandView {
         let clip = Rect::new(list_rect.left - 6.0, list_rect.top, list_rect.right + 6.0, list_rect.bottom);
         canvas.save();
         canvas.clip_rect(clip, ClipOp::Intersect, true);
-        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
         let mut cursor_y = list_rect.top - self.clip_scroll;
         let mut prev_highlighted = false;
         let mut prev_is_image = false;
@@ -7259,7 +7259,7 @@ impl IslandView {
         let clip = Rect::new(viewport.left - 10.0, viewport.top, viewport.right + 10.0, viewport.bottom + 6.0);
         canvas.save();
         canvas.clip_rect(clip, ClipOp::Intersect, true);
-        let _optics = crate::graphics::ios27::clip_rect(canvas, clip, ClipOp::Intersect, true);
+        let _optics = crate::graphics::liquidglass::clip_rect(canvas, clip, ClipOp::Intersect, true);
         for (index, task) in filtered.iter().enumerate() {
             let y = top + index as f32 * step - self.download_scroll;
             if y + row_h <= viewport.top || y >= viewport.bottom { continue; }
@@ -8428,7 +8428,7 @@ mod transition_tests {
                 let h = 456;
                 let mut surf = surfaces::raster_n32_premul((w * 2, h * 2)).unwrap();
                 let c = surf.canvas();
-                c.clear(if app.store.cfg.shell_material() == crate::config::ShellMaterial::LiquidGlass {
+                c.clear(if app.store.cfg.shell_material() == crate::config::ShellMaterial::Legacy {
                     Color::from_rgb(208, 222, 238)
                 } else {
                     Color::from_rgb(34, 40, 50)
@@ -8478,11 +8478,11 @@ mod transition_tests {
             step_ms(&mut app, &mut surface, 360);
             save_png(&mut app, "04-darkglass-search.png");
 
-            // 5. LiquidGlass light glass with expanded selection + image thumbnail.
+            // 5. Legacy light glass with expanded selection + image thumbnail.
             app.island.clip_search_focused = false;
             app.island.clip_query.clear();
             step_ms(&mut app, &mut surface, 360);
-            app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
+            app.store.cfg.set_shell_material(ShellMaterial::Legacy);
             app.island.clip_expanded_id = Some("item2".into());
             step_frame(&mut app, &mut surface, 0.016);
             app.on_island_input(InputEvent::MouseDown(row0_before.left + 86.0, row2_top + 66.0));
@@ -9027,8 +9027,8 @@ mod transition_tests {
     fn island_p0_probe() {
         use std::hash::{DefaultHasher, Hasher};
         let (mut app, _) = test_host();
-        app.store.cfg.set_shell_material(crate::config::ShellMaterial::Ios27Glass);
-        app.store.cfg.liquid_shell.ios27_appearance.inner_all_frames = true;
+        app.store.cfg.set_shell_material(crate::config::ShellMaterial::LiquidGlass);
+        app.store.cfg.liquid_shell.liquidglass_appearance.inner_all_frames = true;
         app.hw_snap = Default::default();
         app.sysmon.clock_hhmm = "12:00".into();
         let w = app.store.main_island_width_dip();
@@ -9050,7 +9050,7 @@ mod transition_tests {
                     app.island.main_content.step(dt, false);
                     let c = surface.canvas();
                     c.clear(Color::TRANSPARENT);
-                    let (_, matte) = crate::graphics::ios27::record(Rect::from_wh(1470.0, 780.0),
+                    let (_, matte) = crate::graphics::liquidglass::record(Rect::from_wh(1470.0, 780.0),
                         || app.render_island(c, 1.5));
                     times.push(start.elapsed().as_micros());
                     if pass == 0 {

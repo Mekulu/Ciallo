@@ -85,9 +85,9 @@ impl Model {
         use crate::design::context::{Region, UiCtx};
         let context = UiCtx::from_config(cfg, Region::ContextMenu);
         let profile = cfg.glass_for(Region::ContextMenu);
-        let shadow_margin = if profile.is_ios27() {
+        let shadow_margin = if profile.is_liquidglass() {
             // Reserve the entire soft shadow plus the popover's travel.
-            profile.for_rendering().options.ios27.shadow_padding().map(|extent| (extent + 12.0).max(22.0))
+            profile.for_rendering().options.liquidglass.shadow_padding().map(|extent| (extent + 12.0).max(22.0))
         } else { [SHADOW; 2] };
         Self { kind, rows, context, shadow_margin, origin: (shadow_margin[0], shadow_margin[0]) }
     }
@@ -143,12 +143,12 @@ impl Model {
         } else { self.context };
         ctx.scope(|| {
             if opacity < 1.0 { canvas.save_layer_alpha_f(None, opacity); } else { canvas.save(); }
-            let _coverage_alpha = crate::graphics::ios27::opacity_scope(opacity);
+            let _coverage_alpha = crate::graphics::liquidglass::opacity_scope(opacity);
             crate::graphics::backdrop::with_layer_opacity(opacity, || {
                 with_shell_profile(ShellProfile::Clear, || draw_panel_outline(canvas, &shape, frame.rounded(), 0.82, 0.1, ctx.material));
             });
             canvas.clip_path(&shape, ClipOp::Intersect, true);
-            let _coverage_clip = crate::graphics::ios27::clip_path(canvas, &shape, ClipOp::Intersect, true);
+            let _coverage_clip = crate::graphics::liquidglass::clip_path(canvas, &shape, ClipOp::Intersect, true);
             let fonts = &assets.fonts;
             let mut divider = Paint::default();
             divider.set_color(theme::separator(17));

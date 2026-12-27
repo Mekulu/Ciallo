@@ -264,7 +264,7 @@ pub(super) fn export_general(app: &mut AppHost, out: &Path) -> io::Result<()> {
     show_group(app, out, "05-tasklet.png", 480.0)?;
     app.island.settings.scroll_to_end_for_preview();
     show_group(app, out, "06-tasklet-end.png", 480.0)?;
-    app.store.cfg.set_shell_material(crate::config::ShellMaterial::Ios27Glass);
+    app.store.cfg.set_shell_material(crate::config::ShellMaterial::LiquidGlass);
     app.island.settings.material_menu_for_preview();
     material_scene(app, out, "07-material-menu.png", 480.0)
 }
@@ -877,7 +877,7 @@ pub(super) fn export_token_monitor(app: &mut AppHost, out: &Path) -> io::Result<
     let original_glass = app.store.cfg.liquid_shell;
     use crate::config::ShellMaterial;
     for (name, material) in [("plain", ShellMaterial::Plain), ("dark", ShellMaterial::DarkGlass),
-        ("liquid", ShellMaterial::LiquidGlass), ("ios27", ShellMaterial::Ios27Glass)] {
+        ("liquid", ShellMaterial::Legacy), ("liquidglass", ShellMaterial::LiquidGlass)] {
         app.store.cfg.set_shell_material(material);
         capture(out, &format!("account-pace-{name}.png"), 670.0, 500.0, 1.25, |canvas| {
             canvas.translate(((670.0 - ISLAND_CANVAS_W) * 0.5, 7.0));
@@ -991,7 +991,7 @@ pub(super) fn export_token_monitor(app: &mut AppHost, out: &Path) -> io::Result<
     app.render_tasklet(scratch.canvas(), 1.0);
     require(app.tasklet.quota_preview_points().1 == original, "switching Agent preserves the detail shell")?;
 
-    app.store.cfg.set_shell_material(ShellMaterial::Ios27Glass);
+    app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
     app.island.settings.material_section_for_preview(crate::settings_view::INNER_GLASS);
     app.island.snap_mode(IslandMode::Settings, width);
     group_steps(app, 32);
@@ -1337,13 +1337,13 @@ pub(super) fn export_performance_monitor(app: &mut AppHost, out: &Path) -> io::R
     advance(app, 2);
     show_group(app, out, "06d-monitor-dark-glass.png", 492.0)?;
 
-    app.store.cfg.set_shell_material(crate::config::ShellMaterial::Ios27Glass);
+    app.store.cfg.set_shell_material(crate::config::ShellMaterial::LiquidGlass);
     app.store.cfg.liquid_shell.text_contrast = true;
-    app.store.cfg.liquid_shell.ios27_appearance.ink = crate::config::Ios27Ink::Light;
+    app.store.cfg.liquid_shell.liquidglass_appearance.ink = crate::config::LiquidGlassInk::Light;
     advance(app, 2);
     show_group(app, out, "06e-monitor-liquid-light.png", 492.0)?;
 
-    app.store.cfg.liquid_shell.ios27_appearance.ink = crate::config::Ios27Ink::Dark;
+    app.store.cfg.liquid_shell.liquidglass_appearance.ink = crate::config::LiquidGlassInk::Dark;
     advance(app, 2);
     capture(out, "06f-monitor-liquid-dark-ink.png", 760.0, 492.0, 1.25, |canvas| {
         canvas.clear(crate::assets::tokens::colors::rgb(228, 232, 238));
@@ -1351,8 +1351,8 @@ pub(super) fn export_performance_monitor(app: &mut AppHost, out: &Path) -> io::R
         crate::graphics::surface::with_live_backdrop(true, || app.render_island(canvas, 1.25));
     })?;
 
-    app.store.cfg.liquid_shell.ios27_appearance.ink = crate::config::Ios27Ink::Light;
-    app.store.cfg.liquid_shell.ios27_appearance.inner_all_frames = true;
+    app.store.cfg.liquid_shell.liquidglass_appearance.ink = crate::config::LiquidGlassInk::Light;
+    app.store.cfg.liquid_shell.liquidglass_appearance.inner_all_frames = true;
     advance(app, 2);
     show_group(app, out, "06g-monitor-liquid-inner-frames.png", 492.0)?;
 
@@ -2239,7 +2239,7 @@ pub(super) fn export_todo(out: &Path) -> io::Result<()> {
 }
 
 fn material_scene(app: &mut AppHost, out: &Path, name: &str, min_height: f32) -> io::Result<()> {
-    use crate::config::{Ios27Ink, ShellMaterial};
+    use crate::config::{LiquidGlassInk, ShellMaterial};
     use crate::graphics::surface::with_live_backdrop;
 
     let material = app.store.cfg.shell_material();
@@ -2253,14 +2253,14 @@ fn material_scene(app: &mut AppHost, out: &Path, name: &str, min_height: f32) ->
         (2.0 * half).clamp(760.0, ISLAND_CANVAS_W)
     });
     for (label, selected, ink, enhanced, inner, desktop) in [
-        ("plain", ShellMaterial::Plain, Ios27Ink::Interface, false, false, [39, 47, 61]),
-        ("dark-glass", ShellMaterial::DarkGlass, Ios27Ink::Interface, false, false, [55, 69, 86]),
-        ("liquid-light-ink", ShellMaterial::Ios27Glass, Ios27Ink::Light, true, true, [44, 53, 69]),
-        ("liquid-dark-ink", ShellMaterial::Ios27Glass, Ios27Ink::Dark, false, false, [224, 232, 243]),
+        ("plain", ShellMaterial::Plain, LiquidGlassInk::Interface, false, false, [39, 47, 61]),
+        ("dark-glass", ShellMaterial::DarkGlass, LiquidGlassInk::Interface, false, false, [55, 69, 86]),
+        ("liquid-light-ink", ShellMaterial::LiquidGlass, LiquidGlassInk::Light, true, true, [44, 53, 69]),
+        ("liquid-dark-ink", ShellMaterial::LiquidGlass, LiquidGlassInk::Dark, false, false, [224, 232, 243]),
     ] {
         app.store.cfg.set_shell_material(selected);
-        app.store.cfg.liquid_shell.ios27_appearance.ink = ink;
-        app.store.cfg.liquid_shell.ios27_appearance.inner_all_frames = inner;
+        app.store.cfg.liquid_shell.liquidglass_appearance.ink = ink;
+        app.store.cfg.liquid_shell.liquidglass_appearance.inner_all_frames = inner;
         app.store.cfg.liquid_shell.text_contrast = enhanced;
         let dir = out.join(label);
         fs::create_dir_all(&dir)?;

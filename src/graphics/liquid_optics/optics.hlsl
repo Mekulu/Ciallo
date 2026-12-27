@@ -99,16 +99,16 @@ cbuffer Lens : register(b0) {
     float4 uShellSample;
     float4 uShellEffects;
     float4 uShellPointer; // Window pixel xy, intensity, encoded contour depth in physical pixels.
-    float4 uShellStyle;   // x: 0 = Classic, 1 = iOS 27.
+    float4 uShellStyle;   // x: 0 = Classic, 1 = Liquid Glass.
     float4 uProfile;      // y: Adaptive Glass.
-    float4 uIos27Optics;
-    float4 uIos27Rim;     // x: neutral contour strength.
-    float4 uIos27Face;
-    float4 uIos27Bevel;
-    float4 uIos27Inner;   // Shared shell layout.
-    float4 uIos27Depth;   // Inner shadow, width in pixels, seam, IOR.
-    float4 uIos27Lens;    // Dome, spectral softness, caustic, reserved.
-    float4 uIos27Edge;    // Shared shell layout.
+    float4 uLiquidGlassOptics;
+    float4 uLiquidGlassRim;     // x: neutral contour strength.
+    float4 uLiquidGlassFace;
+    float4 uLiquidGlassBevel;
+    float4 uLiquidGlassInner;   // Shared shell layout.
+    float4 uLiquidGlassDepth;   // Inner shadow, width in pixels, seam, IOR.
+    float4 uLiquidGlassLens;    // Dome, spectral softness, caustic, reserved.
+    float4 uLiquidGlassEdge;    // Shared shell layout.
 };
 
 #define uSize uSizeData.xy
@@ -897,7 +897,7 @@ float4 glassPixel(float4 position : SV_Position) : SV_Target {
     float backdropLuma = dot(glass, ADAPTIVE_LUMA);
     glass = lerp(glass, 1.0, saturate((rimLine * rimDir * uRim + fresnel * front * uFresnel) * lit));
     float depthDip = -dist / max(uCssPx, 1e-4);
-    glass = ios27Rim(glass, depthDip, backdropLuma, uIos27Rim.x);
+    glass = liquidglassRim(glass, depthDip, backdropLuma, uLiquidGlassRim.x);
   } else {
   float into = clamp(-dist / mirrorShape.x, 0.0, 1.0);
   float look = mirrorShape.y * (1.0 - into);
