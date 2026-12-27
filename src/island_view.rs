@@ -429,8 +429,9 @@ pub struct IslandView {
     shelf_drop_feedback: bool,
     quota_page: usize,
     quota_page_count: usize,
+    quota_slider: TabSlider,
     quota_track: Rect,
-    quota_drag: Option<f32>,
+    quota_drag: Option<(f32, f32)>,
     quota_height: f32,
     board_account_height: f32,
     quota_board_scroll: f32,
@@ -628,6 +629,7 @@ impl IslandView {
             shelf_drop_feedback: false,
             quota_page: 0,
             quota_page_count: 0,
+            quota_slider: TabSlider::new(0, Self::QUOTA_STEP, Self::QUOTA_MARK),
             quota_track: Rect::new_empty(),
             quota_drag: None,
             quota_height: 248.0,
@@ -1079,6 +1081,7 @@ impl IslandView {
 
     fn cancel_liquid_capture(&mut self) {
         self.scrollbars.0.cancel();
+        if self.quota_drag.take().is_some() { self.pressed = None; }
         if self.liquid.captured() { self.pressed = None; }
         self.liquid.cancel();
         self.liquid_seek.release();
@@ -1536,7 +1539,11 @@ impl IslandView {
             cards.iter().find(|card| &card.key() == key).map(crate::account_quota_view::detail_height).unwrap_or(210.0)
         } else {
             self.quota_page_count = cards.len().div_ceil(crate::account_quota_view::PAGE_SIZE);
-            self.quota_page = self.quota_page.min(self.quota_page_count.saturating_sub(1));
+            if self.quota_page >= self.quota_page_count && self.quota_page > 0 {
+                self.quota_page = self.quota_page_count.saturating_sub(1);
+                self.quota_slider = TabSlider::new(self.quota_page, Self::QUOTA_STEP, Self::QUOTA_MARK);
+                self.quota_drag = None;
+            }
             crate::account_quota_view::rail_height(&cards, self.quota_page_count > 1) + 80.0
         }.min(490.0);
         let cached = if self.board_account.is_some() { &mut self.board_account_height } else { &mut self.quota_height };
@@ -1588,6 +1595,27 @@ impl IslandView {
             self.token_rounds.insert(id, std::sync::Arc::new(result));
         }
         true
+    }
+
+    const QUOTA_STEP: f32 = 22.0;
+    const QUOTA_MARK: f32 = 14.0;
+
+    fn quota_position(&self) -> f32 {
+        let center = (self.quota_slider.left.value + self.quota_slider.right.value - Self::QUOTA_MARK) * 0.5;
+        (center / Self::QUOTA_STEP).clamp(0.0, self.quota_page_count.saturating_sub(1) as f32)
+    }
+
+    fn step_quota_slider(&mut self, dt: f32, reduced: bool) {
+        if let (Some((start, origin)), Some((x, _))) = (self.quota_drag, self.mouse_pos) {
+            let delta = (start - x) / (self.quota_track.width() + crate::account_quota_view::GAP);
+            let page = (origin + delta).clamp(0.0, self.quota_page_count.saturating_sub(1) as f32);
+            let left = page * Self::QUOTA_STEP;
+            self.quota_slider.left.snap(left);
+            self.quota_slider.right.snap(left + Self::QUOTA_MARK);
+        } else {
+            self.quota_slider.select(self.quota_page, Self::QUOTA_STEP, Self::QUOTA_MARK);
+            self.quota_slider.step(dt, reduced);
+        }
     }
 
     fn flip_quota_page(&mut self, forward: bool) {
@@ -2598,7 +2626,8 @@ impl IslandView {
                     && x >= self.quota_track.left && x <= self.quota_track.right
                     && y >= self.quota_track.top && y <= self.quota_track.bottom
                 {
-                    self.quota_drag = Some(x);
+                    self.mouse_pos = Some((x, y));
+                    self.quota_drag = Some((x, self.quota_position()));
                 }
                 if self.mode == IslandMode::Settings && !self.context_menu.is_open() {
                     self.settings.on_mouse_down(x, y);
@@ -2772,8 +2801,9 @@ impl IslandView {
                     }
                     return;
                 }
-                if let Some(start) = self.quota_drag.take() {
+                if let Some((start, _)) = self.quota_drag.take() {
                     if (start - x).abs() > 24.0 {
+                        self.liquid.release([x, y], None);
                         self.flip_quota_page(start > x);
                         self.pressed = None;
                         return;
@@ -3076,7 +3106,8 @@ impl IslandView {
             || self.seat_offsets.values().any(|offset| !offset.is_settled())
             || self.attention_pulses.values().any(|(_, _, t)| *t < 0.9)
             || !self.side_alpha.is_settled()
-            || !self.tab_slider.is_settled() || !self.board_slider.is_settled() || self.timer_wheel.animating()
+            || !self.tab_slider.is_settled() || !self.board_slider.is_settled() || !self.quota_slider.is_settled()
+            || self.timer_wheel.animating()
             || !self.monitor_proc_slider.is_settled() || self.tab_press.iter().any(|press| !press.is_settled())
             || self.workspace_push.is_some() || self.board_content.active() || self.timer_detail.active()
             || (self.mode == IslandMode::Workspace && self.overview_sub == OverviewSubView::Todo && self.todo.animating())
@@ -3691,6 +3722,7 @@ impl IslandView {
         }
         self.tab_slider.step(dt, reduced);
         self.board_slider.step(dt, reduced);
+        self.step_quota_slider(dt, reduced);
         self.timer_wheel.step(dt, reduced);
         self.timer_detail.step(dt, reduced, self.shell.active);
         self.monitor_proc_slider.step(dt, reduced);
@@ -7957,6 +7989,58 @@ mod transition_tests {
     fn hit_rect(app: &crate::AppHost, target: ClickTarget) -> Rect {
         app.island.buttons.iter().find(|zone| zone.target == target)
             .unwrap_or_else(|| panic!("missing {target:?}")).hit.bounds()
+    }
+
+    #[test]
+    fn quota_paging_tracks_visible_rows_and_honors_reduced_motion() {
+        let (mut app, mut surface) = test_host();
+        app.quota.seed_monitor_preview();
+        app.store.cfg.agent_panel = ["codex", "agy", "claude", "dsh", "omp", "reasonix"]
+            .into_iter().map(str::to_owned).collect();
+        app.island.snap_mode(IslandMode::Workspace, app.store.main_island_width_dip());
+        app.island.select_tab(3);
+        step_ms(&mut app, &mut surface, 720);
+        let first = ClickTarget::QuotaAccount("codex:local".into());
+        let next = ClickTarget::QuotaAccount("claude:local".into());
+        let row = hit_rect(&app, first.clone());
+        app.island.flip_quota_page(true);
+        step_ms(&mut app, &mut surface, 48);
+        let leaving = hit_rect(&app, first.clone());
+        let entering = hit_rect(&app, next.clone());
+        assert!(leaving.width() < row.width() && leaving.right < entering.left);
+        step_ms(&mut app, &mut surface, 800);
+        assert_eq!(hit_rect(&app, next), row);
+        app.sync_reduced_motion(true);
+        app.island.flip_quota_page(false);
+        step_frame(&mut app, &mut surface, 0.016);
+        assert_eq!(hit_rect(&app, first), row);
+        app.on_island_input(InputEvent::MouseDown(row.center_x(), row.center_y()));
+        app.on_island_input(InputEvent::PointerCaptureLost);
+        assert!(app.island.quota_drag.is_none());
+    }
+
+    #[test]
+    fn quota_switch_is_visible_only_for_eligible_accounts_and_uses_button_capture() {
+        let (mut app, mut surface) = test_host();
+        app.quota.seed_monitor_preview();
+        app.store.cfg.agent_panel = vec!["codex".into()];
+        app.store.cfg.liquid_controls = true;
+        app.island.snap_mode(IslandMode::Workspace, app.store.main_island_width_dip());
+        app.island.select_tab(3);
+        step_ms(&mut app, &mut surface, 720);
+        let switch = ClickTarget::QuotaSwitch("101".into());
+        assert!(!app.island.buttons.iter().any(|zone| zone.target == switch));
+        let tracked = app.quota.agents.iter_mut().flat_map(|a| &mut a.accounts)
+            .find(|a| a.id == "101").unwrap();
+        tracked.cached = false;
+        tracked.switch_id = Some("101".into());
+        step_frame(&mut app, &mut surface, 0.016);
+        let rect = hit_rect(&app, switch.clone());
+        assert_eq!(app.island.hit_test_buttons(rect.center_x(), rect.center_y()), Some(switch));
+        app.on_island_input(InputEvent::MouseDown(rect.center_x(), rect.center_y()));
+        assert!(app.island.liquid.captured());
+        app.on_island_input(InputEvent::PointerCaptureLost);
+        assert!(!app.island.liquid.captured());
     }
 
     #[test]

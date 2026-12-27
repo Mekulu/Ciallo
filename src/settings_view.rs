@@ -3911,7 +3911,7 @@ impl SettingsPanel {
         y + 36.0
     }
 
-    /// 全新设计的 Bento 风格插件管理卡片（柔光主题图标盒 + 设置胶囊按钮 + 原版弹性开关 + 实时状态）
+    // Register the page link underneath the switch, whose hit area takes priority.
     fn draw_plugin_bento_card(
         &mut self,
         canvas: &Canvas,
@@ -3930,134 +3930,73 @@ impl SettingsPanel {
         let _slot = UiCtx::current().in_slot(PluginSlot::SettingsPage).enter();
         let design_ctx = StyleContext::current();
         let fonts = &assets.fonts;
-        if id == "monitor" && has_settings {
-            self.push_viewport_btn(rect, SettingsAction::OpenPluginSettings(id));
-        }
-        let act = SettingsAction::TogglePlugin(id.to_string());
-        let hov = self.hovered.as_ref() == Some(&act);
-        let pressed = self.pressed.as_ref() == Some(&act);
+        let open = SettingsAction::OpenPluginSettings(id);
+        let toggle = SettingsAction::TogglePlugin(id.to_owned());
+        let switch_hover = self.hovered.as_ref() == Some(&toggle);
+        let switch_pressed = self.pressed.as_ref() == Some(&toggle);
         let key = format!("plugin.{id}");
-        let (knob_p, bg_p) = self.switch_state(&key, on);
-
-        let tint = semantic::tint_pair(design_ctx, accent);
-        let face = theme::surface_style(if hov { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard });
+        let (knob, enabled) = self.switch_state(&key, on);
+        let highlight = if has_settings {
+            self.push_viewport_btn(rect, open.clone());
+            self.chip_progress(&format!("plugin.link.{id}"), self.hovered.as_ref() == Some(&open))
+        } else { 0.0 };
+        let face = theme::surface_style(SurfaceRole::GroupCard)
+            .mix(theme::surface_style(SurfaceRole::HoverSurface), highlight);
         theme::draw_styled_surface(canvas, rect, 16.0, face);
 
-        // 图标圆角徽章盒
-        let icon_box_sz = if featured { 36.0 } else { 32.0 };
-        let icon_r = Rect::from_xywh(rect.left + 13.0, rect.top + 13.0, icon_box_sz, icon_box_sz);
-        let box_off = theme::surface_style(SurfaceRole::ControlWell).fill;
-        draw_swatch(canvas, icon_r, 10.0, lerp_color(box_off, tint.bg_tint, bg_p));
-        let icon_col = lerp_color(semantic::color(design_ctx, ColorRole::Disabled), tint.fg, bg_p);
-        self.countdown_art.draw(canvas, icon, icon_r.center_x(), icon_r.center_y(), if featured { 18.0 } else { 16.5 }, icon_col);
+        let tint = semantic::tint_pair(design_ctx, accent);
+        let size = if featured { 36.0 } else { 32.0 };
+        let cy = if featured { rect.center_y() } else { rect.top + 27.0 };
+        let icon_box = Rect::from_xywh(rect.left + 13.0, cy - size * 0.5, size, size);
+        let well = theme::surface_style(SurfaceRole::ControlWell).fill;
+        draw_swatch(canvas, icon_box, 10.0, lerp_color(well, tint.bg_tint, enabled));
+        let ink = lerp_color(semantic::color(design_ctx, ColorRole::Disabled), tint.fg, enabled);
+        self.countdown_art.draw(canvas, icon, icon_box.center_x(), cy, if featured { 18.0 } else { 16.5 }, ink);
 
-        // 右上角原版弹性开关 (40×24)
-        let sw_rect = Rect::from_xywh(rect.right - 53.0, rect.top + 14.0, 40.0, 24.0);
-        self.draw_toggle(canvas, sw_rect, sw_rect.with_outset((4.0, 6.0)), &key, &act, on, (knob_p, bg_p), (hov, pressed));
-        self.push_viewport_btn(sw_rect.with_outset((4.0, 6.0)), act);
+        let switch = Rect::from_xywh(rect.right - 53.0, cy - 12.0, 40.0, 24.0);
+        let hit = switch.with_outset((4.0, 6.0));
+        self.draw_toggle(canvas, switch, hit, &key, &toggle, on, (knob, enabled), (switch_hover, switch_pressed));
+        self.push_viewport_btn(hit, toggle);
 
-        // 支持设置的插件：在开关左侧渲染精致轻盈的「设置」胶囊按钮（悬停带微高亮）
-        let mut right_ctrl_left = sw_rect.left;
+        let primary = theme::text(TextRole::Primary);
+        let secondary = theme::text(TextRole::Secondary);
+        let muted = theme::text(TextRole::Tertiary);
+        let title_ink = lerp_color(secondary, primary, enabled);
+        let title_style = design_ctx.text(TextScale::Heading, TextInk::Color(title_ink));
+        let tx = icon_box.right + 10.0;
+        let title_y = cy - if featured { 10.0 } else { 9.0 };
+        let available = hit.left - tx - 6.0;
+        let title_w = (fonts.measure_width(title, &title_style).ceil() + 2.0)
+            .min(available - if has_settings { 22.0 } else { 0.0 });
+        fonts.draw_text_centered_y(canvas, title, tx, title_y, title_w, &title_style);
         if has_settings {
-            let set_act = SettingsAction::OpenPluginSettings(id);
-            let set_hov = self.hovered.as_ref() == Some(&set_act);
-            let label = if featured { "配置 ›" } else { "设置" };
-            let btn_w = if featured { 56.0 } else { 44.0 };
-            let btn_r = Rect::from_xywh(sw_rect.left - btn_w - 8.0, sw_rect.top, btn_w, 24.0);
-            self.draw_liquid_btn(
-                canvas,
-                btn_r,
-                12.0,
-                ButtonStyle::themed(ButtonRole::Glass),
-                &set_act,
-                |c, r| {
-                    fonts.draw_text_centered_y(
-                        c,
-                        label,
-                        r.left,
-                        r.center_y(),
-                        r.width(),
-                        &design_ctx.text(TextScale::Label, TextInk::Color(if set_hov { theme::text(TextRole::Primary) } else { theme::text(TextRole::Secondary) }))
-                            .align(TextAlign::Center),
-                    );
-                },
-            );
-            self.push_viewport_btn(btn_r.with_outset((2.0, 4.0)), set_act);
-            right_ctrl_left = btn_r.left;
+            let arrow = Rect::from_xywh(tx + title_w, title_y - 10.0, 20.0, 20.0);
+            self.draw_liquid_btn(canvas, arrow, 10.0, ButtonStyle::ghost(), &open, |c, r| {
+                crate::primitives::draw_icon_chevron_right(c, r.center_x(), r.center_y(), 11.0,
+                    lerp_color(muted, primary, highlight));
+            });
         }
 
+        let status = if on { live_badge } else { "已停用" };
+        let status_ink = if !on { muted } else if featured || matches!(id, "monitor" | "weather" | crate::todo::ID) {
+            semantic::dynamic_ink(design_ctx, accent, face.fill)
+        } else { secondary };
+        let mut reading = design_ctx.text(TextScale::SmallReading, TextInk::Color(status_ink));
         if featured {
-            // 首行宽卡布局：图标右侧双行文案 + 实时状态胶囊
-            let tx = icon_r.right + 12.0;
-            let title_w = fonts.measure_width(title, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-            fonts.draw_text(
-                canvas,
-                title,
-                tx,
-                rect.top + 13.0,
-                title_w + 4.0,
-                &design_ctx.text(TextScale::Heading, TextInk::Color(lerp_color(theme::text(TextRole::Secondary), theme::text(TextRole::Primary), bg_p))),
-            );
-
-            // 状态胶囊紧跟标题
-            let pill_txt = if on { live_badge } else { "已停用" };
-            let pill_col = if on { tint.fg } else { theme::text(TextRole::Tertiary) };
-            let max_pill_w = (right_ctrl_left - (tx + title_w + 18.0)).max(64.0).min(180.0);
-            let pill_w = (fonts.measure_width(pill_txt, &design_ctx.text(TextScale::SmallReading, TextInk::Color(pill_col))) + 16.0).min(max_pill_w);
-            let pill_r = Rect::from_xywh(tx + title_w + 10.0, rect.top + 13.5, pill_w, 19.0);
-            let pill_bg = if on { tint.bg_tint } else { theme::surface_style(SurfaceRole::ControlWell).fill };
-            let pill_col = crate::primitives::draw_status_pill(canvas, pill_r, pill_col, pill_bg, 0.0, 1.0);
-            fonts.draw_text_centered_y(
-                canvas,
-                pill_txt,
-                pill_r.left,
-                pill_r.center_y(),
-                pill_r.width(),
-                &design_ctx.text(TextScale::SmallReading, TextInk::Color(pill_col)).align(TextAlign::Center),
-            );
-
-            fonts.draw_text(
-                canvas,
-                desc,
-                tx,
-                rect.top + 36.0,
-                (right_ctrl_left - tx - 10.0).max(160.0),
-                &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)),
-            );
-        } else {
-            // 2 列 Bento 卡片布局：上行图标+设置+开关，中行标题+实时徽标，下行精炼副文
-            let mid_y = rect.top + 52.0;
-            let status_w = if id == "monitor" { 144.0 } else { 95.0 };
-            let title_col = lerp_color(theme::text(TextRole::Secondary), theme::text(TextRole::Primary), bg_p);
-            fonts.draw_text(canvas, title, rect.left + 13.0, mid_y, rect.width() - status_w - 13.0, &design_ctx.text(TextScale::Heading, TextInk::Color(title_col)));
-
-            // 右对齐状态/实时读数
-            let st_txt = if on { live_badge } else { "已停用" };
-            let st_col = if on { semantic::dynamic_ink(design_ctx, accent, face.fill) } else { theme::text(TextRole::Tertiary) };
-            if on {
-                let mut dp = Paint::default();
-                dp.set_anti_alias(true);
-                dp.set_color(accent);
-                let tw = fonts.measure_width(st_txt, &design_ctx.text(TextScale::SmallReading, TextInk::Color(st_col))).min(status_w - 3.0);
-                canvas.draw_circle((rect.right - 13.0 - tw - 7.0, mid_y + 8.5), 2.5, &dp);
+            let max_w = (available - title_w - 36.0).max(0.0);
+            let w = (fonts.measure_width(status, &reading).ceil() + 16.0).min(max_w);
+            if w > 24.0 {
+                let badge = Rect::from_xywh(hit.left - w - 10.0, cy - 10.0, w, 20.0);
+                reading.color = crate::primitives::draw_status_pill(canvas, badge, status_ink,
+                    if on { tint.bg_tint } else { well }, 0.0, 1.0);
+                fonts.draw_text_centered_y(canvas, status, badge.left + 5.0, cy, w - 10.0, &reading.align(TextAlign::Center));
             }
-            fonts.draw_text(
-                canvas,
-                st_txt,
-                rect.right - status_w - 13.0,
-                mid_y + 2.0,
-                status_w,
-                &design_ctx.text(TextScale::SmallReading, TextInk::Color(st_col)).align(TextAlign::Right),
-            );
-
-            fonts.draw_text(
-                canvas,
-                desc,
-                rect.left + 13.0,
-                rect.top + 73.0,
-                rect.width() - 26.0,
-                &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)),
-            );
+            fonts.draw_text_centered_y(canvas, desc, tx, cy + 10.0, available - w - 12.0,
+                &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
+        } else {
+            fonts.draw_text_centered_y(canvas, status, tx, cy + 10.0, available, &reading);
+            fonts.draw_text_centered_y(canvas, desc, icon_box.left, rect.bottom - 17.0, rect.width() - 26.0,
+                &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
         }
     }
 
@@ -4187,7 +4126,7 @@ impl SettingsPanel {
         );
         y += 76.0;
 
-        // 2. 下方 2×3 对称 Bento 插件网格
+        // Keep three complete rows visible below the account card.
         let weather_city = store
             .cfg
             .plugins
@@ -4222,7 +4161,7 @@ impl SettingsPanel {
         };
         let todo_badge = format!("{} 项待办", store.todos.remaining());
         let cards: [(&'static str, &str, &str, &str, PluginIconKind, Color, bool); 10] = [
-            ("monitor", "性能监控", "CPU、显卡、内存、应用占用与实时脉冲", &mon_badge, PluginIconKind::Monitor, theme::accent(AccentRole::Cyan), true),
+            ("monitor", "性能监控", "查看硬件负载与应用占用排行", &mon_badge, PluginIconKind::Monitor, theme::accent(AccentRole::Cyan), true),
             ("weather", "实况天气", "概览卡片与小工具气温折线", &weather_badge, PluginIconKind::Weather, theme::accent(AccentRole::Orange), true),
             ("device-battery", "设备电量", "蓝牙与 2.4G 外设连接与充电提醒", &dev_badge, PluginIconKind::Battery, theme::accent(AccentRole::Mint), false),
             ("local-lyrics", "本地播放器", "媒体控制与实时逐字歌词同步", music_badge, PluginIconKind::Music, theme::accent(AccentRole::Pink), true),
@@ -4236,7 +4175,7 @@ impl SettingsPanel {
 
         let gap = 10.0;
         let col_w = (w - gap) * 0.5;
-        let card_h = 96.0;
+        let card_h = 81.0;
         for (idx, (id, title, desc, badge, icon, accent, has_settings)) in cards.iter().enumerate() {
             let col = idx % 2;
             let row = idx / 2;
@@ -4870,6 +4809,35 @@ mod tests {
             assert_eq!(panel.scroll_y[APPEARANCE_TAB], 0.0);
             assert!(panel.page_push.is_none() && panel.look_push.is_none());
             assert!(panel.tab_slider.is_settled());
+        }
+    }
+
+    #[test]
+    fn plugin_card_opens_a_page_and_keeps_the_toggle_separate() {
+        let assets = AssetLibrary::load();
+        let mut app = crate::AppHost::new(false);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((604, 446)).unwrap();
+        for liquid in [false, true] {
+            let mut panel = SettingsPanel::new();
+            panel.sync_liquid(liquid, false);
+            panel.select_tab(PLUGINS_TAB);
+            panel.viewport_rect = Rect::from_wh(604.0, 446.0);
+            let card = Rect::from_xywh(10.0, 10.0, 270.0, 84.0);
+            panel.draw_plugin_bento_card(surface.canvas(), &assets, card, "weather", "实况天气", "气温折线",
+                "昆明", PluginIconKind::Weather, theme::accent(AccentRole::Orange), true, false, true);
+            let toggle = SettingsAction::TogglePlugin("weather".into());
+            let hit = panel.buttons.iter().find(|b| b.action == toggle).unwrap().rect;
+            panel.on_mouse_down(hit.center_x(), hit.center_y());
+            assert_eq!(panel.pressed.as_ref(), Some(&toggle));
+            panel.cancel_liquid();
+            let was_on = app.store.plugin_on("weather");
+            let (x, y) = (card.left + 30.0, card.top + 25.0);
+            panel.on_mouse_down(x, y);
+            panel.on_mouse_up(x, y, &mut app.store, &mut app.quota, &app.hub, &app.mail,
+                &mut app.clipboard, &mut app.live);
+            assert_eq!(panel.plugin_detail, Some("weather"));
+            assert!(panel.plugin_push.is_some() && panel.back_from_plugin());
+            assert_eq!(app.store.plugin_on("weather"), was_on);
         }
     }
 

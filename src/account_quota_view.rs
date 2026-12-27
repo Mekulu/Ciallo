@@ -1,4 +1,4 @@
-use crate::design::colors::ColorRole;
+use crate::design::colors::{self as semantic, ColorRole};
 use crate::graphics::theme::AccentRole;
 use crate::design::{context::UiCtx as StyleContext, text::{TextInk, TextScale}};
 use crate::graphics::theme::{self, QuotaSurface, SurfaceRole, TextRole};
@@ -13,7 +13,7 @@ use skia_safe::{textlayout::TextAlign, Canvas, ClipOp, Color, Contains, Paint, R
 
 pub const PAGE_SIZE: usize = 3;
 const ACCOUNT_HEIGHT: f32 = 84.0;
-const GAP: f32 = 6.0;
+pub(crate) const GAP: f32 = 6.0;
 const ROW: f32 = 63.0;
 
 pub(crate) fn quota_tint(brand: Color, remaining: Option<f32>, balance: Option<&str>) -> Option<Color> {
@@ -56,6 +56,10 @@ impl AccountCard<'_> {
             || format!("{}:local", self.id),
             |account| format!("{}:tracked:{}", self.id, account.switch_id.as_deref().unwrap_or(&account.id)),
         )
+    }
+
+    fn switch_id(&self, quota: &QuotaStore) -> Option<&str> {
+        self.account.filter(|a| !a.current && !a.cached && !quota.switch_busy())?.switch_id.as_deref()
     }
 
     fn windows(&self) -> impl Iterator<Item = &QuotaWindow> {
@@ -210,20 +214,22 @@ fn draw_summary_window(canvas: &Canvas, assets: &AssetLibrary, rect: Rect, windo
     fonts.draw_text_centered_y(canvas, label, rect.left, rect.top + 12.0, rect.width() - value_w - 2.0, &caption);
     fonts.draw_text_centered_y(canvas, &value, rect.right - value_w, rect.top + 11.0, value_w, &number);
     if let Some(p) = window.remaining {
-        let bar = Rect::from_xywh(rect.left, rect.top + 30.0, rect.width(), 3.0);
-        theme::draw_surface(canvas, bar, 1.5, SurfaceRole::Track);
+        let bar = Rect::from_xywh(rect.left, rect.top + 29.0, rect.width(), 4.0);
+        theme::draw_surface(canvas, bar, 2.0, SurfaceRole::Track);
         if p > 0.0 {
             let fill = theme::quota_icon_at(tint.unwrap_or(tone), (rect.left, bar.center_y()), ground);
-            let width = (p * bar.width()).max(1.0);
-            draw_surface(canvas, Rect::from_xywh(bar.left, bar.top, width, 3.0), (width / 2.0).min(1.5), fill, 0.0);
+            let width = (p.min(1.0) * bar.width()).max(1.0);
+            draw_surface(canvas, Rect::from_xywh(bar.left, bar.top, width, bar.height()), (width / 2.0).min(2.0), fill, 0.0);
         }
     }
-    fonts.draw_text(canvas, &window.reset_text, rect.left, rect.top + 41.0, rect.width(), &caption);
+    fonts.draw_text_centered_y(canvas, &window.reset_text, rect.left, rect.top + 50.0, rect.width(),
+        &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
 }
 
 pub fn draw_rail(
     canvas: &Canvas, assets: &AssetLibrary, rail: Rect, cards: &[AccountCard<'_>],
     position: f32, scroll: f32, mouse: Option<(f32, f32)>, quota: &QuotaStore,
+    mut draw_switch: impl FnMut(&Canvas, Rect, &str),
 ) -> Vec<AccountHit> {
     let ctx = StyleContext::current();
     let fonts = &assets.fonts;
@@ -243,27 +249,33 @@ pub fn draw_rail(
         if !visible.intersect(rail) { continue; }
         let path = outline(rect, 13.0);
         let pointer = mouse.filter(|p| visible.contains(skia_safe::Point::from(*p)) && path.contains(skia_safe::Point::from(*p)));
-        let role = if pointer.is_some() { SurfaceRole::ControlWell } else { SurfaceRole::GroupCard };
+        let role = if pointer.is_some() { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard };
         theme::draw_surface(canvas, rect, 13.0, role);
         let ground = QuotaSurface::Panel.over(theme::surface_style(role).fill);
         hits.push(AccountHit { rect: visible, action: AccountAction::Open(card.key()) });
         let x = rect.left + 14.0;
         let split = rect.left + rect.width() * 0.40;
         let left_w = split - x - 16.0;
-        let logo = (x + 9.0, rect.top + 20.0);
+        let logo = (x + 11.0, rect.top + 20.0);
+        let tint = semantic::tint_pair(ctx, card.tone);
+        draw_surface(canvas, Rect::from_xywh(x, logo.1 - 11.0, 22.0, 22.0), 7.0, tint.bg_tint, 0.0);
         assets.icons.draw_agent(canvas, card.id, logo.0, logo.1, 18.0, theme::quota_icon_at(card.tone, logo, ground));
-        let name_w = (fonts.measure_width(card.name, &title) + 3.0).min(left_w - 25.0);
-        fonts.draw_text_centered_y(canvas, card.name, x + 24.0, logo.1, name_w, &title);
-        fonts.draw_text_centered_y(canvas, "›", rect.right - 20.0, rect.center_y(), 14.0,
-            &ctx.text(TextScale::ProminentReading, TextInk::Role(TextRole::Secondary)));
+        let name_w = (fonts.measure_width(card.name, &title) + 3.0).min(left_w - 29.0);
+        fonts.draw_text_centered_y(canvas, card.name, x + 28.0, logo.1, name_w, &title);
+        let arrow = if pointer.is_some() { TextRole::Primary } else { TextRole::Tertiary };
+        crate::primitives::draw_icon_chevron_right(canvas, rect.right - 15.0, rect.center_y(), 11.0, theme::text(arrow));
         let metrics = Rect::new(split, rect.top + 13.0, rect.right - 32.0, rect.bottom - 13.0);
         if let Some(account) = card.account {
             let plan = crate::quota_data::display_plan(&account.plan).replace('_', " ");
-            let plan_x = x + 30.0 + name_w;
-            let plan_w = (x + left_w - plan_x).max(0.0);
-            if !plan.is_empty() && plan_w > 8.0 {
-                let plan_rect = Rect::from_xywh(plan_x, rect.top + 9.0, plan_w, 22.0);
-                fonts.draw_text_centered_y(canvas, &plan, plan_x, logo.1, plan_w, &caption);
+            let plan_x = x + 32.0 + name_w;
+            let plan_style = ctx.text(TextScale::SmallReading, TextInk::Color(tint.fg)).align(TextAlign::Center);
+            let plan_w = (fonts.measure_width(&plan, &plan_style).ceil() + 14.0).min(x + left_w - plan_x);
+            if !plan.is_empty() && plan_w >= 22.0 {
+                let plan_rect = Rect::from_xywh(plan_x, logo.1 - 9.0, plan_w, 18.0);
+                let ink = crate::primitives::draw_status_pill(canvas, plan_rect, tint.fg, tint.bg_tint, 0.0, 1.0);
+                let mut style = plan_style;
+                style.color = ink;
+                fonts.draw_text_centered_y(canvas, &plan, plan_x + 4.0, logo.1, plan_w - 8.0, &style);
                 if let Some(point) = pointer.filter(|p| plan_rect.contains(skia_safe::Point::from(*p))) {
                     let fee = subscription(card, quota);
                     let month = account_month(card, quota);
@@ -279,19 +291,20 @@ pub fn draw_rail(
             let windows = summary_windows(card);
             let group = windows.iter().flatten().find_map(|w| w.group.as_deref());
             let exhausted = card.windows().find(|w| w.group.as_deref() != group && w.remaining == Some(0.0));
-            let mut status = if account.cached { account.sample.clone() }
+            let mut status = if account.cached { account.sample.replace("上次读数 · ", "缓存 · ") }
                 else if account.current { "当前账号".to_owned() } else { account.sample.clone() };
             if let Some(group) = group {
                 status = crate::quota_data::compact_model_group(group).to_owned();
                 if card.windows().count() > 2 && exhausted.is_none() { status.push_str(" · 更多模型"); }
                 if account.cached { status.push_str(" · 缓存"); }
             }
-            let status_ink = if exhausted.is_some() { TextInk::Accent(AccentRole::Red) }
-                else if account.cached { TextInk::Accent(AccentRole::Orange) }
-                else if account.current { TextInk::Accent(AccentRole::Mint) } else { TextInk::Role(TextRole::Secondary) };
-            let switch = account.switch_id.as_ref().filter(|_| pointer.is_some() && !account.current && !quota.switch_busy());
-            let status_style = ctx.text(TextScale::Label, status_ink);
-            let status_w = left_w - if switch.is_some() { 48.0 } else { 0.0 };
+            let switch = card.switch_id(quota);
+            let status_ink = if exhausted.is_some() { TextInk::Accent(AccentRole::Red) } else { TextInk::Role(TextRole::Secondary) };
+            let status_style = ctx.text(TextScale::Caption, status_ink);
+            let dot = if exhausted.is_some() { None } else if account.cached { Some(AccentRole::Orange) }
+                else if account.current { Some(AccentRole::Mint) } else { None };
+            let status_x = x + if dot.is_some() { 11.0 } else { 0.0 };
+            let status_w = x + left_w - status_x - if switch.is_some() { 52.0 } else { 0.0 };
             if let Some(other) = exhausted {
                 let name = other.group.as_deref().map(crate::quota_data::compact_model_group)
                     .unwrap_or("其他额度").replace(" / ", "/");
@@ -302,14 +315,16 @@ pub fn draw_rail(
                     format!("已用尽 · {name}")
                 };
             }
-            fonts.draw_text_centered_y(canvas, &status, x, rect.bottom - 19.0, status_w, &status_style);
+            let baseline = rect.bottom - 19.0;
+            if let Some(accent) = dot {
+                draw_surface(canvas, Rect::from_xywh(x, baseline - 2.5, 5.0, 5.0), 2.5, ctx.accent_color(accent), 0.0);
+            }
+            fonts.draw_text_centered_y(canvas, &status, status_x, baseline, status_w, &status_style);
             if let Some(id) = switch {
                 let button = Rect::from_xywh(x + left_w - 44.0, rect.bottom - 30.0, 44.0, 22.0);
-                theme::draw_surface(canvas, button, 8.0, SurfaceRole::GroupCard);
-                fonts.draw_text_centered_y(canvas, "切换", button.left, button.center_y(), button.width(),
-                    &ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)).align(TextAlign::Center));
+                draw_switch(canvas, button, id);
                 let mut target = button;
-                if target.intersect(visible) { hits.push(AccountHit { rect: target, action: AccountAction::Switch(id.clone()) }); }
+                if target.intersect(visible) { hits.push(AccountHit { rect: target, action: AccountAction::Switch(id.to_owned()) }); }
             }
             if windows.iter().all(Option::is_none) {
                 fonts.draw_text_centered_y(canvas, "等待读取额度", metrics.left, rect.center_y(), metrics.width(), &caption);
@@ -400,18 +415,19 @@ fn time_remaining_fraction(reset: Option<f64>, minutes: Option<f64>, now: f64) -
         .then(|| (remaining / duration).clamp(0.0, 1.0) as f32)
 }
 
+fn cache_hit(today: &Value, month: &Value) -> Option<(&'static str, String)> {
+    [("今日缓存命中率", today), ("本月缓存命中率", month)].into_iter()
+        .find(|(_, period)| period["cacheHit"].as_f64().is_some())
+        .map(|(label, period)| (label, token::percent_hit(period)))
+}
+
 pub fn render_detail(
     canvas: &Canvas, assets: &AssetLibrary, body: Rect, card: &AccountCard<'_>, quota: &QuotaStore,
-    scroll: f32, mouse: Option<(f32, f32)>, draw_buttons: bool,
+    scroll: f32, mouse: Option<(f32, f32)>,
 ) -> DetailLayout {
     let design_ctx = StyleContext::current();
     let fonts = &assets.fonts;
     let back = Rect::from_xywh(body.left, body.top, 28.0, 28.0);
-    if draw_buttons {
-        let hit_back = mouse.is_some_and(|point| back.contains(skia_safe::Point::from(point)));
-        theme::draw_surface(canvas, back, 14.0, if hit_back { SurfaceRole::ControlWell } else { SurfaceRole::GroupCard });
-        fonts.draw_text_centered_y(canvas, "‹", back.left, back.center_y() - 1.0, back.width(), &design_ctx.text(TextScale::Display, TextInk::Role(TextRole::Secondary)).align(TextAlign::Center));
-    }
     let logo = (back.right + 16.0, back.center_y());
     assets.icons.draw_agent(canvas, card.id, logo.0, logo.1, 18.0, theme::quota_icon_at(card.tone, logo, QuotaSurface::Panel));
     let local_usage = uses_local_usage(card, quota);
@@ -424,19 +440,24 @@ pub fn render_detail(
         card.stats_key().map_or(&Value::Null, |key| &quota.usage.statistics["today"]["accounts"][&key])
     };
     let fee = subscription(card, quota);
-    let hit = token::percent_hit(if today["cacheHit"].as_f64().is_some() { today } else { month });
-    fonts.draw_text(canvas, &hit, body.right - 62.0, body.top + 5.0, 62.0, &design_ctx.text(TextScale::ProminentReading, TextInk::Accent(AccentRole::Mint)).align(TextAlign::Right));
-    let switch = card.account.and_then(|account| account.switch_id.as_ref()).filter(|_| !quota.switch_busy()).map(|id| {
-        let rect = Rect::from_xywh(body.right - 143.0, body.top + 1.0, 70.0, 27.0);
-        if draw_buttons {
-            theme::draw_surface(canvas, rect, 13.5, if mouse.is_some_and(|point| rect.contains(skia_safe::Point::from(point))) { SurfaceRole::ControlWell } else { SurfaceRole::GroupCard });
-            fonts.draw_text_centered_y(canvas, "切换账号", rect.left, rect.center_y(), rect.width(), &design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)).align(TextAlign::Center));
-        }
-        (rect, id.clone())
+    let mut title_right = body.right;
+    if let Some((label, hit)) = cache_hit(today, month) {
+        let caption = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
+        let number = design_ctx.text(TextScale::ProminentReading, TextInk::Accent(AccentRole::Mint)).align(TextAlign::Right);
+        let width = fonts.measure_width(&hit, &number).ceil() + 2.0;
+        let label_w = fonts.measure_width(label, &caption).ceil() + 2.0;
+        title_right -= width + 5.0 + label_w;
+        fonts.draw_text_centered_y(canvas, label, title_right, back.center_y(), label_w, &caption);
+        fonts.draw_text_centered_y(canvas, &hit, body.right - width, back.center_y(), width, &number);
+        title_right -= 12.0;
+    }
+    let switch = card.switch_id(quota).map(|id| {
+        let rect = Rect::from_xywh(title_right - 70.0, body.top + 1.0, 70.0, 27.0);
+        title_right = rect.left - 8.0;
+        (rect, id.to_owned())
     });
     let title = card.account.map_or_else(|| card.name.to_owned(), |account| format!("{}  {}", card.name, account.label));
     let title_left = back.right + 31.0;
-    let title_right = if let Some((button, _)) = &switch { button.left - 8.0 } else { body.right - 70.0 };
     fonts.draw_text_centered_y(canvas, &title, title_left, back.center_y(), title_right - title_left, &design_ctx.text(TextScale::Title, TextInk::Role(TextRole::Primary)));
 
     let mut header = body.top + 38.0;
@@ -503,8 +524,12 @@ pub fn render_detail(
         let top = top + chart_top;
         canvas.draw_line((body.left, top), (body.right, top), &line);
         let local = series["local"].as_bool() == Some(true);
+        let total = days.iter().take(14).filter_map(|day| day["tokens"].as_u64()).fold(0, u64::saturating_add);
+        let summary = format!("合计 {} Token", QuotaStore::format_tokens(total));
         fonts.draw_text(canvas, if local { "近 14 天本机用量" } else { "近 14 天每日用量" },
-            body.left, top + 12.0, body.width(), &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
+            body.left, top + 12.0, col, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
+        fonts.draw_text_centered_y(canvas, &summary, body.right - col, top + 22.0, col,
+            &design_ctx.text(TextScale::Reading, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
         let peak = days.iter().filter_map(|value| value["tokens"].as_u64()).max().unwrap_or(0);
         let gap = 4.0;
         let width = (body.width() + gap) / 14.0;
@@ -541,9 +566,6 @@ pub fn render_detail(
             &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
     }
     canvas.restore();
-    if let Some(point) = mouse.filter(|point| Rect::from_xywh(body.right - 64.0, body.top, 64.0, 30.0).contains(skia_safe::Point::from(*point))) {
-        tooltip = Some(Tooltip { point, lines: vec![format!("{}缓存命中率 {hit}", if today["cacheHit"].as_f64().is_some() { "今日" } else { "本月" })] });
-    }
     if let Some(tooltip) = tooltip { draw_tooltip(canvas, assets, body, tooltip); }
     DetailLayout { back, switch, max_scroll, viewport }
 }
@@ -551,6 +573,15 @@ pub fn render_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_hit_names_the_actual_period_and_hides_missing_data() {
+        let today = serde_json::json!({"cacheHit": 0.0});
+        let month = serde_json::json!({"cacheHit": 0.815});
+        assert_eq!(cache_hit(&today, &month), Some(("今日缓存命中率", "0%".to_owned())));
+        assert_eq!(cache_hit(&Value::Null, &month), Some(("本月缓存命中率", "82%".to_owned())));
+        assert_eq!(cache_hit(&Value::Null, &Value::Null), None);
+    }
 
     #[test]
     fn account_list_has_full_width_rows_and_opens_the_selected_account() {
@@ -561,13 +592,13 @@ mod tests {
         let assets = AssetLibrary::load();
         let mut surface = skia_safe::surfaces::raster_n32_premul((505, 400)).unwrap();
         let rail = Rect::from_wh(505.0, rail_height(&cards, false));
-        let hits = draw_rail(surface.canvas(), &assets, rail, &cards, 0.0, 0.0, None, &quota);
+        let hits = draw_rail(surface.canvas(), &assets, rail, &cards, 0.0, 0.0, None, &quota, |_, _, _| {});
         let first = &hits[0];
         let second = &hits[1];
         assert!(first.rect.width() >= 490.0 && second.rect.top >= first.rect.bottom);
         assert!(matches!(&second.action, AccountAction::Open(key) if key == "codex:tracked:101"));
         assert!(hits.iter().all(|hit| hit.rect.height() >= 50.0));
-        let next = draw_rail(surface.canvas(), &assets, rail, &cards, 1.0, 0.0, None, &quota);
+        let next = draw_rail(surface.canvas(), &assets, rail, &cards, 1.0, 0.0, None, &quota, |_, _, _| {});
         assert!(matches!(&next[0].action, AccountAction::Open(key) if key == "claude:local"));
     }
     use crate::config::ShellMaterial;

@@ -375,10 +375,11 @@ impl IslandView {
         let height = accounts::rail_height(&cards, false);
         self.quota_board_scroll_max = (height - rail.height()).max(0.0);
         self.quota_board_scroll = self.quota_board_scroll.min(self.quota_board_scroll_max);
-        let position = if let (Some(start), Some((current,_))) = (self.quota_drag, self.mouse_pos) {
-            (self.quota_page as f32 + (start - current) / rail.width()).clamp(0.0, self.quota_page_count.saturating_sub(1) as f32)
-        } else { self.quota_page as f32 };
-        for hit in accounts::draw_rail(canvas, &assets, rail, &cards, position, self.quota_board_scroll, self.mouse_pos, quota) {
+        let position = self.quota_position();
+        let mouse = self.mouse_pos.filter(|_| self.quota_drag.is_none() && self.quota_slider.is_settled());
+        let hits = accounts::draw_rail(canvas, &assets, rail, &cards, position, self.quota_board_scroll, mouse, quota,
+            |c, button, id| self.draw_quota_switch(c, button, id, "切换", interactive));
+        for hit in hits {
             if !interactive { continue; }
             let target = match hit.action {
                 accounts::AccountAction::Open(key) => ClickTarget::QuotaAccount(key),
@@ -388,20 +389,47 @@ impl IslandView {
         }
         self.scrollbars.draw(canvas, ScrollArea::Quota, rail, height, self.quota_board_scroll, interactive);
         if paged {
-            let step = 21.0;
-            let start = rail.center_x() - self.quota_page_count as f32 * step * 0.5;
-            for page in 0..self.quota_page_count {
-                let cx = start + (page as f32 + 0.5) * step;
-                let width = if page == self.quota_page { 14.0 } else { 5.0 };
-                let cy = body.bottom - 8.0;
-                draw_surface(canvas, Rect::from_xywh(cx - width * 0.5, cy - 2.5, width, 5.0), 2.5,
-                    if page == self.quota_page { theme::text(TextRole::Primary) } else { theme::text(TextRole::Tertiary) }, 0.0);
-                if interactive { self.register_btn(Rect::from_xywh(cx-10.0,cy-9.0,20.0,18.0), 8.0, ClickTarget::QuotaPage(page)); }
-            }
+            self.draw_quota_pages(canvas, body, interactive);
         }
         if !quota.switch_feedback.is_empty() {
             fonts.draw_text(canvas, &quota.switch_feedback, body.left, body.bottom - 16.0, 175.0, &design_ctx.text(TextScale::Label, TextInk::Accent(AccentRole::Mint)));
         }
+    }
+
+    fn draw_quota_pages(&mut self, canvas: &Canvas, body: Rect, interactive: bool) {
+        let count = self.quota_page_count.min(7);
+        let first = (self.quota_position().round() as usize).saturating_sub(count / 2)
+            .min(self.quota_page_count - count);
+        let start = body.center_x() - (first as f32 + (count - 1) as f32 * 0.5) * Self::QUOTA_STEP;
+        let cy = body.bottom - 8.0;
+        for page in first..first + count {
+            let cx = start + page as f32 * Self::QUOTA_STEP;
+            let target = ClickTarget::QuotaPage(page);
+            let rect = Rect::from_xywh(cx - 10.0, cy - 9.0, 20.0, 18.0);
+            let hover = self.hovered.as_ref() == Some(&target);
+            self.liquid.button_with(canvas, target.clone(), rect, 9.0, ButtonStyle::ghost(), hover, interactive, |c, r| {
+                let edge = (page == first && first > 0) || (page + 1 == first + count && first + count < self.quota_page_count);
+                let radius = if edge { 1.5 } else { 2.5 };
+                let dot = Rect::from_xywh(r.center_x() - radius, r.center_y() - radius, 2.0 * radius, 2.0 * radius);
+                draw_surface(c, dot, radius, theme::text(TextRole::Tertiary), 0.0);
+            });
+            if interactive { self.register_btn(rect, 9.0, target); }
+        }
+        // The two edges of the library slider stretch independently. The rail
+        // follows their midpoint so a drag and its release share one position.
+        let cx = start + self.quota_position() * Self::QUOTA_STEP;
+        let width = (self.quota_slider.right.value - self.quota_slider.left.value).clamp(5.0, Self::QUOTA_STEP * 1.5);
+        draw_surface(canvas, Rect::from_xywh(cx - width * 0.5, cy - 2.5, width, 5.0), 2.5, theme::text(TextRole::Primary), 0.0);
+    }
+
+    fn draw_quota_switch(&mut self, canvas: &Canvas, rect: Rect, id: &str, label: &str, interactive: bool) {
+        let target = ClickTarget::QuotaSwitch(id.to_owned());
+        let hover = self.hovered.as_ref() == Some(&target);
+        let text = StyleContext::current().text(TextScale::Label, TextInk::Role(TextRole::Primary)).align(TextAlign::Center);
+        self.liquid.button_with(canvas, target, rect, rect.height() * 0.5,
+            ButtonStyle::themed(ButtonRole::Glass), hover, interactive, |c, r| {
+                self.assets.fonts.draw_text_centered_y(c, label, r.left, r.center_y(), r.width(), &text);
+            });
     }
 
     pub(super) fn render_board_detail(&mut self, canvas: &Canvas, body: Rect, store: &ConfigStore, quota: &QuotaStore, interactive: bool) {
@@ -413,35 +441,15 @@ impl IslandView {
         }
         let cards = accounts::cards(store, quota);
         if let Some(card) = cards.iter().find(|card| self.board_account.as_ref() == Some(&card.key())) {
-            let use_liquid = self.liquid.enabled();
-            let layout = accounts::render_detail(canvas, &assets, body, card, quota, self.board_detail_scroll, self.mouse_pos, !use_liquid);
+            let layout = accounts::render_detail(canvas, &assets, body, card, quota, self.board_detail_scroll, self.mouse_pos);
             self.board_detail_max = layout.max_scroll;
             self.board_detail_scroll = self.board_detail_scroll.min(self.board_detail_max);
             self.scrollbars.draw(canvas, ScrollArea::Account, layout.viewport, layout.viewport.height() + layout.max_scroll,
                 self.board_detail_scroll, interactive);
-            if use_liquid {
-                self.draw_back_icon_btn(canvas, layout.back, ClickTarget::BoardBack, interactive);
-                if let Some((rect, id)) = layout.switch {
-                    let target = ClickTarget::QuotaSwitch(id);
-                    let hov = self.hovered.as_ref() == Some(&target);
-                    self.liquid.button_with(
-                        canvas,
-                        target.clone(),
-                        rect,
-                        13.5,
-                        ButtonStyle::themed(ButtonRole::Glass),
-                        hov,
-                        interactive,
-                        |c, r| {
-                            assets.fonts.draw_text_centered_y(c, "切换账号", r.left, r.center_y(), r.width(),
-                                &design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)).align(TextAlign::Center));
-                        },
-                    );
-                    if interactive { self.register_btn(rect, 14.0, target); }
-                }
-            } else if interactive {
-                self.register_btn(layout.back, 14.0, ClickTarget::BoardBack);
-                if let Some((rect, id)) = layout.switch { self.register_btn(rect, 14.0, ClickTarget::QuotaSwitch(id)); }
+            self.draw_back_icon_btn(canvas, layout.back, ClickTarget::BoardBack, interactive);
+            if let Some((rect, id)) = layout.switch {
+                self.draw_quota_switch(canvas, rect, &id, "切换账号", interactive);
+                if interactive { self.register_btn(rect, rect.height() * 0.5, ClickTarget::QuotaSwitch(id)); }
             }
         } else {
             let back = Rect::from_xywh(body.left, body.top, 28.0, 28.0);
