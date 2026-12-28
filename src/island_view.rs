@@ -89,7 +89,8 @@ const LINK_CARD_H: f32 = LINK_ROW_H + 20.0;
 const SHELF_CLEAR_HINT: &str = "长按以清空暂存列表（不删原文件）";
 
 fn agent_result_kind(kind: ActivityKind) -> bool {
-    matches!(kind, ActivityKind::AgentResult | ActivityKind::AgentGroup)
+    matches!(kind, ActivityKind::AgentResult | ActivityKind::AgentGroup
+        | ActivityKind::QuotaLow | ActivityKind::QuotaReset)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +173,8 @@ enum ClickTarget {
     BackToAgentReceipts,
     ToggleAgentResultFiles(String, u64),
     OpenNoticeMail(String, u64),
+    JumpQuotaApp(String, u64),
+    OpenQuotaNotice(String, u64, String),
     AckWarning(String),
     WarningRow(String),
     AckNotice(String, u64),
@@ -1902,11 +1905,55 @@ impl IslandView {
             }
             ClickTarget::WarningRow(_) => {}
             ClickTarget::AckNotice(id, epoch) => {
-                if engine.get(&id).is_some_and(|item| item.epoch == epoch) {
-                    engine.acknowledge_warning(&id);
+                if let Some(kind) = engine.get(&id).filter(|item| item.epoch == epoch).map(|item| item.kind) {
+                    if kind == ActivityKind::QuotaReset {
+                        engine.remove(&id);
+                    } else {
+                        engine.acknowledge_warning(&id);
+                    }
                     if self.mode == IslandMode::Drawer { self.close_drawer_detail(main_w); }
                     else { self.set_mode(IslandMode::Archipelago, main_w); }
                 }
+            }
+            ClickTarget::JumpQuotaApp(id, epoch) => {
+                let Some(item) = engine.get(&id).filter(|item| item.epoch == epoch)
+                    .or_else(|| self.activity_detail().filter(|item| item.id == id && item.epoch == epoch))
+                else { return };
+                let NoticePayload::Quota(notice) = &item.payload else { return };
+                let is_reset = notice.is_reset;
+                if hub.jump_to_agent(&notice.agent_id) {
+                    if is_reset {
+                        engine.remove_ended(&id);
+                    } else {
+                        engine.acknowledge_warning(&id);
+                    }
+                    self.side_focus = None;
+                    self.drawer_detail = None;
+                    self.set_mode(IslandMode::Archipelago, main_w);
+                }
+            }
+            ClickTarget::OpenQuotaNotice(id, epoch, account_key) => {
+                if let Some(kind) = engine.get(&id).filter(|item| item.epoch == epoch).map(|item| item.kind) {
+                    if kind == ActivityKind::QuotaReset {
+                        engine.remove(&id);
+                    } else {
+                        engine.acknowledge_warning(&id);
+                    }
+                }
+                self.side_focus = None;
+                self.drawer_detail = None;
+                self.select_tab(3);
+                self.board_rankings = false;
+                self.board_statistics = false;
+                self.board_detail_scroll = 0.0;
+                let cards = crate::account_quota_view::cards(store, quota);
+                if let Some(card) = cards.iter().find(|card| card.key() == account_key) {
+                    self.board_account_height = crate::account_quota_view::detail_height(card).min(490.0);
+                    self.board_account = Some(account_key);
+                } else {
+                    self.board_account = None;
+                }
+                self.set_mode(IslandMode::Workspace, main_w);
             }
             ClickTarget::AckWarning(id) => {
                 engine.acknowledge_warning(&id);
@@ -2301,6 +2348,7 @@ impl IslandView {
             }
             NoticePayload::Messages(messages) => crate::messenger::consume(messages),
             NoticePayload::Mail(mail) => sources.consume_mail(mail),
+            NoticePayload::Quota(quota) if quota.is_reset => {}
             _ => return,
         }
         if engine.get(&item.id).is_some_and(|live| live.epoch == item.epoch) { engine.remove(&item.id); }

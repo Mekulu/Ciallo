@@ -768,6 +768,12 @@ pub struct AppConfig {
     pub qq_notifications: bool,
     #[serde(default)]
     pub wechat_notifications: bool,
+    #[serde(default = "default_true")]
+    pub quota_low_notify: bool,
+    #[serde(default = "default_quota_low_threshold")]
+    pub quota_low_threshold: u32,
+    #[serde(default = "default_true")]
+    pub quota_reset_notify: bool,
 
     // 任务栏胶囊配置
     #[serde(default = "default_true")]
@@ -1174,6 +1180,9 @@ fn default_true() -> bool {
 }
 fn default_hold() -> u32 {
     8
+}
+fn default_quota_low_threshold() -> u32 {
+    20
 }
 fn default_lang() -> String {
     "zh".into()
@@ -1777,6 +1786,9 @@ impl Default for AppConfig {
             track_file_operations: true,
             qq_notifications: false,
             wechat_notifications: false,
+            quota_low_notify: true,
+            quota_low_threshold: default_quota_low_threshold(),
+            quota_reset_notify: true,
             tasklet_enabled: true,
             tasklet_width: default_tasklet_width(),
             tasklet_min_width: default_tasklet_min_width(),

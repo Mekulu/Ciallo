@@ -1,7 +1,7 @@
 mod transfers;
 use crate::activity_engine::ActivityTone;
 use crate::activity_engine::{
-    ActivityEngine, ActivityItem, ActivityKind, AgentReceipt, NoticePayload, Presentation, Priority, RunPhase, SideSlot, TodoDueEntry,
+    ActivityEngine, ActivityItem, ActivityKind, AgentReceipt, NoticePayload, Presentation, Priority, QuotaNotice, RunPhase, SideSlot, TodoDueEntry,
 };
 use crate::agent_hub::{AgentHub, SessionPhase};
 #[cfg(test)]
@@ -10,6 +10,7 @@ use crate::config::AppConfig;
 use crate::download_store::DownloadStore;
 use crate::hw_sensors::HardwareSnapshot;
 use crate::live_sources::{DeviceEntry, LiveSources};
+use crate::quota_data::{QuotaStore, QuotaWindow};
 use crate::sysmon::SystemMonitor;
 use crate::todo::{self, TodoList, TodoPriority};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,15 @@ struct PrevDevice {
     connected: Option<bool>,
     charging: Option<bool>,
     low: u8,
+}
+
+#[derive(Clone, Debug)]
+struct PrevQuotaWindow {
+    remaining: Option<f32>,
+    min_remaining: f32,
+    resets_at: Option<f64>,
+    awaiting_reset: bool,
+    low_tier: u8, // 0=normal, 1=low (<=threshold), 2=critical (<=5% or exhausted)
 }
 
 /// 真实事件源接入桥接器：
@@ -45,6 +55,8 @@ pub struct ActivitySourcesBridge {
     todo_list_revision: Option<u64>,
     timers: [TimerActivity; 2],
     transfers: transfers::Transfers,
+    prev_quota_windows: HashMap<String, PrevQuotaWindow>,
+    quota_reset_fg: HashMap<String, (u64, Option<isize>, Instant)>,
 }
 
 #[derive(Default)]
@@ -85,6 +97,8 @@ impl ActivitySourcesBridge {
             todo_list_revision: None,
             timers: Default::default(),
             transfers: Default::default(),
+            prev_quota_windows: HashMap::new(),
+            quota_reset_fg: HashMap::new(),
         }
     }
 
@@ -750,6 +764,248 @@ impl ActivitySourcesBridge {
             else if let Some(mut old) = engine.get(&id).cloned() { old.unavailable = true; engine.upsert(old); }
         }
     }
+
+    /// 同步 Agent 额度过低 / 用尽与额度重置提醒（严格首帧基线，滞回防抖，按账号聚合避免刷屏）
+    pub fn sync_quota(&mut self, quota: &QuotaStore, cfg: &AppConfig, hub: &AgentHub, engine: &mut ActivityEngine) {
+        let plugin_on = cfg.plugins.get("codex-quota").is_some_and(|plugin| plugin.on);
+        if !plugin_on {
+            self.prev_quota_windows.clear();
+            self.quota_reset_fg.clear();
+            let stale: Vec<_> = engine.items.iter()
+                .filter(|item| matches!(item.kind, ActivityKind::QuotaLow | ActivityKind::QuotaReset))
+                .map(|item| item.id.clone()).collect();
+            for id in stale { engine.remove_ended(&id); }
+            return;
+        }
+        if !cfg.quota_low_notify {
+            let stale: Vec<_> = engine.items.iter()
+                .filter(|item| item.kind == ActivityKind::QuotaLow)
+                .map(|item| item.id.clone()).collect();
+            for id in stale { engine.remove_ended(&id); }
+        }
+        if !cfg.quota_reset_notify {
+            self.quota_reset_fg.clear();
+            let stale: Vec<_> = engine.items.iter()
+                .filter(|item| item.kind == ActivityKind::QuotaReset)
+                .map(|item| item.id.clone()).collect();
+            for id in stale { engine.remove_ended(&id); }
+        }
+        if quota.agents.is_empty() {
+            self.reconcile_quota_reset_foreground(engine, Instant::now(), |agent| hub.foreground_for_agent(agent));
+            return;
+        }
+
+        let threshold = (cfg.quota_low_threshold.clamp(5, 50) as f32) / 100.0;
+        let mut live_accounts: HashSet<String> = HashSet::new();
+        let mut live_win_keys: HashSet<String> = HashSet::new();
+
+        for agent in &quota.agents {
+            for account in &agent.accounts {
+                let account_key = if account.current {
+                    format!("{}:local", agent.id)
+                } else {
+                    format!("{}:tracked:{}", agent.id, account.switch_id.as_deref().unwrap_or(&account.id))
+                };
+                live_accounts.insert(account_key.clone());
+                let low_id = format!("quota:low:{account_key}");
+                let reset_id = format!("quota:reset:{account_key}");
+
+                let mut reset_windows: Vec<(String, f32, String)> = Vec::new();
+                // (tier, remaining, window_label, reset_text, newly_escalated)
+                let mut low_candidates: Vec<(u8, f32, String, String, bool)> = Vec::new();
+                let mut consumed_since_last_sample = false;
+
+                for window in &account.windows {
+                    if window.remaining.is_none() && window.resets_at.is_none() && window.reset_text != "等待重置" {
+                        continue;
+                    }
+                    let win_label = quota_window_label(window);
+                    let win_key = format!("{account_key}|{}|{}", window.group.as_deref().unwrap_or(""), window.label);
+                    live_win_keys.insert(win_key.clone());
+
+                    let Some(rem) = window.remaining else {
+                        if let Some(state) = self.prev_quota_windows.get_mut(&win_key) {
+                            if window.reset_text == "等待重置" || window.resets_at.is_some() {
+                                state.awaiting_reset = true;
+                                state.remaining = None;
+                            }
+                        }
+                        continue;
+                    };
+
+                    if let Some(mut state) = self.prev_quota_windows.get(&win_key).cloned() {
+                        let used_before = state.min_remaining < 0.98;
+                        let reset_time_advanced = match (state.resets_at, window.resets_at) {
+                            (Some(old), Some(new)) => new > old + 60.0,
+                            _ => false,
+                        };
+                        let jumped_up = state.remaining.is_some_and(|old| rem >= old + 0.15)
+                            || (state.awaiting_reset && rem >= state.min_remaining + 0.05);
+                        let recovered_high = rem >= 0.95;
+                        let did_reset = used_before
+                            && ((reset_time_advanced && (recovered_high || jumped_up))
+                                || (state.awaiting_reset && (recovered_high || jumped_up))
+                                || (state.remaining.is_some_and(|old| old <= 0.80) && rem >= 0.98));
+
+                        if did_reset {
+                            state.min_remaining = rem;
+                            state.awaiting_reset = false;
+                            state.low_tier = quota_low_tier(rem, threshold, 0);
+                            reset_windows.push((win_label, rem, window.reset_text.clone()));
+                        } else {
+                            if state.remaining.is_some_and(|old| rem + 0.005 < old) {
+                                consumed_since_last_sample = true;
+                            }
+                            state.min_remaining = state.min_remaining.min(rem);
+                            state.awaiting_reset = false;
+                            let new_tier = quota_low_tier(rem, threshold, state.low_tier);
+                            let newly_escalated = new_tier > state.low_tier;
+                            state.low_tier = new_tier;
+                            if new_tier > 0 {
+                                low_candidates.push((new_tier, rem, win_label, window.reset_text.clone(), newly_escalated));
+                            }
+                        }
+                        state.remaining = Some(rem);
+                        if window.resets_at.is_some() {
+                            state.resets_at = window.resets_at;
+                        }
+                        self.prev_quota_windows.insert(win_key, state);
+                    } else {
+                        // 首次观测仅登记基线，不触发重置通知，也不对历史已有低额度弹横幅
+                        let low_tier = quota_low_tier(rem, threshold, 0);
+                        self.prev_quota_windows.insert(win_key, PrevQuotaWindow {
+                            remaining: Some(rem),
+                            min_remaining: rem,
+                            resets_at: window.resets_at,
+                            awaiting_reset: false,
+                            low_tier,
+                        });
+                    }
+                }
+
+                // 1. 额度过低 / 即将用尽 / 已用尽通知
+                if !cfg.quota_low_notify || low_candidates.is_empty() {
+                    engine.remove_ended(&low_id);
+                } else {
+                    low_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+                    let any_escalated = low_candidates.iter().any(|c| c.4);
+                    let (tier, rem, _, reset_text, _) = &low_candidates[0];
+                    let labels: Vec<&str> = low_candidates.iter().map(|c| c.2.as_str()).collect();
+                    let window_summary = join_quota_labels(&labels);
+                    let pct = (*rem * 100.0).round() as u32;
+                    let exhausted = pct == 0;
+                    let severe = *tier >= 2;
+                    let summary = if exhausted { "已用尽".into() } else { format!("{pct}%") };
+                    let status_word = if exhausted { "额度已用尽" } else if severe { "额度即将用尽" } else { "额度过低" };
+                    let details = if !reset_text.is_empty() && reset_text != "等待读取最新额度" {
+                        format!("{window_summary} · {reset_text}")
+                    } else {
+                        format!("{window_summary} · {status_word}")
+                    };
+                    let accent = if severe { ActivityTone::Error.marker() } else { ActivityTone::Warning.marker() };
+                    let payload = NoticePayload::Quota(QuotaNotice {
+                        agent_id: agent.id.clone(),
+                        agent_name: agent.name.clone(),
+                        account_key: account_key.clone(),
+                        account_label: account.label.clone(),
+                        window_label: window_summary,
+                        remaining: Some(*rem),
+                        reset_text: reset_text.clone(),
+                        is_reset: false,
+                    });
+
+                    if any_escalated {
+                        engine.remove_ended(&reset_id);
+                        let mut item = new_notice(
+                            engine, &low_id, ActivityKind::QuotaLow, Priority::P1, Presentation::Pending,
+                            agent.name.clone(), summary, details, accent, Some(*rem), 3.5,
+                        );
+                        item.payload = payload;
+                        engine.upsert(item);
+                    } else if let Some(mut existing) = engine.get(&low_id).cloned() {
+                        existing.title = agent.name.clone();
+                        existing.summary = summary;
+                        existing.details = details;
+                        existing.accent = accent;
+                        existing.progress = Some(*rem);
+                        existing.payload = payload;
+                        existing.unavailable = false;
+                        engine.upsert(existing);
+                    }
+                }
+
+                // 2. 额度重置通知
+                if cfg.quota_reset_notify && !reset_windows.is_empty() {
+                    let labels: Vec<&str> = reset_windows.iter().map(|w| w.0.as_str()).collect();
+                    let window_summary = join_quota_labels(&labels);
+                    let rem = reset_windows[0].1;
+                    let reset_text = reset_windows[0].2.clone();
+                    let details = format!("{window_summary} 额度已重置");
+                    let mut item = new_notice(
+                        engine, &reset_id, ActivityKind::QuotaReset, Priority::P2, Presentation::Pending,
+                        agent.name.clone(), "已重置".into(), details, ActivityTone::Charging.marker(), Some(rem), 3.5,
+                    );
+                    item.payload = NoticePayload::Quota(QuotaNotice {
+                        agent_id: agent.id.clone(),
+                        agent_name: agent.name.clone(),
+                        account_key: account_key.clone(),
+                        account_label: account.label.clone(),
+                        window_label: window_summary,
+                        remaining: Some(rem),
+                        reset_text,
+                        is_reset: true,
+                    });
+                    engine.upsert(item);
+                } else if consumed_since_last_sample && engine.get(&reset_id).is_some() {
+                    // 新周期已产生真实消耗，自动消除旧的「已重置」通知
+                    engine.remove_ended(&reset_id);
+                }
+            }
+        }
+
+        // 清理已移除账号的旧记录和孤儿通知
+        self.prev_quota_windows.retain(|k, _| live_win_keys.contains(k));
+        let stale: Vec<_> = engine.items.iter().filter(|item| {
+            let key = item.id.strip_prefix("quota:low:").or_else(|| item.id.strip_prefix("quota:reset:"));
+            key.is_some_and(|k| !live_accounts.contains(k))
+        }).map(|item| item.id.clone()).collect();
+        for id in stale { engine.remove_ended(&id); }
+
+        // 复用 AgentHub 前台窗口监听：用户切回或停留在对应 Agent 应用窗口后自动消除重置通知
+        self.reconcile_quota_reset_foreground(engine, Instant::now(), |agent| hub.foreground_for_agent(agent));
+    }
+
+    fn reconcile_quota_reset_foreground(
+        &mut self,
+        engine: &mut ActivityEngine,
+        now: Instant,
+        mut fg_for_agent: impl FnMut(&str) -> Option<(isize, bool)>,
+    ) {
+        let resets: Vec<(String, u64, String)> = engine.items.iter().filter_map(|item| {
+            if item.kind != ActivityKind::QuotaReset { return None; }
+            let NoticePayload::Quota(q) = &item.payload else { return None; };
+            Some((item.id.clone(), item.epoch, q.agent_id.clone()))
+        }).collect();
+        let live: HashSet<&str> = resets.iter().map(|(id, _, _)| id.as_str()).collect();
+        self.quota_reset_fg.retain(|id, _| live.contains(id.as_str()));
+
+        for (id, epoch, agent_id) in resets {
+            let fg = fg_for_agent(&agent_id);
+            let fg_hwnd = fg.map(|(h, _)| h);
+            let matched = fg.is_some_and(|(_, m)| m);
+            let entry = self.quota_reset_fg.entry(id.clone()).or_insert((epoch, fg_hwnd, now));
+            if entry.0 != epoch {
+                *entry = (epoch, fg_hwnd, now);
+            }
+            let switched_to_agent = matched && entry.1 != fg_hwnd;
+            let stayed_in_agent_due = matched && entry.1 == fg_hwnd
+                && now.saturating_duration_since(entry.2).as_secs() >= 5;
+            if switched_to_agent || stayed_in_agent_due {
+                self.quota_reset_fg.remove(&id);
+                engine.remove_ended(&id);
+            }
+        }
+    }
 }
 
 pub(crate) fn sync_agent_results(results: Vec<AgentReceipt>, engine: &mut ActivityEngine) {
@@ -800,6 +1056,43 @@ fn device_low_tier(pct: u32, charging: Option<bool>, previous: u8) -> u8 {
         (6..=10, _) => 2,
         (11..=20, _) => 1,
         _ => 0,
+    }
+}
+
+fn quota_low_tier(remaining: f32, threshold: f32, previous: u8) -> u8 {
+    let critical = 0.05_f32.min(threshold);
+    if remaining <= critical + 0.001 {
+        2
+    } else if remaining <= threshold + 0.001 {
+        1
+    } else if previous > 0 && remaining <= threshold + 0.03 {
+        previous.min(1)
+    } else {
+        0
+    }
+}
+
+fn quota_window_label(window: &QuotaWindow) -> String {
+    let group = window.group.as_deref()
+        .map(crate::quota_data::compact_model_group)
+        .filter(|s| !s.is_empty());
+    let label = window.label.trim();
+    match (group, label.is_empty()) {
+        (Some(g), false) => format!("{g} · {label}"),
+        (Some(g), true) => g.to_owned(),
+        (None, false) => label.to_owned(),
+        (None, true) if window.is_5h => "5 小时".into(),
+        (None, true) if window.is_week => "每周".into(),
+        (None, true) => "额度".into(),
+    }
+}
+
+fn join_quota_labels(labels: &[&str]) -> String {
+    match labels {
+        [] => "额度".into(),
+        [one] => (*one).to_owned(),
+        [a, b] => format!("{a}、{b}"),
+        [first, rest @ ..] => format!("{first} 等 {} 项", rest.len() + 1),
     }
 }
 
@@ -1295,5 +1588,198 @@ mod tests {
         assert!(!result.hidden_manual);
         bridge.sync_agent_and_downloads(&hub, &Default::default(), &store, &mut engine, 7.0, false);
         assert!(engine.get("activity:downloads").is_none());
+    }
+
+    fn quota_sample(agent_id: &str, name: &str, windows: Vec<QuotaWindow>) -> QuotaStore {
+        let mut store = QuotaStore::new(None);
+        store.agents = vec![crate::quota_data::AgentQuotaRecord {
+            id: agent_id.into(),
+            name: name.into(),
+            color: colors::BLUE,
+            glyph_idx: 0,
+            primary_account: "user@example.com".into(),
+            primary_plan: "Pro".into(),
+            wk: None,
+            h5: None,
+            accounts: vec![crate::quota_data::AgentAccountQuota {
+                id: "acc-1".into(),
+                current: false,
+                sample: "刚刚更新".into(),
+                cached: false,
+                label: "user@example.com".into(),
+                usage_key: None,
+                switch_id: None,
+                plan: "Pro".into(),
+                windows,
+            }],
+            today_usd: 0.0,
+            today_unpriced: 0,
+            today_tokens: 0,
+            month_usd: 0.0,
+            month_unpriced: 0,
+            month_tokens: 0,
+            has_usage_data: false,
+        }];
+        store
+    }
+
+    fn quota_win(group: Option<&str>, label: &str, remaining: Option<f32>, resets_at: Option<f64>, reset_text: &str) -> QuotaWindow {
+        QuotaWindow {
+            label: label.into(),
+            group: group.map(str::to_owned),
+            balance: None,
+            remaining,
+            reset_text: reset_text.into(),
+            resets_at,
+            window_minutes: Some(300.0),
+            is_week: label.contains("周"),
+            is_5h: label.contains("5"),
+        }
+    }
+
+    #[test]
+    fn quota_low_and_reset_alerts_respect_baseline_hysteresis_and_reset_paths() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let hub = AgentHub::new(0);
+        let mut cfg = AppConfig::default();
+        cfg.quota_low_notify = true;
+        cfg.quota_low_threshold = 20;
+        cfg.quota_reset_notify = true;
+
+        let low_id = "quota:low:agy:tracked:acc-1";
+        let reset_id = "quota:reset:agy:tracked:acc-1";
+
+        // 1. 首帧基线：满额与历史低额均不误弹通知
+        let q1 = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", Some(0.60), Some(10_000.0), "2 小时后重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(1.0), Some(10_000.0), "5 小时后重置"),
+        ]);
+        bridge.sync_quota(&q1, &cfg, &hub, &mut engine);
+        assert!(engine.get(low_id).is_none());
+        assert!(engine.get(reset_id).is_none());
+
+        // 未曾消耗过的窗口即使 resets_at 滚动也不误报重置
+        let q_unused_roll = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", Some(0.60), Some(10_000.0), "2 小时后重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(1.0), Some(28_000.0), "5 小时后重置"),
+        ]);
+        bridge.sync_quota(&q_unused_roll, &cfg, &hub, &mut engine);
+        assert!(engine.get(reset_id).is_none());
+
+        // 2. 跌破 20% 阈值触发橙色 QuotaLow
+        let q_low = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", Some(0.18), Some(10_000.0), "40 分钟后重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(0.85), Some(28_000.0), "4 小时后重置"),
+        ]);
+        bridge.sync_quota(&q_low, &cfg, &hub, &mut engine);
+        let item = engine.get(low_id).expect("low quota notice should exist");
+        assert_eq!(item.kind, ActivityKind::QuotaLow);
+        assert_eq!(item.priority, Priority::P1);
+        assert_eq!(item.summary, "18%");
+        assert_eq!(item.accent, ActivityTone::Warning.marker());
+        let first_epoch = item.epoch;
+
+        // 滞回区间内小幅波动到 21% 不清除、不重复发新 epoch
+        let q_hyst = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", Some(0.21), Some(10_000.0), "35 分钟后重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(0.85), Some(28_000.0), "4 小时后重置"),
+        ]);
+        bridge.sync_quota(&q_hyst, &cfg, &hub, &mut engine);
+        assert_eq!(engine.get(low_id).unwrap().epoch, first_epoch);
+
+        // 进一步跌破 5% 升级为红色极低告警（新 epoch）
+        let q_crit = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", Some(0.04), Some(10_000.0), "10 分钟后重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(0.85), Some(28_000.0), "4 小时后重置"),
+        ]);
+        bridge.sync_quota(&q_crit, &cfg, &hub, &mut engine);
+        let crit = engine.get(low_id).unwrap();
+        assert_ne!(crit.epoch, first_epoch);
+        assert_eq!(crit.accent, ActivityTone::Error.marker());
+        assert_eq!(crit.summary, "4%");
+
+        // 3. 经过「等待重置」且另一窗口 resets_at 推进，双窗口同时重置合并为单条 QuotaReset，且清除 QuotaLow
+        let q_wait = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", None, Some(10_000.0), "等待重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(0.70), Some(28_000.0), "3 小时后重置"),
+        ]);
+        bridge.sync_quota(&q_wait, &cfg, &hub, &mut engine);
+        let q_reset = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", Some(1.0), Some(28_000.0), "5 小时后重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(1.0), Some(46_000.0), "5 小时后重置"),
+        ]);
+        bridge.sync_quota(&q_reset, &cfg, &hub, &mut engine);
+        assert!(engine.get(low_id).is_none());
+        let reset = engine.get(reset_id).expect("reset notice should exist");
+        assert_eq!(reset.kind, ActivityKind::QuotaReset);
+        assert_eq!(reset.summary, "已重置");
+        assert_eq!(reset.accent, ActivityTone::Charging.marker());
+        assert!(reset.details.contains("Gemini · 5 小时"));
+        assert!(reset.details.contains("Claude / GPT · 5 小时"));
+
+        // 4. 新周期开始消耗时自动消除旧的重置通知
+        let q_consumed = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", Some(0.95), Some(28_000.0), "4 小时后重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(1.0), Some(46_000.0), "5 小时后重置"),
+        ]);
+        bridge.sync_quota(&q_consumed, &cfg, &hub, &mut engine);
+        assert!(engine.get(reset_id).is_none());
+
+        // 5. 关闭开关时自动移除已有通知
+        let q_reset2 = quota_sample("agy", "Antigravity", vec![
+            quota_win(Some("Gemini Models"), "5 小时", Some(1.0), Some(50_000.0), "5 小时后重置"),
+            quota_win(Some("Claude and GPT models"), "5 小时", Some(1.0), Some(46_000.0), "5 小时后重置"),
+        ]);
+        bridge.sync_quota(&q_reset2, &cfg, &hub, &mut engine);
+        assert!(engine.get(reset_id).is_some());
+        cfg.quota_reset_notify = false;
+        bridge.sync_quota(&q_reset2, &cfg, &hub, &mut engine);
+        assert!(engine.get(reset_id).is_none());
+    }
+
+    #[test]
+    fn quota_reset_dismisses_when_opening_agent_app_or_after_staying_in_app() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let make_reset = |engine: &mut ActivityEngine| {
+            let mut item = new_notice(
+                engine, "quota:reset:codex:local", ActivityKind::QuotaReset, Priority::P2, Presentation::Pending,
+                "Codex".into(), "已重置".into(), "5 小时 额度已重置".into(), ActivityTone::Charging.marker(), Some(1.0), 3.5,
+            );
+            item.payload = NoticePayload::Quota(QuotaNotice {
+                agent_id: "codex".into(),
+                agent_name: "Codex".into(),
+                account_key: "codex:local".into(),
+                account_label: "dev@example.com".into(),
+                window_label: "5 小时".into(),
+                remaining: Some(1.0),
+                reset_text: "5 小时后重置".into(),
+                is_reset: true,
+            });
+            engine.upsert(item);
+        };
+
+        // 场景 A：原本在其他窗口，切换到 Codex 后立即消除重置通知
+        make_reset(&mut engine);
+        let t0 = Instant::now();
+        bridge.reconcile_quota_reset_foreground(&mut engine, t0, |_| Some((100, false)));
+        assert!(engine.get("quota:reset:codex:local").is_some());
+        // 切到无关窗口不消除
+        bridge.reconcile_quota_reset_foreground(&mut engine, t0 + std::time::Duration::from_secs(1), |_| Some((101, false)));
+        assert!(engine.get("quota:reset:codex:local").is_some());
+        // 切到 Codex 前台立即消除
+        bridge.reconcile_quota_reset_foreground(&mut engine, t0 + std::time::Duration::from_secs(2), |_| Some((200, true)));
+        assert!(engine.get("quota:reset:codex:local").is_none());
+
+        // 场景 B：弹出时人本来就在 Codex 窗口里，先保留 5 秒预览宽限，满 5 秒后自动消除
+        make_reset(&mut engine);
+        let t1 = Instant::now();
+        bridge.reconcile_quota_reset_foreground(&mut engine, t1, |_| Some((200, true)));
+        assert!(engine.get("quota:reset:codex:local").is_some());
+        bridge.reconcile_quota_reset_foreground(&mut engine, t1 + std::time::Duration::from_secs(4), |_| Some((200, true)));
+        assert!(engine.get("quota:reset:codex:local").is_some());
+        bridge.reconcile_quota_reset_foreground(&mut engine, t1 + std::time::Duration::from_secs(5), |_| Some((200, true)));
+        assert!(engine.get("quota:reset:codex:local").is_none());
     }
 }

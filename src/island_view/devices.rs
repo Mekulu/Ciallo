@@ -8,7 +8,8 @@ pub(super) const DEVICE_ROW_H: f32 = 38.0;
 
 pub(super) fn on_notification_shell(kind: ActivityKind) -> bool {
     matches!(kind, ActivityKind::DeviceBrief | ActivityKind::DeviceCharging | ActivityKind::DeviceLow
-        | ActivityKind::SystemPower | ActivityKind::LowBattery)
+        | ActivityKind::SystemPower | ActivityKind::LowBattery
+        | ActivityKind::QuotaLow | ActivityKind::QuotaReset)
 }
 
 #[derive(Clone, Copy)]

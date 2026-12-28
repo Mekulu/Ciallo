@@ -450,6 +450,9 @@ pub enum SettingsAction {
     ToggleDownloads,
     ToggleFileOperations,
     ToggleNotificationPrivacy,
+    ToggleQuotaLowNotify,
+    SetQuotaLowThreshold(u32),
+    ToggleQuotaResetNotify,
     AuthorizeQq,
     NotificationSettings(bool),
     OpenMessenger(&'static str, Option<String>),
@@ -1448,6 +1451,22 @@ impl SettingsPanel {
             SettingsAction::ToggleNotificationPrivacy => {
                 store.cfg.detailed = !store.cfg.detailed;
                 self.nudge_switch("alerts.privacy", !store.cfg.detailed);
+                store.save();
+            }
+            SettingsAction::ToggleQuotaLowNotify => {
+                store.cfg.quota_low_notify = !store.cfg.quota_low_notify;
+                self.nudge_switch("alerts.quota_low", store.cfg.quota_low_notify);
+                store.save();
+            }
+            SettingsAction::SetQuotaLowThreshold(pct) => {
+                store.cfg.quota_low_threshold = pct;
+                let idx = [10, 20, 30].iter().position(|v| *v == pct).unwrap_or(1);
+                self.nudge_seg("quota_low_threshold", idx);
+                store.save();
+            }
+            SettingsAction::ToggleQuotaResetNotify => {
+                store.cfg.quota_reset_notify = !store.cfg.quota_reset_notify;
+                self.nudge_switch("alerts.quota_reset", store.cfg.quota_reset_notify);
                 store.save();
             }
             SettingsAction::AuthorizeQq => crate::messenger::authorize(),
@@ -3352,6 +3371,44 @@ impl SettingsPanel {
         self.draw_switch_row(canvas, assets, x, y + 54.0, w, "文件操作", "跟踪资源管理器的复制、移动和删除", "alerts.files",
             store.cfg.track_file_operations, SettingsAction::ToggleFileOperations, false);
         y += 124.0;
+
+        draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "Agent 额度通知");
+        y += 23.0;
+        theme::draw_surface(canvas, Rect::from_xywh(x, y, w, 152.0), 20.0, SurfaceRole::GroupCard);
+        self.draw_switch_row(
+            canvas, assets, x, y, w,
+            "额度过低提醒", "低于阈值或即将用尽时在灵动岛提醒",
+            "alerts.quota_low", store.cfg.quota_low_notify, SettingsAction::ToggleQuotaLowNotify, false,
+        );
+        y += 54.0;
+        let mut sep = Paint::default();
+        sep.set_color(theme::divider());
+        canvas.draw_line((x + 14.0, y), (x + w - 14.0, y), &sep);
+        let thresholds = [10u32, 20, 30];
+        let thr_sel = thresholds.iter().position(|v| *v == store.cfg.quota_low_threshold).unwrap_or(1);
+        let thr_seg = Rect::from_xywh(x + w - 170.0, y + 7.5, 156.0, 29.0);
+        let low_on = store.cfg.quota_low_notify;
+        fonts.draw_text_centered_y(
+            canvas, "低额度提醒阈值", x + 14.0, thr_seg.center_y(), w - 196.0,
+            &design_ctx.text(TextScale::Heading, TextInk::Role(if low_on { TextRole::Primary } else { TextRole::Tertiary })),
+        );
+        let thr_hovered = low_on.then(|| thresholds.iter().position(|v| self.hovered == Some(SettingsAction::SetQuotaLowThreshold(*v)))).flatten();
+        if !low_on { canvas.save_layer_alpha_f(Some(thr_seg.with_outset((4.0, 4.0))), 0.45); }
+        let thr_rects = self.draw_seg_control(canvas, assets, "quota_low_threshold", thr_seg, &["10%", "20%", "30%"], thr_sel, thr_hovered);
+        if !low_on { canvas.restore(); }
+        if low_on {
+            for (idx, rect) in thr_rects.into_iter().enumerate() {
+                self.push_viewport_btn(rect, SettingsAction::SetQuotaLowThreshold(thresholds[idx]));
+            }
+        }
+        y += 44.0;
+        self.draw_switch_row(
+            canvas, assets, x, y, w,
+            "额度重置提醒", "周期额度刷新恢复时在灵动岛提醒",
+            "alerts.quota_reset", store.cfg.quota_reset_notify, SettingsAction::ToggleQuotaResetNotify, true,
+        );
+        y += 54.0 + 16.0;
+
         draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "QQ 与微信通知");
         y += 23.0;
         let error_height = if notices.error.is_empty() { 0.0 } else { 36.0 };

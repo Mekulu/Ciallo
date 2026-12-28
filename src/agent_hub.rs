@@ -193,6 +193,7 @@ struct Inner {
     question_cursor: BTreeMap<String, u64>,
     seen_agents: BTreeMap<String, u64>,
     last_fg_key: Option<(isize, String)>,
+    last_fg_snapshot: Option<(isize, u32, String)>,
     last_user_fg: Option<isize>,
     result_timers: BTreeMap<String, (u64, Option<Instant>)>,
     last_fg_poll: Option<Instant>,
@@ -230,6 +231,7 @@ impl AgentHub {
                 question_cursor: BTreeMap::new(),
                 seen_agents: BTreeMap::new(),
                 last_fg_key: None,
+                last_fg_snapshot: None,
                 last_user_fg: None,
                 result_timers: BTreeMap::new(),
                 last_fg_poll: None,
@@ -1120,6 +1122,7 @@ impl AgentHub {
         if st.last_fg_poll.is_some_and(|at| now.duration_since(at).as_millis() < 200) { return; }
         st.last_fg_poll = Some(now);
         let Some((fg_hwnd, fg_pid, fg_exe, fg_title)) = jump_native::foreground_info() else { return; };
+        st.last_fg_snapshot = Some((fg_hwnd, fg_pid, fg_exe.clone()));
         if fg_pid != std::process::id() {
             st.last_user_fg = Some(fg_hwnd);
         }
@@ -1205,6 +1208,45 @@ impl AgentHub {
 
     pub fn jump_to_result(&self, session_id: &str, epoch: u64) -> bool {
         self.jump_to_session_at(session_id, SessionLookup::Result(epoch))
+    }
+
+    /// 复用现有 Agent 会话进程链与桌面窗口匹配逻辑，跳转到指定 Agent 应用（未运行时兜底拉起）
+    pub fn jump_to_agent(&self, agent: &str) -> bool {
+        let candidates: Vec<(ProcessChain, Vec<String>)> = {
+            let st = self.inner.lock().unwrap();
+            let mut sessions: Vec<_> = st.sessions.values()
+                .filter(|s| s.agent == agent)
+                .collect();
+            sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            sessions.into_iter().map(|s| {
+                let hints = (!s.project.is_empty()).then(|| s.project.clone()).into_iter().collect();
+                (s.chain.clone(), hints)
+            }).collect()
+        };
+        for (chain, hints) in &candidates {
+            if !chain.is_empty() && jump_native::jump_to_session(chain, hints, agent, jump_native::SessionWindow::BestEffort) {
+                return true;
+            }
+        }
+        let empty = Vec::new();
+        if jump_native::jump_to_session(&empty, &[], agent, jump_native::SessionWindow::BestEffort) {
+            return true;
+        }
+        jump_native::launch_agent_app(agent)
+    }
+
+    /// 复用 AgentHub 200ms 前台采样与会话进程链，返回 `(fg_hwnd, matches_agent)`
+    pub fn foreground_for_agent(&self, agent: &str) -> Option<(isize, bool)> {
+        let st = self.inner.lock().unwrap();
+        let (fg_hwnd, fg_pid, fg_exe) = st.last_fg_snapshot.as_ref()?;
+        if !jump_native::foreground_is_usable(*fg_hwnd) {
+            return Some((*fg_hwnd, false));
+        }
+        let matched = st.sessions.values()
+            .filter(|s| s.agent == agent)
+            .any(|s| jump_native::foreground_matches_session(*fg_pid, fg_exe, &s.chain, agent))
+            || jump_native::desktop_programs(agent).iter().any(|p| p.eq_ignore_ascii_case(fg_exe));
+        Some((*fg_hwnd, matched))
     }
 
     fn jump_to_session_at(&self, session_id: &str, lookup: SessionLookup) -> bool {

@@ -146,7 +146,10 @@ impl IslandView {
                 } else if matches!(item.kind, ActivityKind::QqNotice | ActivityKind::WeChatAttention) {
                     rows.push(MenuRow::click(if item.kind == ActivityKind::QqNotice { "打开 QQ" } else { "打开微信" }, C::OpenActivitySource));
                 }
-                if matches!(item.kind, ActivityKind::DiskLowSpace | ActivityKind::Network) && !item.acknowledged {
+                if let NoticePayload::Quota(quota) = &item.payload {
+                    rows.push(MenuRow::click("查看额度", C::OpenQuotaNotice(item.id.clone(), item.epoch, quota.account_key.clone())));
+                }
+                if matches!(item.kind, ActivityKind::DiskLowSpace | ActivityKind::Network | ActivityKind::QuotaLow | ActivityKind::QuotaReset) && !item.acknowledged {
                     rows.push(MenuRow::click("知道了", C::AckNotice(item.id.clone(), item.epoch)));
                 }
                 push_copy(&mut rows, "复制通知摘要", &item.summary);

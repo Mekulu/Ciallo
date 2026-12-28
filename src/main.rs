@@ -208,6 +208,7 @@ impl AppHost {
         sources.sync(&store.cfg, &sysmon, &live, &mut engine);
         sources.sync_timer(&live, &mut engine, &store.cfg, 0.0, None, None);
         sources.sync_agent_and_downloads(&hub, &quota.usage.receipt_rounds, &downloads, &mut engine, 0.0, false);
+        sources.sync_quota(&quota, &store.cfg, &hub, &mut engine);
         sources.sync_hardware_warnings(&hw_snap, &mut engine);
         sources.sync_todos(&mut engine, &store.cfg, &store.todos, todo::now_ms());
         let layout = engine.tick(0.0, false, false, false, false);
@@ -727,6 +728,7 @@ impl DualHost for AppHost {
         self.sources.transfer_policy(&self.store.cfg, busy || has_special_banner, suppressed);
         self.sources.sync_agent_and_downloads(&self.hub, &self.quota.usage.receipt_rounds, &self.downloads, &mut self.engine, dt,
             self.island.viewing(IslandMode::DownloadCard));
+        self.sources.sync_quota(&self.quota, &self.store.cfg, &self.hub, &mut self.engine);
         self.sources
             .sync_hardware_warnings(&self.hw_snap, &mut self.engine);
         self.sources.sync_feedback(&mut self.engine);

@@ -1,9 +1,8 @@
 use crate::design::{context::UiCtx as StyleContext, text::{TextInk, TextScale}};
 use crate::graphics::theme::{self, AccentRole, ButtonRole, SurfaceRole, TextRole};
 use super::*;
-use crate::activity_engine::TodoDueEntry;
+use crate::activity_engine::{AgentReceipt, QuotaNotice, TodoDueEntry};
 use crate::todo::{self as todo_data, Snooze, TodoPriority};
-use crate::activity_engine::AgentReceipt;
 use crate::messenger::{conversations, time_label, Avatar, Conversation, Message};
 use crate::assets::icons::icon_sampling;
 use crate::primitives::{draw_device_icon, draw_notice_icon};
@@ -151,6 +150,7 @@ impl IslandView {
             Some(CompactNotice::Activity(banner)) => match banner.kind {
                 ActivityKind::DeviceCharging | ActivityKind::SystemPower => (300.0, 72.0),
                 ActivityKind::DeviceBrief | ActivityKind::DeviceLow | ActivityKind::LowBattery
+                | ActivityKind::QuotaLow | ActivityKind::QuotaReset
                 | ActivityKind::Network => (width.max(300.0), 72.0),
                 ActivityKind::Volume | ActivityKind::Brightness | ActivityKind::CapsLock => (width.max(300.0), metrics::MAIN_ISLAND_H),
                 ActivityKind::TodoDue => (width.max(260.0), metrics::MAIN_ISLAND_H),
@@ -192,6 +192,10 @@ impl IslandView {
                 self.agent_icon(canvas, &row.agent, x + i as f32 * 14.0, y, size,
                     (i + 1 == count).then_some(crate::activity_engine::ActivityTone::display(accent)));
             }
+            return;
+        }
+        if let NoticePayload::Quota(quota) = payload {
+            self.draw_quota_logo(canvas, &quota.agent_id, x, y, size.min(18.0));
             return;
         }
         if let NoticePayload::Todos(rows) = payload {
@@ -333,6 +337,26 @@ impl IslandView {
                 fonts.draw_text_centered_y(canvas, status, x, cy + 9.0, width, &design_ctx.text(TextScale::Heading, TextInk::Color(foreground)));
                 self.device_preview_ring(canvas, rect.right - 39.0, cy, reading, connected);
             }
+            ActivityKind::QuotaLow | ActivityKind::QuotaReset => {
+                if let NoticePayload::Quota(quota) = &banner.payload {
+                    let (role, status) = quota_tone_and_status(quota, banner.accent);
+                    let tone = theme::accent(role);
+                    let foreground = theme::text(TextRole::Primary);
+                    let x = rect.left + 63.0;
+                    let width = rect.width() - 136.0;
+                    let heading = if quota.window_label.is_empty() {
+                        quota.agent_name.clone()
+                    } else {
+                        format!("{} · {}", quota.agent_name, quota.window_label)
+                    };
+                    self.draw_quota_logo(canvas, &quota.agent_id, rect.left + 34.0, cy, 32.0);
+                    fonts.draw_text_centered_y(canvas, &heading, x, cy - 10.0, width,
+                        &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
+                    fonts.draw_text_centered_y(canvas, status, x, cy + 9.0, width,
+                        &design_ctx.text(TextScale::Heading, TextInk::Color(foreground)));
+                    self.quota_preview_ring(canvas, rect.right - 39.0, cy, quota.remaining, tone, quota.is_reset);
+                }
+            }
             ActivityKind::Network => {
                 let tone = if crate::activity_engine::signals_charging(banner.accent) { theme::accent(AccentRole::Green) } else { theme::accent(AccentRole::Orange) };
                 let icon = if banner.summary.starts_with("有线") { "wired" } else if banner.summary == "网络已断开" { "wifi-off" } else { "wifi" };
@@ -348,6 +372,28 @@ impl IslandView {
             }
             _ => self.rich_preview(canvas, rect, banner, detailed),
         }
+    }
+
+    fn quota_preview_ring(&self, canvas: &Canvas, x: f32, y: f32, value: Option<f32>, color: Color, glow: bool) {
+        let digit = theme::text(TextRole::Primary);
+        let color = theme::status_icon(color);
+        if let Some(fraction) = value.filter(|&v| glow && v > 0.0) {
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true).set_color(colors::with_alpha(color, 0.42))
+                .set_style(skia_safe::paint::Style::Stroke).set_stroke_width(3.8).set_stroke_cap(skia_safe::paint::Cap::Round)
+                .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 2.3, false));
+            let oval = Rect::from_xywh(x - 21.1, y - 21.1, 42.2, 42.2);
+            if fraction >= 1.0 { canvas.draw_oval(oval, &paint); }
+            else { canvas.draw_arc(oval, -90.0, fraction * 360.0, false, &paint); }
+        }
+        let track = theme::opacity(color, if value.is_none() { 0.52 } else { 0.28 });
+        draw_progress_ring(canvas, x, y, 46.0, 3.8, value, color, track);
+        self.draw_percentage(canvas, value, x, y, 13.5, 9.5, digit, true);
+    }
+
+    fn draw_quota_logo(&self, canvas: &Canvas, id: &str, x: f32, y: f32, size: f32) {
+        let (_, tint) = crate::quota_data::agent_style(id);
+        self.assets.icons.draw_agent(canvas, id, x, y, size, tint);
     }
 
     fn device_preview_ring(&self, canvas: &Canvas, x: f32, y: f32, reading: BatteryReading, connected: bool) {
@@ -505,6 +551,9 @@ impl IslandView {
         let design_ctx = StyleContext::current();
         let spec = if item.kind.is_todo() {
             seats::todo_summary_spec(item)
+        } else if let NoticePayload::Quota(quota) = &item.payload {
+            let (role, _) = quota_tone_and_status(quota, item.accent);
+            design_ctx.text(TextScale::Reading, TextInk::Color(theme::status_text(theme::accent(role))))
         } else if item.kind == ActivityKind::DeviceLow {
             let role = if crate::activity_engine::signals_error(item.accent) { AccentRole::Red } else { AccentRole::Orange };
             design_ctx.text(TextScale::Reading, TextInk::Color(theme::status_text(theme::accent(role))))
@@ -576,6 +625,7 @@ impl IslandView {
                 rows.first().map_or(90.0, |row| self.agent_card_height(row)),
             ),
             Some(NoticePayload::Mail(rows)) => (424.0, 20.0 + self.mail_height(rows).min(MAX_LIST_HEIGHT)),
+            Some(NoticePayload::Quota(_)) => (300.0, 76.0),
             Some(NoticePayload::Todos(rows)) => (424.0, 16.0 + todo_notice_height(rows, &self.todo_notice_exits).clamp(TODO_NOTICE_ROW, MAX_LIST_HEIGHT)),
             Some(NoticePayload::Device { .. }) => {
                 let height = item.filter(|item| item.kind == ActivityKind::DeviceCharging).map_or(116.0, |selected| {
@@ -610,6 +660,7 @@ impl IslandView {
                 if let Some(row) = rows.first() { self.render_agent_result(canvas, rect, row, interactive); }
             }
             NoticePayload::Mail(rows) => self.render_mail_card(canvas, rect, &item, rows, interactive),
+            NoticePayload::Quota(quota) => self.render_quota_card(canvas, rect, &item, quota, interactive),
             NoticePayload::Todos(rows) => self.render_todo_due_card(canvas, rect, rows, interactive),
             _ => self.render_resource_row(canvas, rect, &item, interactive),
         }
@@ -1037,6 +1088,26 @@ impl IslandView {
         });
     }
 
+    fn render_quota_card(&mut self, canvas: &Canvas, rect: Rect, item: &ActivityItem, quota: &QuotaNotice, interactive: bool) {
+        let action = ClickTarget::JumpQuotaApp(item.id.clone(), item.epoch);
+        let hit = rect.with_inset((4.0, 4.0));
+        if self.hovered.as_ref() == Some(&action) {
+            theme::draw_surface(canvas, hit, hit.height() * 0.5, SurfaceRole::HoverSurface);
+        }
+        if interactive {
+            self.register_btn(rect, rect.height() * 0.5, action);
+        }
+        let cy = rect.center_y();
+        let x = rect.left + 66.0;
+        let right = rect.right - 21.0;
+        let (role, _) = quota_tone_and_status(quota, item.accent);
+        let ink = theme::status_text(theme::accent(role));
+        self.draw_quota_logo(canvas, &quota.agent_id, rect.left + 36.0, cy, 32.0);
+        let label = StyleContext::current().text(TextScale::Title, TextInk::Role(TextRole::Primary));
+        self.assets.fonts.draw_text_centered_y(canvas, &quota.agent_name, x, cy, (right - x - 82.0).max(1.0), &label);
+        self.draw_percentage(canvas, quota.remaining, right, cy, 25.0, 16.0, ink, false);
+    }
+
     fn render_resource_row(&mut self, canvas: &Canvas, rect: Rect, item: &ActivityItem, interactive: bool) {
         let design_ctx = StyleContext::current();
         let row = rect.with_inset((16.0, 13.0));
@@ -1198,6 +1269,18 @@ fn agent_file_chips(fonts: &crate::assets::fonts::FontSystem, files: &[String], 
     (chips, top + 22.0)
 }
 
+fn quota_tone_and_status(quota: &QuotaNotice, accent: Color) -> (AccentRole, &'static str) {
+    if quota.is_reset {
+        (AccentRole::Green, "额度已重置")
+    } else if quota.remaining.is_some_and(|r| (r * 100.0).round() as u32 == 0) {
+        (AccentRole::Red, "额度已用尽")
+    } else if crate::activity_engine::signals_error(accent) {
+        (AccentRole::Red, "额度即将用尽")
+    } else {
+        (AccentRole::Orange, "额度过低")
+    }
+}
+
 fn agent_tone(row: &AgentReceipt) -> Color {
     match row.status.as_str() {
         "待批准" => theme::accent(AccentRole::Orange),
@@ -1320,6 +1403,63 @@ mod tests {
         low.unavailable = true;
         let (reading, status) = device_detail_reading(&low);
         assert_eq!((reading.value, status), (None, "状态待更新"));
+    }
+
+    #[test]
+    fn quota_notification_states_and_actions() {
+        use crate::{activity_engine::ActivityTone, config::ShellMaterial, graphics::surface::with_material};
+        let mut view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((1110, 880)).unwrap();
+        let canvas = surface.canvas();
+        canvas.clear(Color::from_rgb(24, 24, 36));
+        canvas.scale((1.5, 1.5));
+        let material = ShellMaterial::LiquidGlass;
+        with_material(material, || {
+            for (i, (id, pct, summary, tone, state)) in [
+                ("claude", 18, "18%", ActivityTone::Warning, "额度过低"),
+                ("codex", 4, "4%", ActivityTone::Error, "额度即将用尽"),
+                ("agy", 0, "已用尽", ActivityTone::Error, "额度已用尽"),
+                ("claude", 100, "已重置", ActivityTone::Charging, "额度已重置"),
+            ].into_iter().enumerate() {
+                let reset = i == 3;
+                view.detailed_notifications = i != 2;
+                let kind = if reset { ActivityKind::QuotaReset } else { ActivityKind::QuotaLow };
+                let name = crate::quota_data::agent_style(id).0;
+                let value = Some(pct as f32 / 100.0);
+                let quota = QuotaNotice {
+                    agent_id: id.into(), agent_name: name.into(), account_key: "example".into(),
+                    account_label: "pro@example.com".into(), window_label: "每周".into(),
+                    remaining: value, reset_text: "40 分钟后重置".into(), is_reset: reset,
+                };
+                assert_eq!(quota_tone_and_status(&quota, tone.marker()).1, state);
+                let mut item = crate::activity_sources::new_notice(&mut ActivityEngine::new(), id, kind,
+                    Priority::P2, Presentation::Pending, name.into(), summary.into(), String::new(), tone.marker(), value, 3.5);
+                item.payload = NoticePayload::Quota(quota.clone());
+                let banner = MainBanner {
+                    id: item.id.clone(), epoch: item.epoch, kind, title: name.into(), summary: summary.into(),
+                    accent: item.accent, progress: value, payload: item.payload.clone(), details: String::new(),
+                    remaining_s: 2.4, will_split_to_side: true,
+                };
+                let y = 13.0 + i as f32 * 144.0;
+                let panel = |x, top, w, h, r| {
+                    let rect = Rect::from_xywh(x, top, w, h);
+                    crate::graphics::surface::draw_rounded_panel_shell(canvas, rect, r, 0.7, 0.085, material);
+                    rect
+                };
+                view.render_notification_banner(canvas, panel(30., y, 336., 72., 36.), &banner, true);
+                view.draw_side_content(canvas, &item, panel(62., y+84., 100., 36., 18.), 0., 1, None);
+                view.draw_side_content(canvas, &item, panel(178., y+76., 160., 56., 28.), 1., 1, Some((1., 0.)));
+                let card = panel(412., y+28., 300., 76., 38.);
+                view.render_quota_card(canvas, card, &item, &quota, true);
+                for x in [448., 530., 666.] {
+                    assert_eq!(view.hit_test_buttons(x, card.center_y()), Some(ClickTarget::JumpQuotaApp(item.id.clone(), item.epoch)));
+                }
+            }
+        });
+        if let Some(path) = std::env::var_os("CIALLO_QUOTA_PREVIEW") {
+            let data = surface.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, 100).unwrap();
+            std::fs::write(path, data.as_bytes()).unwrap();
+        }
     }
 
     #[test]

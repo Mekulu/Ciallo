@@ -41,6 +41,8 @@ pub enum ActivityKind {
     AgentAsk,
     AgentResult,
     AgentGroup,
+    QuotaLow,
+    QuotaReset,
     MailNotice,
     TodoList,
     TodoDue,
@@ -73,7 +75,20 @@ pub enum NoticePayload {
     Messages(Vec<crate::messenger::Message>),
     Mail(Vec<crate::mail_store::MailEntry>),
     Agents(Vec<AgentReceipt>),
+    Quota(QuotaNotice),
     Todos(Vec<TodoDueEntry>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaNotice {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub account_key: String,
+    pub account_label: String,
+    pub window_label: String,
+    pub remaining: Option<f32>,
+    pub reset_text: String,
+    pub is_reset: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

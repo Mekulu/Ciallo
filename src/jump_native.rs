@@ -115,6 +115,7 @@ pub fn desktop_programs(agent: &str) -> &'static [&'static str] {
         "claude" => &["claude.exe"],
         "codex" => &["codex.exe", "chatgpt.exe"],
         "agy" => &["antigravity.exe"],
+        "cursor" => &["cursor.exe"],
         "opencode" => &["opencode.exe"],
         "omp" => &["omp.exe"],
         "zcode" => &["zcode.exe"],
@@ -611,12 +612,25 @@ mod session_window_tests {
 }
 
 /// 跳转到 Agent 会话所在 IDE/终端/桌面窗口
-// Never normalize a maximized editor, attach input queues, or redirect to an
-// Electron utility popup. Messenger activation keeps its own legacy policy.
+// Never normalize a maximized editor or redirect to an Electron utility popup.
+// Fall back to thread-input attachment only if Windows foreground lock blocks
+// a direct SetForegroundWindow call.
 fn activate_agent_window(hwnd: HWND) -> bool {
     unsafe {
         if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
         if GetForegroundWindow() != hwnd { let _ = SetForegroundWindow(hwnd); }
+        if GetForegroundWindow() != hwnd {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_invalid() { GetWindowThreadProcessId(fg, None) } else { 0 };
+            let tgt_tid = GetWindowThreadProcessId(hwnd, None);
+            if fg_tid != 0 && fg_tid != cur_tid { AttachThreadInput(cur_tid, fg_tid, 1); }
+            if tgt_tid != 0 && tgt_tid != cur_tid { AttachThreadInput(cur_tid, tgt_tid, 1); }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if tgt_tid != 0 && tgt_tid != cur_tid { AttachThreadInput(cur_tid, tgt_tid, 0); }
+            if fg_tid != 0 && fg_tid != cur_tid { AttachThreadInput(cur_tid, fg_tid, 0); }
+        }
         GetForegroundWindow() == hwnd && usable_agent_window(hwnd)
     }
 }
@@ -656,6 +670,22 @@ fn show_antigravity(windows: &[WindowInfo], hints: &[String]) -> bool {
         }
     }
     candidates.first().is_some_and(|w| activate_agent_window(w.hwnd))
+}
+
+/// Cold-launch fallback when no running window for `agent` could be activated.
+pub(crate) fn launch_agent_app(agent: &str) -> bool {
+    if agent == "codex" {
+        return shell_open("explorer.exe", Some("shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"));
+    }
+    let relative = match agent {
+        "agy" => "Programs/antigravity/Antigravity.exe",
+        "claude" => "AnthropicClaude/Claude.exe",
+        "cursor" => "Programs/cursor/Cursor.exe",
+        _ => return false,
+    };
+    let Some(home) = std::env::var_os("LOCALAPPDATA") else { return false };
+    let exe = std::path::PathBuf::from(home).join(relative);
+    exe.is_file() && shell_open(&exe.to_string_lossy(), None)
 }
 
 pub(crate) fn jump_to_session(chain: &ProcessChain, hints: &[String], agent: &str, policy: SessionWindow) -> bool {
