@@ -449,7 +449,7 @@ fn run(hub: &AgentHub, ask: &PendingAskView, answer: Option<&Answer>) -> Reply<(
             answer,
             || {
                 hub.ask(ask.ask_id)
-                    .is_some_and(|a| !a.direct && a.questions == ask.questions)
+                    .is_some_and(|a| a.key() == ask.key() && !a.direct && a.questions == ask.questions)
             },
         );
         bg_guard.restore();
@@ -468,7 +468,7 @@ impl AgentHub {
         let Some(a) = st
             .asks
             .iter_mut()
-            .find(|a| a.view.ask_id == ask.ask_id && !a.view.sending && !a.view.direct)
+            .find(|a| a.view.key() == ask.key() && !a.view.sending && !a.view.direct)
         else {
             return false;
         };
@@ -481,7 +481,7 @@ impl AgentHub {
             let answered = answer.is_some();
             let result = run(&hub, &ask, answer.as_ref());
             let mut st = hub.inner.lock().unwrap();
-            let Some(index) = st.asks.iter().position(|a| a.view.ask_id == ask.ask_id) else {
+            let Some(index) = st.asks.iter().position(|a| a.view.key() == ask.key()) else {
                 return;
             };
             if let Err(reason) = result {

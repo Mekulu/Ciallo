@@ -98,7 +98,7 @@ impl PopoverFrame {
         let x = lerp(anchor.0, end.center_x(), travel);
         let y = lerp(anchor.1, end.center_y(), travel) + direction * 5.0 * lift;
         let rect = fit(x, y, width, height);
-        let crown = bud.min((rect.width() - rect.height()).max(0.0) * 0.2)
+        let crown = (bud * 0.83).min((rect.width() - rect.height()).max(0.0) * 0.2)
             .min(rect.height() * 0.25) * direction;
         let max_radius = rect.width().min(rect.height() - crown.abs()) * 0.5;
         Self { rect, radius: lerp(settled_radius.min(max_radius), max_radius, roundness), crown }
@@ -137,12 +137,9 @@ impl PopoverFrame {
 }
 
 pub(super) fn row_opacity(phase: f32, index: usize, count: usize) -> f32 {
-    // In the four-row source Three becomes legible first, One last.
-    let last = count.saturating_sub(1);
-    let focus = (last as f32 * 0.67).round() as usize;
-    let distance = index.min(last).abs_diff(focus);
-    let stagger = 0.15 * distance as f32 / focus.max(last - focus).max(1) as f32;
-    smoothstep(0.46 + stagger, 0.76 + stagger, phase)
+    // Retain a blank strip and bead, then reveal from the middle of the panel.
+    let incoming = smoothstep(0.39, 0.94, phase);
+    crate::assets::liquid_motion::menu_ink(incoming, index, count, false)
 }
 
 #[cfg(test)]

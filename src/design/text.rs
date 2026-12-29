@@ -6,7 +6,7 @@ use skia_safe::Color;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextScale {
     Micro, Caption, Label, Body, Heading, Title, Display, Code,
-    SmallReading, Reading, ProminentReading, LargeReading, HeroReading,
+    SmallReading, Reading, ProminentReading, DisplayReading, LargeReading, HeroReading,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -23,7 +23,8 @@ impl TextScale {
             Self::Body => (13.0, 500), Self::Heading => (14.0, 600), Self::Title => (16.0, 650),
             Self::Display => (20.0, 650), Self::Code => (12.0, 500),
             Self::SmallReading => (11.0, 500), Self::Reading => (13.0, 600),
-            Self::ProminentReading => (16.0, 650), Self::LargeReading => (28.0, 650),
+            Self::ProminentReading => (16.0, 650), Self::DisplayReading => (22.0, 500),
+            Self::LargeReading => (28.0, 650),
             Self::HeroReading => (48.0, 300),
         }
     }
@@ -47,7 +48,7 @@ impl UiCtx {
         let (size, weight) = region::typography(self, scale, scale.metrics());
         let spec = match scale {
             TextScale::SmallReading | TextScale::Reading | TextScale::ProminentReading |
-            TextScale::LargeReading | TextScale::HeroReading => TextSpec::resolved_num(size, weight, color),
+            TextScale::DisplayReading | TextScale::LargeReading | TextScale::HeroReading => TextSpec::resolved_num(size, weight, color),
             TextScale::Code => TextSpec::resolved_ui(size, weight, color).monospace(),
             TextScale::Micro | TextScale::Caption | TextScale::Label | TextScale::Body |
             TextScale::Heading | TextScale::Title | TextScale::Display => TextSpec::resolved_ui(size, weight, color),

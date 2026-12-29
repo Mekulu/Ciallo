@@ -15,7 +15,7 @@ use super::liquid_optics::{
 use crate::{
     config::{GlassConfigTable, GlassProfile, GlassRegion, LiquidShellOptions, ShellMaterial},
     controls::geometry::Box2,
-    graphics::{backdrop::{BackdropRegion, ShellProfile}, liquidglass::Matte},
+    graphics::{backdrop::{BackdropRegion, ShellProfile}, liquidglass::{Matte, MatteKey}},
 };
 
 const STATS_W: u32 = 16;
@@ -110,21 +110,26 @@ fn create_stats_staging(device: &ID3D11Device) -> Result<ID3D11Texture2D> {
     Ok(tex.unwrap())
 }
 
+// Compare whole blocks against zero; never compare just alpha or use a hash.
+fn ink_span(row: &[u8]) -> Option<std::ops::Range<usize>> {
+    const ZERO: [u8; 256] = [0; 256];
+    let nonzero = |block: &[u8]| block != &ZERO[..block.len()];
+    let first = row.chunks(ZERO.len()).position(nonzero)?;
+    let last = row.chunks(ZERO.len()).rposition(nonzero).unwrap_or(first);
+    Some(first * ZERO.len()..((last + 1) * ZERO.len()).min(row.len()))
+}
+
 // Inspect actual BGRA bytes, including antialiased shadows, pet overlays and
 // outlying notifications. Geometry alone cannot conservatively bound all ink.
-// Compare whole blocks against zero; never compare just alpha or use a hash.
 pub(crate) fn ink_bounds(pixels: &[u8], stride: usize, size: [u32; 2]) -> IRect {
-    const ZERO: [u8; 256] = [0; 256];
     let width = size[0] as usize * 4;
     let (mut left, mut right, mut top, mut bottom) = (width, 0usize, size[1], 0u32);
     for y in 0..size[1] {
         let offset = y as usize * stride;
         let row = &pixels[offset..offset + width];
-        let nonzero = |block: &[u8]| block != &ZERO[..block.len()];
-        let Some(first) = row.chunks(ZERO.len()).position(nonzero) else { continue };
-        let last = row.chunks(ZERO.len()).rposition(nonzero).unwrap_or(first);
-        left = left.min(first * ZERO.len());
-        right = right.max(((last + 1) * ZERO.len()).min(width));
+        let Some(span) = ink_span(row) else { continue };
+        left = left.min(span.start);
+        right = right.max(span.end);
         top = top.min(y);
         bottom = y + 1;
     }
@@ -140,7 +145,7 @@ pub struct Frame {
     region_masks: Vec<usize>,
     coverage_surface: Option<Surface>,
     coverage_picture: Option<Matte>,
-    had_coverage: bool,
+    mask_key: Option<MatteKey>,
     liquidglass_controls: super::liquid_optics::Requests,
     foreground: Texture,
     // None requires a complete upload (new texture or GPU-written frame).
@@ -156,6 +161,7 @@ pub struct Frame {
     foreground_uses_quota: bool,
     static_polls: u32,
     backdrop_changed_recently: bool,
+    deferred_since: Option<Instant>,
     last_capture_time: Option<Instant>,
     regions: Vec<BackdropRegion>,
     rtv_cache: Vec<(usize, ID3D11RenderTargetView)>,
@@ -183,7 +189,7 @@ impl Frame {
             region_masks: Vec::new(),
             coverage_surface: None,
             coverage_picture: None,
-            had_coverage: false,
+            mask_key: Some(MatteKey::default()),
             liquidglass_controls: Default::default(),
             foreground: Texture::new(device, size, false, false)?,
             foreground_bounds: None,
@@ -198,6 +204,7 @@ impl Frame {
             foreground_uses_quota: false,
             static_polls: 0,
             backdrop_changed_recently: true,
+            deferred_since: None,
             last_capture_time: None,
             regions: Vec::new(),
             rtv_cache: Vec::with_capacity(2),
@@ -328,6 +335,11 @@ impl Frame {
         self.stats_pending = [false; 2];
         self.last_stats = None;
         self.quota_stats = None;
+        self.deferred_since = None;
+    }
+
+    fn refresh_due(&self, now: Instant) -> bool {
+        self.deferred_since.is_some_and(|start| now.duration_since(start) >= IDLE_REFRESH * 4)
     }
 
     /// 告知上层桌面捕获推荐的采样间隔：静止无变化时自动降频至节能复核周期。
@@ -338,7 +350,8 @@ impl Frame {
             || (self.static_polls < STATIC_POLL_THRESHOLD
                 && self.last_capture_time.is_none_or(|t| t.elapsed() < IDLE_REFRESH * 2))
         {
-            ACTIVE_REFRESH
+            // No second frame-rate limiter on top of WGC and the compositor.
+            if self.is_liquidglass() { Duration::ZERO } else { ACTIVE_REFRESH }
         } else {
             IDLE_REFRESH
         }
@@ -365,15 +378,21 @@ impl Frame {
             self.static_polls = 0;
             return true;
         }
-        if self.backdrop_changed_recently {
+        if self.backdrop_changed_recently || self.refresh_due(Instant::now()) {
             return true;
         }
         self.revision != Some(desktop_revision)
     }
 
     fn update_regions(&mut self, context: &ID3D11DeviceContext, regions: Vec<BackdropRegion>) -> Result<()> {
-        let coverage = self.coverage_picture.take();
-        if regions == self.regions && coverage.is_none() && !self.had_coverage {
+        let mut coverage = self.coverage_picture.take();
+        let key = match &mut coverage {
+            Some(matte) => matte.key.take(),
+            None => Some(MatteKey::default()),
+        };
+        // A replay has no comparable key. Even two consecutive replays must redraw.
+        if key.is_some() && regions == self.regions && key == self.mask_key {
+            if coverage.is_some() { self.static_polls = 0; }
             return Ok(());
         }
 
@@ -425,7 +444,7 @@ impl Frame {
                 let mut fill = Paint::default();
                 fill.set_anti_alias(true).set_color(Color::RED).set_alpha_f(region.opacity);
                 canvas.draw_path(&region.path, &fill);
-                if region.rounded.is_none() && region.shell_profile.uses_contour() {
+                if region.needs_contour_depth() {
                     // Encode depth in red without changing antialiased alpha.
                     let depth = contour_depth(region);
                     canvas.save();
@@ -467,7 +486,7 @@ impl Frame {
             }
         }
         self.regions = regions;
-        self.had_coverage = coverage.is_some();
+        self.mask_key = key;
         self.static_polls = 0;
         Ok(())
     }
@@ -491,8 +510,11 @@ impl Frame {
         let x = (bounds.left as usize * 4)..(bounds.right as usize * 4);
         for y in bounds.top as usize..bounds.bottom as usize {
             let matte_row = &source[y * samples.row_bytes()..][x.clone()];
+            // The shell pass cleared blue and green and only wrote red/alpha.
+            // Outside the actual lens ink those two channels are already correct.
+            let Some(span) = ink_span(matte_row) else { continue };
             let mask_row = &mut dest.pixels[y * dest.row_bytes..][x.clone()];
-            for (pixel, cover) in mask_row.chunks_exact_mut(4).zip(matte_row.chunks_exact(4)) {
+            for (pixel, cover) in mask_row[span.clone()].chunks_exact_mut(4).zip(matte_row[span].chunks_exact(4)) {
                 let alpha = u16::from(pixel[3]);
                 pixel[0] = ((alpha * u16::from(cover[0]) + 127) / 255) as u8;
                 pixel[1] = ((alpha * u16::from(cover[1]) + 127) / 255) as u8;
@@ -619,9 +641,10 @@ impl Frame {
             Some(prev) => stats_differ(&prev, &bytes, 2, 4),
             None => true,
         };
-        self.last_stats = Some(bytes);
         self.quota_stats = Some(quota);
         if changed {
+            // Small changes must accumulate against the previous visible sample.
+            self.last_stats = Some(bytes);
             self.static_polls = 0;
             self.backdrop_changed_recently = true;
         } else {
@@ -765,6 +788,23 @@ impl Frame {
         Ok(())
     }
 
+    fn should_present(&mut self, force: bool, now: Instant) -> Result<bool> {
+        // Only all-zero RGBA samples reserve the maximum detail code.
+        if self.last_stats.as_ref().is_some_and(|bytes| bytes.chunks_exact(4).all(|cell| cell[3] == 255)) {
+            return Err(fail("The display returned an empty desktop surface"));
+        }
+        // Sparse changes may fall between the 16x8 samples. Present the newest
+        // deferred crop once even if WGC stops issuing revisions afterwards.
+        if force || self.backdrop_changed_recently || self.static_polls < STATIC_POLL_THRESHOLD
+            || self.refresh_due(now)
+        {
+            self.deferred_since = None;
+            return Ok(true);
+        }
+        self.deferred_since.get_or_insert(now);
+        Ok(false)
+    }
+
     /// 后台刷新：若仅背景变动且经统计确认窗口局部背后静止，可跳过昂贵的整窗玻璃重绘与 Present。
     /// 返回 `Ok(true)` 表示已经更新 `back` 需要 Present，`Ok(false)` 表示可安全跳过 Present。
     pub fn draw(
@@ -789,16 +829,38 @@ impl Frame {
         }
 
         // 若 UI 与位置未变化，且局部统计确认窗口背后已连续静止，则跳过重绘与 Present。
-        if !force_present
-            && !self.backdrop_changed_recently
-            && self.static_polls >= STATIC_POLL_THRESHOLD
-        {
+        if !self.should_present(force_present, Instant::now())? {
             return Ok(false);
         }
 
         self.composite(device, context, pipeline, back, position, dpi)?;
         self.backdrop_changed_recently = false;
         Ok(true)
+    }
+
+    // Both textures are single-level premultiplied BGRA8. Preserve every byte of
+    // Skia ink (including shadows) without a full-window pixel shader pass.
+    fn copy_foreground(
+        &self, context: &ID3D11DeviceContext, back: &ID3D11Texture2D, target: &ID3D11RenderTargetView,
+    ) {
+        let [w, h] = self.size();
+        let sparse = self.foreground_bounds.filter(|r| (r.width() * r.height()) as u32 <= w * h / 2);
+        unsafe {
+            if let Some(rect) = sparse {
+                // The flip chain can return a different buffer containing old ink.
+                context.ClearRenderTargetView(target, &[0.0; 4]);
+                if !rect.is_empty() {
+                    let src = D3D11_BOX {
+                        left: rect.left as u32, top: rect.top as u32, front: 0,
+                        right: rect.right as u32, bottom: rect.bottom as u32, back: 1,
+                    };
+                    context.CopySubresourceRegion(back, 0, src.left, src.top, 0,
+                        &self.foreground.image, 0, Some(&src));
+                }
+            } else {
+                context.CopyResource(back, &self.foreground.image);
+            }
+        }
     }
 
     fn composite(
@@ -816,15 +878,7 @@ impl Frame {
             .as_ref()
             .ok_or_else(|| fail("Local backdrop unavailable"))?;
 
-        pipeline.draw(
-            context,
-            &target,
-            self.foreground.full(),
-            pipeline.composite.as_ref().unwrap(),
-            &Uniforms::default(),
-            [Some(&self.foreground), None, None, None],
-            false,
-        );
+        self.copy_foreground(context, back, &target);
 
         let size = self.size();
         let offset = [
@@ -888,7 +942,7 @@ impl Frame {
             uniforms.bezel_shine[0] *= blend(1.0, 0.73);
             uniforms.inner[0] *= blend(1.0, 0.55);
             uniforms.caustic[0] *= blend(1.0, 0.68);
-            let depth = if region.rounded.is_none() && region.shell_profile.uses_contour() {
+            let depth = if region.needs_contour_depth() {
                 contour_depth(region)
             } else { 0.0 };
             if depth > 0.0 { uniforms.bezel[0] = depth / unit_px; }
@@ -919,6 +973,12 @@ impl Frame {
                 uniforms.liquidglass_lens = liquidglass.lens();
                 let grazing = liquidglass.grazing_reflection.unwrap_or(liquidglass.reflection).strength();
                 uniforms.liquidglass_edge = [grazing, 0.0, 0.0, 0.0];
+                if let Some(field) = region.island_field {
+                    // Shell lenses have no control neighbours. Reuse those four float4 slots
+                    // for the animated pair without changing the shared constant buffer.
+                    uniforms.near = field;
+                    uniforms.liquidglass_edge[1] = 1.0;
+                }
                 if let Some(rounded) = region.rounded {
                     uniforms.corners = [rounded.radius / unit_px; 4];
                     uniforms.field_corners = uniforms.corners;
@@ -1247,6 +1307,10 @@ pub(crate) mod tests {
         app.quota.seed_monitor_preview();
         app.quota.agents.retain(|item| item.id == "codex");
         assert_eq!(app.quota.agents[0].color, crate::quota_data::agent_style("codex").1);
+        let first = &app.quota.agents[0].accounts[0].windows[0];
+        assert_eq!(first.remaining.map(crate::quota_data::remaining_percent).as_deref(), Some("58%"));
+        #[derive(Clone, Copy)]
+        enum Ink { BrandIcon, BrandValue, RegularQuota }
         for member in &mut app.store.cfg.tasklet_capsule.members { member.mode = "off".into(); }
         app.store.cfg.tasklet_capsule.set_mode("plugin:codex-quota","pin");
         app.store.cfg.tasklet_quota_agents = vec!["codex".into()];
@@ -1288,15 +1352,18 @@ pub(crate) mod tests {
             let detail = detail.expect("provider detail opens");
             let (cx,cy) = (cap.left + 12., cap.center_y());
             let (tx,ty) = (tab.center_x(), tab.top+26.);
-            let num_right = detail.left + 14. + (detail.width()-40.)*0.5;
+            let num_right = detail.center_x() - 10.; // 20 DIP gap between the two quota columns
+            let num_y = detail.top + 46. + 27. + 10.; // title, account name and first quota row
+            let total_y = detail.bottom - 82. + 38.; // pinned daily and monthly totals
             // These are content slots in TaskletView, away from the quota arcs, alarm dots and labels.
             let probes = [
-                ("capsule icon",Rect::from_xywh(cx-9.,cy-9.,18.,18.),3.0),
-                ("capsule number",Rect::from_xywh(cx+12.,cy-10.,33.,20.),4.5),
-                ("selector icon",Rect::from_xywh(tx-8.,ty-8.,16.,16.),3.0),
-                ("selector number",Rect::new(tab.right-31.,tab.top+52.,tab.right-6.,tab.top+67.),4.5),
-                ("detail icon",Rect::from_xywh(detail.left+20.,detail.top+18.,18.,18.),3.0),
-                ("detail number",Rect::from_xywh(num_right-30.,detail.top+94.,30.,24.),4.5),
+                ("capsule icon",Rect::from_xywh(cx-9.,cy-9.,18.,18.),3.0,Ink::BrandIcon),
+                ("capsule number",Rect::from_xywh(cx+12.,cy-10.,33.,20.),4.5,Ink::BrandValue),
+                ("selector icon",Rect::from_xywh(tx-8.,ty-8.,16.,16.),3.0,Ink::BrandIcon),
+                ("selector number",Rect::new(tab.right-31.,tab.top+52.,tab.right-6.,tab.top+67.),4.5,Ink::BrandValue),
+                ("detail icon",Rect::from_xywh(detail.left+17.,detail.top+15.,18.,18.),3.0,Ink::BrandIcon),
+                ("detail 58%",Rect::from_xywh(num_right-42.,num_y-10.,42.,20.),4.5,Ink::RegularQuota),
+                ("detail daily total",Rect::from_xywh(detail.left+16.,total_y-10.,68.,20.),4.5,Ink::BrandValue),
             ];
             let mut fixed_foreground = probes.map(|_| Vec::new());
             for enhanced in [false,true] {
@@ -1340,13 +1407,13 @@ pub(crate) mod tests {
                     let px = |x:f32,y:f32| 4*(W*y.floor() as i32 + x.floor() as i32) as usize;
                     // The quota pair and its detail logo have no rectangular or circular backing.
                     for (x,y) in [(cx-10.,cy),(cx+11.,cy-6.),(cx+20.,cy-10.),
-                        (detail.left+16.,detail.top+27.),(detail.left+29.,detail.top+14.),
+                        (detail.left+15.,detail.top+24.),(detail.left+26.,detail.top+13.),
                         (tab.right-7.,tab.top+52.)] {
                         let i=px(x,y);
                         assert_eq!(foreground[i..i+4],empty_ink[i..i+4],"{style:?} {label}: unexpected plate at {x},{y}");
                     }
                     let mut cleared = foreground.clone();
-                    for (_,rect,_) in probes {
+                    for (_,rect,_,_) in probes {
                         for y in rect.top.floor() as i32..rect.bottom.ceil() as i32 {
                             for x in rect.left.floor() as i32..rect.right.ceil() as i32 {
                                 let p = 4*(W*y+x) as usize;
@@ -1366,7 +1433,7 @@ pub(crate) mod tests {
                         if a==b { assert_eq!(drawn[4*i..4*i+4],bare[4*i..4*i+4],"color leaked outside glyphs at {i}"); }
                     }
                     let mut scores = Vec::new();
-                    for (index,(name,rect,goal)) in probes.into_iter().enumerate() {
+                    for (index,(name,rect,goal,role)) in probes.into_iter().enumerate() {
                         if liquidglass {
                             let mut pixels = Vec::new();
                             for y in rect.top.ceil() as i32..rect.bottom.floor() as i32 {
@@ -1395,11 +1462,18 @@ pub(crate) mod tests {
                                 if cr>strongest.0 {
                                     strongest=(cr, Color::from_rgb(ink[2],ink[1],ink[0]),Color::from_rgb(bg[2],bg[1],bg[0]));
                                 }
-                                let carries_brand = if liquidglass {
-                                    // The default capsule number is neutral. Branded icons keep their hue.
-                                    index % 2 == 1 || (ink[0] > ink[2] && ink[2] > ink[1])
-                                } else { purple };
-                                if !carries_brand {continue;}
+                                // Ordinary allowances use primary text. Only alerts are colored.
+                                // Check Codex purple on the daily total in addition to all three logos.
+                                let expected_ink = match (role, liquidglass) {
+                                    (Ink::BrandIcon, true) => ink[0] > ink[2] && ink[2] > ink[1],
+                                    (Ink::BrandValue, true) => true, // fixed liquid glass text preset
+                                    (Ink::BrandIcon | Ink::BrandValue, false) => purple,
+                                    (Ink::RegularQuota, _) => {
+                                        let [b,g,r] = [foreground[i], foreground[i+1], foreground[i+2]];
+                                        b.max(g).max(r) - b.min(g).min(r) < 16
+                                    }
+                                };
+                                if !expected_ink {continue;}
                                 best=best.max(cr);
                                 stems+=usize::from(cr>=goal);
                             }
@@ -1410,7 +1484,7 @@ pub(crate) mod tests {
                         scores.push(format!("{best:.2}"));
                     }
                     if !enhanced {
-                        eprintln!("{style:?} {label} contrast [cap, selector, detail; icon/number] {}",scores.join(", "));
+                        eprintln!("{style:?} {label} contrast [cap, selector, detail; icon/number, daily total] {}",scores.join(", "));
                         if let Some(sheet)=sheet.as_mut() {
                             let x=column as f32*W as f32;
                             let y=row as f32*(H+24) as f32;
@@ -1680,13 +1754,17 @@ pub(crate) mod tests {
             flow.trigger(merging, false);
             for _ in 0..12 {
                 flow.step(0.064, false);
-                let path = flow.geometry(main, side).path;
+                let geometry = flow.geometry(main, side);
+                // The connected shell has one contour. After separation the two
+                // regions are drawn and submitted independently, as in IslandView.
+                let paths = || std::iter::once(&geometry.path).chain(geometry.drop_path.iter());
                 reference.canvas().clear(Color::TRANSPARENT);
-                reference.canvas().draw_path(&path, &paint);
+                for path in paths() { reference.canvas().draw_path(path, &paint); }
                 assert!(reference.read_pixels(&info, &mut reference_pixels, size[0] as usize * 4, (0, 0)));
                 let (_, regions) = backdrop::collect(|| backdrop::with_shell_profile(ShellProfile::Contour, || {
-                    backdrop::push_studio_path(reference.canvas(), &path);
+                    for path in paths() { backdrop::push_studio_path(reference.canvas(), path); }
                 }));
+                assert_eq!(regions.len(), paths().count());
                 frame.upload_foreground(&context, &blank, size[0] * 4, regions).unwrap();
                 frame.composite(&device, &context, &pipeline, &target.image, (0, 0), 1.0).unwrap();
                 let image = read_back(&device, &context, &target);
@@ -1697,8 +1775,8 @@ pub(crate) mod tests {
                 has_gap |= alpha(134usize) == 0 && alpha(176usize) == 255;
                 // Find an actual neck edge well inside the bounding capsule. Only a rim
                 // following the freeform path can respond to a pointer at this location.
-                if !lit_neck {
-                    let bounds = path.bounds();
+                if !lit_neck && geometry.drop_path.is_none() {
+                    let bounds = geometry.path.bounds();
                     let stride = size[0] as usize * 4;
                     let sample = (24..50).flat_map(|y| (124..156).map(move |x| (x, y))).find(|&(x, y)| {
                         let i = y * stride + x * 4 + 3;
@@ -1719,6 +1797,66 @@ pub(crate) mod tests {
         }
         assert!(lit_neck, "the specular rim must reach the edge of the animated neck");
         assert!(has_bridge && has_gap, "must cover both continuous and separated silhouettes");
+    }
+
+    #[test]
+    fn capture_health_distinguishes_a_blank_surface_from_a_valid_black_desktop() {
+        let (device, context) = create_warp();
+        let pipeline = Pipeline::for_shell(&device).unwrap();
+        let size = [96, 64];
+        let mut frame = Frame::new(&device, size).unwrap();
+        frame.local = Some(LocalBackdrop::new(&device, size, (0, 0)).unwrap());
+        let mut sample = |alpha: u8| {
+            let pixels = [0, 0, 0, alpha].repeat((size[0] * size[1]) as usize);
+            unsafe {
+                context.UpdateSubresource(&frame.local.as_ref().unwrap().raw.image, 0, None,
+                    pixels.as_ptr().cast(), size[0] * 4, 0);
+            }
+            frame.filter_and_queue_stats(&context, &pipeline, (0, 0)).unwrap();
+            read_back(&device, &context, &frame.stats);
+            frame.poll_stats(&context);
+            frame.should_present(true, Instant::now())
+        };
+        assert!(sample(255).unwrap());
+        assert!(sample(0).is_err(), "a zeroed capture must trigger recovery even on a black desktop");
+    }
+
+    #[test]
+    fn capture_health_static_stats_cannot_hide_the_final_revision_forever() {
+        let (device, context) = create_warp();
+        let size = [96, 64];
+        let mut frame = Frame::new(&device, size).unwrap();
+        frame.local = Some(LocalBackdrop::new(&device, size, (0, 0)).unwrap());
+        frame.revision = Some(2);
+        frame.static_polls = STATIC_POLL_THRESHOLD;
+        frame.backdrop_changed_recently = false;
+        let start = Instant::now() - Duration::from_millis(500);
+        assert!(!frame.should_present(false, start).unwrap(), "debounce an idle update");
+        // No more WGC frames arrive after revision 2.
+        assert!(frame.should_redraw_background(&context, 2, (0, 0), false));
+        assert!(frame.should_present(false, Instant::now()).unwrap());
+        assert!(!frame.should_redraw_background(&context, 2, (0, 0), false));
+    }
+
+    #[test]
+    fn capture_health_slow_background_changes_accumulate_while_idle() {
+        let (device, context) = create_warp();
+        let pipeline = Pipeline::for_shell(&device).unwrap();
+        let size = [96, 64];
+        let mut frame = Frame::new(&device, size).unwrap();
+        frame.local = Some(LocalBackdrop::new(&device, size, (0, 0)).unwrap());
+        frame.revision = Some(1);
+        for (value, should_draw) in [(125u8, true), (126, false), (127, false), (128, true)] {
+            let pixels = [value, value, value, 255].repeat((size[0] * size[1]) as usize);
+            unsafe {
+                context.UpdateSubresource(&frame.local.as_ref().unwrap().raw.image, 0, None,
+                    pixels.as_ptr().cast(), size[0] * 4, 0);
+            }
+            frame.filter_and_queue_stats(&context, &pipeline, (0, 0)).unwrap();
+            read_back(&device, &context, &frame.stats);
+            assert_eq!(frame.should_redraw_background(&context, 1, (0, 0), false), should_draw,
+                "the desktop reached {value}, starting at 125");
+        }
     }
 
     #[test]

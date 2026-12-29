@@ -21,7 +21,7 @@ use crate::weather_api::WeatherPlace;
 use crate::sysmon::SystemMonitor;
 use crate::config::{timer::TimerSetting, COUNTDOWN_WIDGET, MONITOR_WIDGET, POMODORO_WIDGET};
 use crate::greeting;
-use crate::tasklet_monitor::{Metric, TaskletReadings};
+use crate::tasklet_monitor::TaskletReadings;
 use crate::agent_connection::{
     self, CapLevel, Client, Connection, DotTone, LocalAgentInfo,
 };
@@ -390,6 +390,9 @@ const LIQUIDGLASS_INKS: [(LiquidGlassInk, &str); 3] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlassMenu { Targets, Presets, Options }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackMethod { Browser, DeviceCode, Credential }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     Close,
@@ -456,6 +459,7 @@ pub enum SettingsAction {
     AuthorizeQq,
     NotificationSettings(bool),
     OpenMessenger(&'static str, Option<String>),
+    OpenRecentMessage { source: &'static str, id: String, chat: bool },
     NoticeFilter(usize),
     ClearNoticeHistory,
     ToggleWechatNotify,
@@ -468,7 +472,7 @@ pub enum SettingsAction {
     RefreshLocalAgents,
     Token(token_view::Action),
     ToggleTrackComposer,
-    ToggleTrackCredentials,
+    SetTrackMethod(TrackMethod),
     ChooseTrackCredential(usize),
     ToggleTrackRealm,
     RefreshTracked,
@@ -566,7 +570,7 @@ pub struct SettingsPanel {
     track_feedback: String,
     track_feedback_at: Option<Instant>,
     track_composer: bool,
-    track_credentials: bool,
+    track_method: TrackMethod,
     track_selected: Option<usize>,
     track_realm_ai: bool,
     token_settings: token_view::TokenSettings,
@@ -635,7 +639,7 @@ impl SettingsPanel {
             track_feedback: String::new(),
             track_feedback_at: None,
             track_composer: false,
-            track_credentials: false,
+            track_method: TrackMethod::Browser,
             track_selected: None,
             track_realm_ai: false,
             token_settings: token_view::TokenSettings::default(),
@@ -803,11 +807,16 @@ impl SettingsPanel {
         options
     }
 
+    fn glass_is_editable(&self, config: &AppConfig) -> bool {
+        self.glass_target.is_none_or(|region|
+            config.regional_materials_active() && config.region_glass_override(region).is_some())
+    }
+
     fn editable_glass<'a>(&self, config: &'a mut AppConfig) -> Option<&'a mut LiquidShellOptions> {
+        if !self.glass_is_editable(config) { return None; }
         match self.glass_target {
             None => Some(&mut config.liquid_shell),
-            Some(region) => config.region_glass.get_mut(&region)
-                .filter(|entry| entry.enabled).map(|entry| &mut entry.liquid_shell),
+            Some(region) => config.region_glass.get_mut(&region).map(|entry| &mut entry.liquid_shell),
         }
     }
 
@@ -816,6 +825,7 @@ impl SettingsPanel {
             None => config.global_glass(),
             Some(region) => config.glass_for(region),
         };
+        if !self.glass_is_editable(config) { return profile; }
         GlassProfile { options: self.preview_glass_options(profile.options), ..profile }
     }
 
@@ -823,7 +833,9 @@ impl SettingsPanel {
         if self.active_tab == MATERIAL_TAB && !self.in_plugin_detail() {
             let profile = self.selected_glass(config);
             profiles.sample = Some(profile);
-            if self.glass_drag.is_some() { profiles.set_options(self.glass_target, profile.options); }
+            if self.glass_drag.is_some() && self.glass_is_editable(config) {
+                profiles.set_options(self.glass_target, profile.options);
+            }
         }
     }
 
@@ -1257,6 +1269,7 @@ impl SettingsPanel {
             SettingsAction::ToggleGlassOverride | SettingsAction::CopyGlobalGlass | SettingsAction::FollowGlobalGlass => {
                 self.glass_menu = None;
                 if let Some(region) = self.glass_target {
+                    if !store.cfg.regional_materials_active() { return (false, false); }
                     let enabled = store.cfg.region_glass_override(region).is_some();
                     if act == SettingsAction::FollowGlobalGlass || act == SettingsAction::ToggleGlassOverride && enabled {
                         store.cfg.follow_global_glass(region);
@@ -1268,6 +1281,7 @@ impl SettingsPanel {
             }
             SettingsAction::SetShellMaterial(material) => {
                 if let Some(region) = self.glass_target {
+                    if !store.cfg.regional_materials_active() { return (false, false); }
                     let Some(override_) = store.cfg.region_glass.get_mut(&region).filter(|entry| entry.enabled) else {
                         return (false, false);
                     };
@@ -1479,6 +1493,7 @@ impl SettingsPanel {
             SettingsAction::AuthorizeQq => crate::messenger::authorize(),
             SettingsAction::NotificationSettings(banners) => crate::messenger::settings(banners),
             SettingsAction::OpenMessenger(source, id) => crate::messenger::open(source, id, Vec::new()),
+            SettingsAction::OpenRecentMessage { source, id, chat } => crate::messenger::open(source, chat.then_some(id), Vec::new()),
             SettingsAction::NoticeFilter(filter) => {
                 self.notice_filter = filter;
                 self.nudge_seg("notice_filter", filter);
@@ -1572,15 +1587,17 @@ impl SettingsPanel {
             }
             SettingsAction::ToggleTrackComposer => {
                 self.track_composer = !self.track_composer;
-                self.track_credentials = false;
+                self.track_method = TrackMethod::Browser;
                 self.track_selected = None;
                 self.track_feedback.clear();
                 if self.track_composer { self.scroll_to_tracking(); }
             }
-            SettingsAction::ToggleTrackCredentials => {
-                self.track_credentials = !self.track_credentials;
-                self.track_selected = None;
-                self.track_feedback.clear();
+            SettingsAction::SetTrackMethod(method) => {
+                if method != self.track_method {
+                    self.track_method = method;
+                    self.track_feedback.clear();
+                    self.nudge_seg("tracking.method", method as usize);
+                }
             }
             SettingsAction::ChooseTrackCredential(index) => {
                 self.track_selected = Some(index);
@@ -2499,8 +2516,6 @@ impl SettingsPanel {
         changed
     }
 
-    /// 全新双形态可视化「外观」板块：顶部灵动岛 / 任务栏胶囊自由切换 + 实时微缩预览 + 固定/轮播/仅展开完整配置
-
     fn glass_chrome(profile: GlassProfile) -> (f32, f32) {
         if profile.is_liquidglass() { (73.0, 113.0) } else { (73.0, 83.0) }
     }
@@ -2510,7 +2525,10 @@ impl SettingsPanel {
     ) -> f32 {
         let selected = self.selected_glass(&store.cfg);
         let profile = selected.for_rendering();
-        let editable = self.glass_target.is_none_or(|region| store.cfg.region_glass_override(region).is_some());
+        let editable = self.glass_is_editable(&store.cfg);
+        if !editable && matches!(self.glass_menu, Some(GlassMenu::Options | GlassMenu::Presets)) {
+            self.glass_menu = None;
+        }
         let view = self.viewport_rect;
         let (header_h, chrome_h) = Self::glass_chrome(profile);
         let chrome = Rect::from_xywh(x, view.top, w, header_h);
@@ -2631,60 +2649,34 @@ impl SettingsPanel {
             let act = SettingsAction::SetLookSubtab(idx);
             let hov = self.hovered.as_ref() == Some(&act);
 
-            let tint = semantic::tint_pair(design_ctx, accent);
-            let role = if active { SurfaceRole::SelectedCard } else if hov { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard };
-            theme::draw_surface(canvas, cr, 16.0, role);
-            if active {
-                let mut glow = Paint::default();
-                glow.set_anti_alias(true);
-                glow.set_color(tint.bg_tint);
-                canvas.draw_round_rect(cr, 16.0, 16.0, &glow);
+            if active || hov {
+                let role = if active { SurfaceRole::SelectedCard } else { SurfaceRole::HoverSurface };
+                theme::draw_surface(canvas, cr, 16.0, role);
             }
-            let mut bp = Paint::default();
-            bp.set_anti_alias(true);
-            bp.set_style(Style::Stroke);
-            bp.set_stroke_width(1.1);
-            bp.set_color(if active { tint.border } else { theme::surface_style(role).stroke });
-            canvas.draw_round_rect(cr.with_inset((0.55, 0.55)), 15.5, 15.5, &bp);
-
-            // 左侧迷你桌面形态缩略图（54×38）
-            let thumb = Rect::from_xywh(cr.left + 12.0, cr.center_y() - 19.0, 54.0, 38.0);
-            theme::draw_surface(canvas, thumb, 8.0, SurfaceRole::NestedCard);
-            let mut mp = Paint::default();
-            mp.set_anti_alias(true);
-            if idx == 0 {
-                // 迷你灵动岛（主岛与两侧小岛）
-                let pill = Rect::from_xywh(thumb.center_x() - 13.0, thumb.top + 5.0, 26.0, 7.0);
-                mp.set_color(theme::surface_style(SurfaceRole::ControlWell).fill);
-                canvas.draw_round_rect(pill, 3.5, 3.5, &mp);
-                mp.set_color(if active { accent } else { theme::text(TextRole::Secondary) });
-                canvas.draw_circle((pill.left + 4.5, pill.center_y()), 1.4, &mp);
-                let side_l = Rect::from_xywh(pill.left - 8.5, thumb.top + 5.0, 6.5, 7.0);
-                let side_r = Rect::from_xywh(pill.right + 2.0, thumb.top + 5.0, 6.5, 7.0);
-                mp.set_color(theme::surface_style(if active { SurfaceRole::ActivePill } else { SurfaceRole::Track }).fill);
-                canvas.draw_round_rect(side_l, 3.2, 3.2, &mp);
-                canvas.draw_round_rect(side_r, 3.2, 3.2, &mp);
-            } else if idx == 1 {
-                // 迷你任务栏底条 + 左侧透明监控胶囊
-                let bar = Rect::from_xywh(thumb.left + 2.0, thumb.bottom - 11.0, thumb.width() - 4.0, 9.0);
-                mp.set_color(theme::surface_style(SurfaceRole::Track).fill);
-                canvas.draw_round_rect(bar, 3.0, 3.0, &mp);
-                let cap = Rect::from_xywh(bar.left + 3.0, bar.top + 1.5, 30.0, 6.0);
-                mp.set_color(theme::surface_style(SurfaceRole::ControlWell).fill);
-                canvas.draw_round_rect(cap, 3.0, 3.0, &mp);
-                mp.set_color(if active { accent } else { theme::text(TextRole::Secondary) });
-                canvas.draw_circle((cap.left + 4.0, cap.center_y()), 1.4, &mp);
-                mp.set_color(theme::text(TextRole::Tertiary));
-                canvas.draw_round_rect(Rect::from_xywh(cap.left + 8.0, cap.center_y() - 1.2, 8.0, 2.4), 1.0, 1.0, &mp);
-                mp.set_color(theme::accent(AccentRole::Purple));
-                canvas.draw_circle((cap.right - 4.0, cap.center_y()), 1.4, &mp);
-            } else if let Some(image) = &live.pet_avatar {
-                let face = Rect::from_xywh(thumb.center_x() - 16.0, thumb.center_y() - 16.0, 32.0, 32.0);
-                crate::pet_sprite::draw_part(canvas, image, None, face);
+            let ink = if active { theme::status_icon(accent) } else { theme::text(TextRole::Secondary) };
+            let (gx, gy) = (cr.left + 28.0, cr.center_y());
+            let mut glyph = Paint::default();
+            glyph.set_anti_alias(true).set_color(ink);
+            match idx {
+                ISLAND_APPEARANCE => {
+                    canvas.draw_round_rect(Rect::from_xywh(gx - 9.0, gy - 4.5, 18.0, 9.0), 4.5, 4.5, &glyph);
+                    for x in [gx - 14.0, gx + 14.0] { canvas.draw_circle((x, gy), 2.6, &glyph); }
+                }
+                TASKLET_APPEARANCE => {
+                    glyph.set_style(Style::Stroke).set_stroke_width(1.6);
+                    canvas.draw_round_rect(Rect::from_xywh(gx - 12.0, gy - 8.0, 24.0, 16.0), 3.0, 3.0, &glyph);
+                    glyph.set_style(Style::Fill);
+                    canvas.draw_round_rect(Rect::from_xywh(gx - 9.0, gy + 2.0, 11.0, 3.0), 1.5, 1.5, &glyph);
+                    canvas.draw_circle((gx + 7.0, gy + 3.5), 1.5, &glyph);
+                }
+                _ => if let Some(image) = &live.pet_avatar {
+                    let face = Rect::from_xywh(gx - 16.0, gy - 16.0, 32.0, 32.0);
+                    crate::pet_sprite::draw_part(canvas, image, None, face);
+                } else {
+                    crate::primitives::draw_pet_paw(canvas, gx, gy, ink);
+                },
             }
-
-            // 右侧文字
-            let tx = thumb.right + 12.0;
+            let tx = cr.left + 54.0;
             let tw = cr.right - tx - 10.0;
             fonts.draw_text(
                 canvas,
@@ -2765,7 +2757,16 @@ impl SettingsPanel {
             let success = self.glass_feedback.as_ref().is_some_and(|(last, _)| *last == action);
             self.material_button(canvas, assets, rect, if success { done } else { label }, action);
         }
-        if self.glass_target.is_some() {
+        if !config.regional_materials_active() {
+            let note = ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
+            if self.glass_target.is_some() {
+                assets.fonts.draw_text_centered_y(canvas, "仅液态玻璃支持独立配置", file_right + 8.0,
+                    target_rect.center_y(), card.right - file_right - 22.0, &note.align(TextAlign::Right));
+            } else if config.region_glass.values().any(|entry| entry.enabled) {
+                assets.fonts.draw_text_centered_y(canvas, "切回液态玻璃恢复独立配置", target_rect.right + 6.0,
+                    target_rect.center_y(), file_left - target_rect.right - 12.0, &note.align(TextAlign::Center));
+            }
+        } else if self.glass_target.is_some() {
             let track = Rect::from_xywh(card.right - 89.0, card.top + 9.0, 37.0, 22.0);
             let label = if editable { "独立配置" } else { "跟随全局" };
             assets.fonts.draw_text_centered_y(canvas, label, track.left - 100.0, track.center_y(), 88.0,
@@ -2777,8 +2778,6 @@ impl SettingsPanel {
             }
         }
 
-        // While global plain is active the stored regional material is dormant.
-        let editable = editable && (self.glass_target.is_none() || config.regional_materials_active());
         let header_live = self.collect_hits;
         self.collect_hits &= editable && self.glass_menu.is_none();
         let fields = |this: &mut Self| {
@@ -2956,66 +2955,50 @@ impl SettingsPanel {
         draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "顶部形态与实时预览");
         y += 22.0;
 
-        let stage_h = 74.0;
+        let stage_h = 62.0;
         let card1_h = stage_h + 56.0 * 2.0 + 54.0;
         theme::draw_surface(canvas, Rect::from_xywh(x, y, w, card1_h), 18.0, SurfaceRole::GroupCard);
 
         // 实时灵动岛微缩预览舞台
         let stage = Rect::from_xywh(x + 12.0, y + 12.0, w - 24.0, stage_h - 18.0);
-        theme::draw_surface(canvas, stage, 12.0, SurfaceRole::NestedCard);
-        let main_w: f32 = match store.cfg.island_width.as_str() {
-            "compact" => 116.0,
-            "wide" => 158.0,
-            _ => 136.0,
-        };
         let main_h = 22.0;
-        let main_x = match store.cfg.island_pos.as_str() {
-            "left" => stage.left + if store.cfg.multi_island { 54.0 } else { 14.0 },
-            "right" => stage.right - main_w - if store.cfg.multi_island { 54.0 } else { 14.0 },
-            _ => stage.center_x() - main_w * 0.5,
+        let main_y = y + (stage_h - main_h) * 0.5;
+        let inset = if store.cfg.multi_island { 62.0 } else { 14.0 };
+        let available = Rect::new(stage.left + inset, main_y, stage.right - inset, main_y + main_h);
+        // The miniature is printed on the settings panel, without a separate
+        // live desktop behind it. Use the panel's ink in automatic mode.
+        let preview_context = |region| {
+            let mut ctx = design_ctx.in_region(region);
+            if design_ctx.liquidglass_dark_ink() && ctx.liquidglass.ink == LiquidGlassInk::Interface {
+                ctx.liquidglass.ink = LiquidGlassInk::Dark;
+            }
+            ctx
         };
-        let main_y = stage.top + 10.0;
-        let main_r = Rect::from_xywh(main_x, main_y, main_w, main_h);
-        let main_path = crate::graphics::shape::outline(main_r, main_h * 0.5);
-        crate::graphics::surface::draw_preview_shell(canvas, &main_path);
+        let main_ctx = preview_context(Region::MainCapsule);
+        let main_r = main_ctx.scope(|| {
+            crate::island_view::compact::draw_settings_preview(canvas, assets, store, available)
+        });
 
         let mut dp = Paint::default();
         dp.set_anti_alias(true);
-        dp.set_color(theme::accent(AccentRole::Green));
-        canvas.draw_circle((main_r.left + 11.0, main_r.center_y()), 2.6, &dp);
-        fonts.draw_text_centered_y(canvas, "摸鱼中", main_r.left + 18.0, main_r.center_y(), 54.0, &design_ctx.text(TextScale::Micro, TextInk::Role(TextRole::Primary)));
-        fonts.draw_text_centered_y(
-            canvas,
-            "13° · 15:40",
-            main_r.right - 66.0,
-            main_r.center_y(),
-            58.0,
-            &design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right),
-        );
-
         if store.cfg.multi_island {
             let side_l = Rect::from_xywh(main_r.left - 34.0, main_y, 28.0, main_h);
-            let side_r = Rect::from_xywh(main_r.right + 6.0, main_y, 38.0, main_h);
+            let side_ctx = preview_context(Region::SideIsland);
+            let side_reading = side_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Primary));
+            let side_w = fonts.measure_width("68%", &side_reading).ceil() + 2.0;
+            let side_r = Rect::from_xywh(main_r.right + 6.0, main_y, side_w + 21.0, main_h);
             let lp = crate::graphics::shape::outline(side_l, main_h * 0.5);
             let rp = crate::graphics::shape::outline(side_r, main_h * 0.5);
-            crate::graphics::surface::draw_preview_shell(canvas, &lp);
-            crate::graphics::surface::draw_preview_shell(canvas, &rp);
+            side_ctx.scope(|| {
+                crate::graphics::surface::draw_preview_shell(canvas, &lp);
+                crate::graphics::surface::draw_preview_shell(canvas, &rp);
+            });
             dp.set_color(theme::accent(AccentRole::Orange));
             canvas.draw_circle((side_l.center_x(), side_l.center_y()), 3.5, &dp);
             dp.set_color(theme::accent(AccentRole::Blue));
             canvas.draw_circle((side_r.left + 10.0, side_r.center_y()), 2.6, &dp);
-            fonts.draw_text_centered_y(canvas, "68%", side_r.left + 15.0, side_r.center_y(), 20.0, &design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Primary)));
+            fonts.draw_text_centered_y(canvas, "68%", side_r.left + 15.0, side_r.center_y(), side_w, &side_reading);
         }
-
-        // 预览底部标尺提示
-        fonts.draw_text(
-            canvas,
-            "实时预览 · 调整下方对齐方式、宽度或多侧岛即时响应",
-            stage.left + 10.0,
-            stage.bottom - 16.0,
-            stage.width() - 20.0,
-            &design_ctx.text(TextScale::Micro, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Center),
-        );
 
         y += stage_h;
         canvas.draw_line((x + 14.0, y), (x + w - 14.0, y), &sep);
@@ -3035,7 +3018,7 @@ impl SettingsPanel {
 
         canvas.draw_line((x + 14.0, y), (x + w - 14.0, y), &sep);
         fonts.draw_text(canvas, "主岛胶囊宽度", x + 14.0, y + 11.0, 200.0, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-        fonts.draw_text(canvas, "保持连续曲率高度，按屏幕比例调节常态宽度", x + 14.0, y + 31.0, 260.0, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
+        fonts.draw_text(canvas, "固定内容较多时自动加宽", x + 14.0, y + 31.0, 260.0, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
         let w_sel = match store.cfg.island_width.as_str() { "compact" => 0, "wide" => 2, _ => 1 };
         let w_opts = ["紧凑", "标准", "宽阔"];
         let w_vals = ["compact", "normal", "wide"];
@@ -3058,10 +3041,10 @@ impl SettingsPanel {
         );
         y += 14.0;
         // 卡片 2：灵动岛小工具展示策略（固定 / 轮播 / 仅展开 / 隐藏）
-        draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "灵动岛小工具 · 固定 / 轮播 / 仅展开");
+        draw_section_title(canvas, fonts, x + 4.0, y + 2.0, w, "灵动岛小工具");
         y += 22.0;
 
-        let island_items: [(&'static str, &str, PluginIconKind, Color); 10] = [
+        let island_items: [(&'static str, &str, PluginIconKind, Color); 11] = [
             (MONITOR_WIDGET, "性能监控", PluginIconKind::Monitor, theme::accent(AccentRole::Cyan)),
             ("widget:tokens", "今日 Token", PluginIconKind::Quota, theme::accent(AccentRole::Cyan)),
             ("plugin:weather", "实况天气", PluginIconKind::Weather, theme::accent(AccentRole::Orange)),
@@ -3069,6 +3052,7 @@ impl SettingsPanel {
             ("plugin:netease-lyrics", "音乐", PluginIconKind::Netease, theme::accent(AccentRole::Red)),
             ("plugin:device-battery", "设备电量", PluginIconKind::Battery, theme::accent(AccentRole::Mint)),
             ("widget:inbox", "邮件收件箱", PluginIconKind::Mail, theme::accent(AccentRole::Blue)),
+            (crate::todo::WIDGET, "待办清单", PluginIconKind::Todo, theme::accent(AccentRole::Mint)),
             (POMODORO_WIDGET, "番茄专注", PluginIconKind::Pomodoro, theme::accent(AccentRole::Orange)),
             (COUNTDOWN_WIDGET, "倒计时", PluginIconKind::Countdown, theme::accent(AccentRole::Blue)),
             (greeting::WIDGET, greeting::NAME, PluginIconKind::Greeting, GREETING_ICON),
@@ -3100,16 +3084,14 @@ impl SettingsPanel {
             canvas.draw_line((x + 14.0, y), (x + w - 14.0, y), &sep);
             let mode = store.cfg.capsule.mode_of(key);
             let active = mode != "off";
-            let icon_r = Rect::from_xywh(x + 14.0, y + (row_h - 26.0) * 0.5, 26.0, 26.0);
+            let icon_r = Rect::from_xywh(x + 14.0, y + (row_h - 20.0) * 0.5, 20.0, 20.0);
             let tint = semantic::tint_pair(design_ctx, accent);
-            let fill = if active { tint.bg_tint } else { theme::surface_style(SurfaceRole::ControlWell).fill };
-            draw_swatch(canvas, icon_r, 8.0, fill);
             self.countdown_art.draw(
                 canvas,
                 icon,
                 icon_r.center_x(),
                 icon_r.center_y(),
-                13.5,
+                17.0,
                 if active { tint.fg } else { theme::text(TextRole::Tertiary) },
             );
             fonts.draw_text_centered_y(
@@ -3162,9 +3144,7 @@ impl SettingsPanel {
 
         // 桌面底边任务栏实时微缩预览舞台
         let stage = Rect::from_xywh(x + 12.0, y + 12.0, w - 24.0, stage_h - 18.0);
-        theme::draw_surface(canvas, stage, 12.0, SurfaceRole::NestedCard);
-        let bar = Rect::from_xywh(stage.left + 8.0, stage.bottom - 30.0, stage.width() - 16.0, 24.0);
-        theme::draw_surface(canvas, bar, 8.0, SurfaceRole::NestedCard);
+        let bar = Rect::from_xywh(stage.left + 8.0, stage.center_y() - 12.0, stage.width() - 16.0, 24.0);
 
         let frac = ((store.cfg.tasklet_width - 300.0) / 260.0).clamp(0.32, 1.0);
         let cap_w = (128.0 + frac * 116.0).min(bar.width() - 90.0);
@@ -3206,8 +3186,8 @@ impl SettingsPanel {
                     let sample = (right - 16.0, cap.center_y());
                     let ink = crate::account_quota_view::reading_ink_at(tint, sample, ground);
                     let spec = design_ctx.text(TextScale::SmallReading, TextInk::Color(ink));
-                    let width = (fonts.measure_width(&value, &spec) + 2.0).min(right - px - 15.0);
-                    if width >= 8.0 {
+                    let width = fonts.measure_width(&value, &spec).ceil() + 2.0;
+                    if width + 15.0 <= right - px {
                         let brand = crate::quota_data::agent_style(id).1;
                         assets.icons.draw_agent(canvas, id, right - width - 8.0, cap.center_y(), 11.0, theme::quota_icon_at(brand, sample, ground));
                         fonts.draw_text_centered_y(canvas, &value, right - width, cap.center_y(), width, &spec);
@@ -3296,16 +3276,14 @@ impl SettingsPanel {
             }
             let mode = store.cfg.tasklet_capsule.mode_of(key);
             let active = mode != "off";
-            let icon_r = Rect::from_xywh(x + 14.0, y + (row_h - 26.0) * 0.5, 26.0, 26.0);
+            let icon_r = Rect::from_xywh(x + 14.0, y + (row_h - 20.0) * 0.5, 20.0, 20.0);
             let tint = semantic::tint_pair(design_ctx, *accent);
-            let fill = if active { tint.bg_tint } else { theme::surface_style(SurfaceRole::ControlWell).fill };
-            draw_swatch(canvas, icon_r, 8.0, fill);
             self.countdown_art.draw(
                 canvas,
                 *icon,
                 icon_r.center_x(),
                 icon_r.center_y(),
-                13.5,
+                17.0,
                 if active { tint.fg } else { theme::text(TextRole::Tertiary) },
             );
             fonts.draw_text_centered_y(
@@ -3459,7 +3437,7 @@ impl SettingsPanel {
         let controls = Rect::from_xywh(x + 12.0, y + 9.0, 175.0, 28.0);
         let source = [None, Some("qq"), Some("wechat")][self.notice_filter];
         let items: Vec<_> = notices.items.iter().filter(|item| source.is_none_or(|source| item.source == source)).collect();
-        let card_h = 44.0 + if items.is_empty() { 51.0 } else { 56.0 * items.len() as f32 };
+        let card_h = 44.0 + if items.is_empty() { 51.0 } else { 56.0 * items.len() as f32 + 6.0 };
         theme::draw_surface(canvas, Rect::from_xywh(x, y, w, card_h), 20.0, SurfaceRole::GroupCard);
         let hovered = (0..3).find(|&i| self.hovered == Some(SettingsAction::NoticeFilter(i)));
         for (i, rect) in self.draw_seg_control(canvas, assets, "notice_filter", controls, &["全部", "QQ", "微信"], self.notice_filter, hovered).into_iter().enumerate() {
@@ -3470,26 +3448,37 @@ impl SettingsPanel {
         if items.is_empty() {
             fonts.draw_text(canvas, "暂无近期记录", x + 16.0, y + 54.0, w - 32.0, &design_ctx.text(TextScale::Body, TextInk::Role(TextRole::Secondary)));
         }
+        let mut previous_active = false;
         for (i, item) in items.iter().enumerate() {
             let top = y + 44.0 + i as f32 * 56.0;
             let qq = item.source == "qq";
-            let label = if qq { "QQ" } else { "微信" };
-            let pair = semantic::accent_pair(design_ctx, if qq { AccentRole::Blue } else { AccentRole::Green });
-            let icon = Rect::from_xywh(x + 13.0, top + 12.0, 30.0, 30.0);
-            draw_swatch(canvas, icon, 15.0, pair.bg_tint);
-            if qq {
-                assets.icons.draw_qq(canvas, icon.center_x(), icon.center_y(), 20.0);
-            } else {
-                crate::primitives::draw_notice_icon(canvas, &item.source, icon.center_x(), icon.center_y(), 21.0, pair.fg);
+            let action = history_action(item);
+            let row = Rect::from_xywh(x + 6.0, top, w - 12.0, 56.0);
+            let active = self.hovered.as_ref() == Some(&action) || self.pressed.as_ref() == Some(&action);
+            if active {
+                theme::draw_surface(canvas, row, 14.0, SurfaceRole::HoverSurface);
             }
-            let (title, body) = if qq && !store.cfg.detailed { ("QQ 消息", "有新内容待查看") }
-                else { (item.title.as_str(), item.body.as_str()) };
-            fonts.draw_text(canvas, &format!("{label}  {}  {title}", time_label(item.at)), x + 52.0, top + 8.0, w - 148.0,
+            let icon = Rect::from_xywh(x + 14.0, top + 14.0, 28.0, 28.0);
+            if qq {
+                assets.icons.draw_qq(canvas, icon.center_x(), icon.center_y(), 26.0);
+            } else {
+                crate::primitives::draw_notice_icon(canvas, &item.source, icon.center_x(), icon.center_y(), 26.0,
+                    theme::status_icon(theme::accent(AccentRole::Green)));
+            }
+            let (title, body) = history_text(item, store.cfg.detailed);
+            let left = icon.right + 10.0;
+            let right = x + w - 14.0;
+            if i > 0 && !previous_active && !active { canvas.draw_line((left, top), (right, top), &sep); }
+            previous_active = active;
+            let time = time_label(item.at);
+            let spec = design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Tertiary)).align(TextAlign::Right);
+            let time_w = fonts.measure_width(&time, &spec).ceil() + 1.0;
+            fonts.draw_text_centered_y(canvas, &time, right - time_w, top + 19.0, time_w, &spec);
+            fonts.draw_text_centered_y(canvas, title, left, top + 19.0, (right - left - time_w - 10.0).max(1.0),
                 &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-            fonts.draw_text(canvas, body, x + 52.0, top + 29.0, w - 148.0, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
-            let target = qq.then(|| item.id.clone()).filter(|_| item.opens_chat());
-            self.draw_notice_action(canvas, assets, Rect::from_xywh(x + w - 76.0, top + 13.0, 63.0, 28.0),
-                "打开", SettingsAction::OpenMessenger(if qq { "qq" } else { "wechat" }, target), true);
+            fonts.draw_text_centered_y(canvas, body, left, top + 37.0, (right - left).max(1.0),
+                &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
+            self.push_viewport_btn(row, action);
         }
         y + card_h + 10.0
     }
@@ -3631,21 +3620,33 @@ impl SettingsPanel {
         }
     }
 
+    // 滑入时画面在移动，命中表仍用终点坐标。移除操作等画面稳定且完整可见后再启用。
+    fn removal_visible(&self, rect: Rect) -> bool {
+        self.page_push.is_none() && self.plugin_push.is_none() && self.viewport_rect.contains(rect)
+    }
+
     fn track_button(&mut self, canvas: &Canvas, assets: &AssetLibrary, rect: Rect, title: &str, action: SettingsAction) {
         let design_ctx = StyleContext::current();
-        let highlight = match &action {
-            SettingsAction::ChooseTrackCredential(i) => self.track_selected == Some(*i),
-            SettingsAction::ToggleTrackComposer => !self.track_composer,
-            SettingsAction::Track(TrackAction::NewManual(..) | TrackAction::Open(..)) => true,
-            _ => false,
+        let selected = matches!(&action, SettingsAction::ChooseTrackCredential(i) if self.track_selected == Some(*i));
+        let role = match &action {
+            SettingsAction::ChooseTrackCredential(_) if selected => ButtonRole::Glass,
+            SettingsAction::ChooseTrackCredential(_) | SettingsAction::Track(TrackAction::NewBrowser(_)) => ButtonRole::Ghost,
+            SettingsAction::Track(TrackAction::NewManual(..) | TrackAction::CodexDevice) => ButtonRole::Solid,
+            SettingsAction::ToggleTrackComposer if self.track_composer => ButtonRole::Ghost,
+            SettingsAction::ToggleTrackComposer | SettingsAction::Track(TrackAction::Open(..)) => ButtonRole::Accent(AccentRole::Blue),
+            _ => ButtonRole::Glass,
         };
-        let style = ButtonStyle::themed(if highlight { ButtonRole::Accent(AccentRole::Blue) } else { ButtonRole::Glass });
-        let ink = style.label_ink();
-        self.draw_liquid_btn(canvas, rect, 11.0, style, &action, |c, r| {
+        let style = ButtonStyle::themed(role);
+        let ink = if selected { TextInk::Accent(AccentRole::Blue) }
+            else if role == ButtonRole::Ghost { TextInk::Role(TextRole::Primary) }
+            else { style.label_ink() };
+        self.draw_liquid_btn(canvas, rect, rect.height() * 0.5, style, &action, |c, r| {
             assets.fonts.draw_text_centered_y(c, title, r.left + 4.0, r.center_y(), r.width() - 8.0,
                 &design_ctx.text(TextScale::Label, ink).align(TextAlign::Center));
         });
-        self.push_viewport_btn(rect, action);
+        if !matches!(&action, SettingsAction::Track(TrackAction::Stop(..))) || self.removal_visible(rect) {
+            self.push_viewport_btn(rect, action);
+        }
     }
 
     fn draw_tab_agents(
@@ -3808,7 +3809,7 @@ impl SettingsPanel {
             let open_t = self.expand_progress(info.id, is_open);
             let det_full_h = if info.native_client.is_some() { 112.0 } else { 78.0 };
             let det_h = det_full_h * open_t;
-            row_heights.push((open_t, det_full_h, det_h));
+            row_heights.push((open_t, det_h));
             total_card_h += row_h + det_h;
         }
 
@@ -3824,8 +3825,9 @@ impl SettingsPanel {
 
         let mut ry = y;
         for (idx, info) in agents_snapshot.iter().enumerate() {
-            let (open_t, det_full_h, det_h) = row_heights[idx];
-            if idx > 0 {
+            let (open_t, det_h) = row_heights[idx];
+            let hovering = |id| self.hovered == Some(SettingsAction::ToggleLocalAgentExpand(id));
+            if idx > 0 && !hovering(info.id) && !hovering(agents_snapshot[idx - 1].id) {
                 canvas.draw_line((inner_x, ry), (x + w - 14.0, ry), &sep);
             }
 
@@ -3893,7 +3895,6 @@ impl SettingsPanel {
                 canvas.save();
                 canvas.clip_rect(det_rect, ClipOp::Intersect, true);
                 let dy = ry + row_h;
-                theme::draw_surface(canvas, Rect::from_xywh(inner_x, dy + 2.0, inner_w, det_full_h - 10.0), 12.0, SurfaceRole::NestedCard);
                 let meta = format!("接入方式：{}   ·   配置文件：{}", info.via, info.file_shown);
                 fonts.draw_text(
                     canvas,
@@ -3935,7 +3936,9 @@ impl SettingsPanel {
                             &design_ctx.text(TextScale::Label, label_ink).align(TextAlign::Center),
                         );
                     });
-                    if open_t > 0.65 {
+                    if self.expanded_agent == Some(info.id) && btn_r.bottom <= det_rect.bottom
+                        && btn_r.top >= self.viewport_rect.top && btn_r.bottom <= self.viewport_rect.bottom
+                        && (!disconnect || self.removal_visible(btn_r)) {
                         self.push_viewport_btn(btn_r, act);
                     }
 
@@ -3952,7 +3955,8 @@ impl SettingsPanel {
                                 &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).align(TextAlign::Center),
                             );
                         });
-                        if open_t > 0.65 {
+                        if self.expanded_agent == Some(info.id) && re_r.bottom <= det_rect.bottom
+                            && re_r.top >= self.viewport_rect.top && re_r.bottom <= self.viewport_rect.bottom {
                             self.push_viewport_btn(re_r, re_act);
                         }
                     }
@@ -4030,18 +4034,15 @@ impl SettingsPanel {
             self.push_viewport_btn(rect, open.clone());
             self.chip_progress(&format!("plugin.link.{id}"), self.hovered.as_ref() == Some(&open))
         } else { 0.0 };
-        let face = theme::surface_style(SurfaceRole::GroupCard)
-            .mix(theme::surface_style(SurfaceRole::HoverSurface), highlight);
-        theme::draw_styled_surface(canvas, rect, 16.0, face);
+        let face = theme::surface_style(SurfaceRole::HoverSurface).opacity(highlight);
+        if highlight > 0.0 { theme::draw_styled_surface(canvas, rect, 16.0, face); }
 
         let tint = semantic::tint_pair(design_ctx, accent);
-        let size = if featured { 36.0 } else { 32.0 };
+        let size = if featured { 26.0 } else { 22.0 };
         let cy = if featured { rect.center_y() } else { rect.top + 27.0 };
         let icon_box = Rect::from_xywh(rect.left + 13.0, cy - size * 0.5, size, size);
-        let well = theme::surface_style(SurfaceRole::ControlWell).fill;
-        draw_swatch(canvas, icon_box, 10.0, lerp_color(well, tint.bg_tint, enabled));
         let ink = lerp_color(semantic::color(design_ctx, ColorRole::Disabled), tint.fg, enabled);
-        self.countdown_art.draw(canvas, icon, icon_box.center_x(), cy, if featured { 18.0 } else { 16.5 }, ink);
+        self.countdown_art.draw(canvas, icon, icon_box.center_x(), cy, size, ink);
 
         let switch = Rect::from_xywh(rect.right - 53.0, cy - 12.0, 40.0, 24.0);
         let hit = switch.with_outset((4.0, 6.0));
@@ -4071,15 +4072,12 @@ impl SettingsPanel {
         let status_ink = if !on { muted } else if featured || matches!(id, "monitor" | "weather" | crate::todo::ID) {
             semantic::dynamic_ink(design_ctx, accent, face.fill)
         } else { secondary };
-        let mut reading = design_ctx.text(TextScale::SmallReading, TextInk::Color(status_ink));
+        let reading = design_ctx.text(TextScale::SmallReading, TextInk::Color(status_ink));
         if featured {
             let max_w = (available - title_w - 36.0).max(0.0);
-            let w = (fonts.measure_width(status, &reading).ceil() + 16.0).min(max_w);
+            let w = (fonts.measure_width(status, &reading).ceil() + 2.0).min(max_w);
             if w > 24.0 {
-                let badge = Rect::from_xywh(hit.left - w - 10.0, cy - 10.0, w, 20.0);
-                reading.color = crate::primitives::draw_status_pill(canvas, badge, status_ink,
-                    if on { tint.bg_tint } else { well }, 0.0, 1.0);
-                fonts.draw_text_centered_y(canvas, status, badge.left + 5.0, cy, w - 10.0, &reading.align(TextAlign::Center));
+                fonts.draw_text_centered_y(canvas, status, hit.left - w - 10.0, cy, w, &reading.align(TextAlign::Right));
             }
             fonts.draw_text_centered_y(canvas, desc, tx, cy + 10.0, available - w - 12.0,
                 &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
@@ -4406,16 +4404,23 @@ impl SettingsPanel {
         y += 20.0;
 
         let readings = TaskletReadings::read(cfg, true, mon, hw);
-        let full = readings.widths().0;
+        let taskbar_ctx = design_ctx.in_region(Region::TaskbarCapsule).in_slot(PluginSlot::TaskbarWidget);
+        let full = taskbar_ctx.scope(|| readings.widths(fonts).0);
         let occupied = full.iter().sum::<f32>();
         let preview = Rect::from_xywh(x, y, w, 44.0);
         theme::draw_surface(canvas, preview, 13.0, SurfaceRole::GroupCard);
         if occupied > 0.0 {
             let capsule = Rect::from_xywh(x + 9.0, preview.center_y() - 16.0, occupied + 16.0, 32.0);
-            crate::graphics::surface::draw_preview_shell(canvas, &crate::graphics::shape::outline(capsule, 16.0));
-            readings.draw(canvas, fonts, capsule.left + 8.0, capsule.center_y(), full);
-            fonts.draw_text_centered_y(canvas, &format!("{occupied:.0} px"), preview.right - 82.0, preview.center_y(), 69.0,
-                &design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
+            taskbar_ctx.scope(|| {
+                crate::graphics::surface::draw_preview_shell(canvas, &crate::graphics::shape::outline(capsule, 16.0));
+                readings.draw(canvas, fonts, capsule.left + 8.0, capsule.center_y(), full);
+            });
+            let count = format!("{occupied:.0} DIP");
+            let spec = design_ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right);
+            let room = preview.right - 13.0 - capsule.right - 10.0;
+            if fonts.measure_width(&count, &spec).ceil() + 2.0 <= room {
+                fonts.draw_text_centered_y(canvas, &count, capsule.right + 10.0, preview.center_y(), room, &spec);
+            }
         } else {
             let label = if cfg.plugin_on("monitor") { "暂无可显示的读数" } else { "性能监控已停用" };
             fonts.draw_text_centered_y(canvas, label, x + 12.0, preview.center_y(), w - 24.0,
@@ -4424,14 +4429,14 @@ impl SettingsPanel {
         y += 52.0;
         let m = &cfg.monitor;
         let tasklet = [
-            ("cpu", "CPU 占用", m.cpu, Metric::Cpu.theme()),
-            ("mem", "内存占用", m.mem, Metric::Memory.theme()),
-            ("gpu", "GPU 占用", m.gpu, Metric::Gpu.theme()),
-            ("temperature", "CPU 温度", m.temperature, theme::accent(AccentRole::Orange)),
-            ("net", "实时网速", m.net, theme::accent(AccentRole::Mint)),
-            ("disk", "系统盘", m.disk, Metric::Disk.theme()),
-            ("battery", "电池电量", m.battery, theme::accent(AccentRole::Green)),
-            ("clock", "系统时钟", m.clock, theme::text(TextRole::Secondary)),
+            ("cpu", "CPU 占用", m.cpu),
+            ("mem", "内存占用", m.mem),
+            ("gpu", "GPU 占用", m.gpu),
+            ("temperature", "CPU 温度", m.temperature),
+            ("net", "实时网速", m.net),
+            ("disk", "系统盘", m.disk),
+            ("battery", "电池电量", m.battery),
+            ("clock", "系统时钟", m.clock),
         ];
         y = self.draw_monitor_switch_grid(canvas, assets, x, y, w, false, &tasklet);
         y += 13.0;
@@ -4439,47 +4444,53 @@ impl SettingsPanel {
         y += 20.0;
         let c = &m.card;
         let card = [
-            ("chart", "60 秒脉冲波形", c.chart, theme::accent(AccentRole::Cyan)),
-            ("processes", "应用占用排行", c.processes, theme::accent(AccentRole::Blue)),
-            ("cpu", "CPU 与核心柱", c.cpu, theme::accent(AccentRole::Cyan)),
-            ("gpu", "显卡与显存", c.gpu, theme::accent(AccentRole::Purple)),
-            ("mem", "内存占用", c.mem, theme::accent(AccentRole::Blue)),
-            ("temperature", "温度与功耗", c.temperature, theme::accent(AccentRole::Orange)),
-            ("disk_io", "磁盘实时读写", c.disk_io, theme::accent(AccentRole::Pink)),
-            ("net", "实时网速", c.net, theme::accent(AccentRole::Mint)),
-            ("disk", "磁盘容量详单", c.disk, theme::accent(AccentRole::Purple)),
-            ("disk_temp", "硬盘温度", c.disk_temp, theme::accent(AccentRole::Orange)),
-            ("uptime", "运行时间", c.uptime, theme::text(TextRole::Secondary)),
-            ("clock", "系统时钟", c.clock, theme::text(TextRole::Secondary)),
+            ("chart", "60 秒脉冲波形", c.chart),
+            ("processes", "应用占用排行", c.processes),
+            ("cpu", "CPU 与核心柱", c.cpu),
+            ("gpu", "显卡与显存", c.gpu),
+            ("mem", "内存占用", c.mem),
+            ("temperature", "温度与功耗", c.temperature),
+            ("disk_io", "磁盘实时读写", c.disk_io),
+            ("net", "实时网速", c.net),
+            ("disk", "磁盘容量详单", c.disk),
+            ("disk_temp", "硬盘温度", c.disk_temp),
+            ("uptime", "运行时间", c.uptime),
+            ("clock", "系统时钟", c.clock),
         ];
         self.draw_monitor_switch_grid(canvas, assets, x, y, w, true, &card)
     }
 
     fn draw_monitor_switch_grid(&mut self, canvas: &Canvas, assets: &AssetLibrary,
-        x: f32, y: f32, w: f32, card: bool, entries: &[(&'static str, &str, bool, Color)],
+        x: f32, y: f32, w: f32, card: bool, entries: &[(&'static str, &str, bool)],
     ) -> f32 {
-        let design_ctx = StyleContext::current();
-        let gap = 7.0;
-        let row_h = 36.0;
+        let label_spec = StyleContext::current().text(TextScale::Body, TextInk::Role(TextRole::Primary));
+        let gap = 16.0;
+        let row_h = 40.0;
         let width = (w - gap) * 0.5;
-        for (i, &(item, label, on, accent)) in entries.iter().enumerate() {
+        let mut divider = Paint::default();
+        divider.set_color(theme::divider());
+        for (i, &(item, label, on)) in entries.iter().enumerate() {
             let rect = Rect::from_xywh(x + (i % 2) as f32 * (width + gap),
-                y + (i / 2) as f32 * (row_h + gap), width, row_h);
+                y + (i / 2) as f32 * row_h, width, row_h);
             let action = SettingsAction::ToggleMonitor { card, item };
             let hover = self.hovered.as_ref() == Some(&action);
             let pressed = self.pressed.as_ref() == Some(&action);
-            let (knob, background) = self.switch_state(&monitor_switch_key(card, item), on);
-            theme::draw_surface(canvas, rect, 12.0, if hover { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard });
-            let mut ink = Paint::default();
-            ink.set_anti_alias(true).set_color(lerp_color(theme::text(TextRole::Tertiary), accent, background));
-            canvas.draw_circle((rect.left + 13.0, rect.center_y()), 2.5, &ink);
-            assets.fonts.draw_text_centered_y(canvas, label, rect.left + 23.0, rect.center_y(),
-                width - 78.0, &design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary)));
+            if hover || pressed {
+                theme::draw_surface(canvas, rect, 12.0, SurfaceRole::HoverSurface);
+            } else if i >= 2 {
+                let above = SettingsAction::ToggleMonitor { card, item: entries[i - 2].0 };
+                if self.hovered.as_ref() != Some(&above) && self.pressed.as_ref() != Some(&above) {
+                    canvas.draw_line((rect.left + 9.0, rect.top), (rect.right - 9.0, rect.top), &divider);
+                }
+            }
+            assets.fonts.draw_text_centered_y(canvas, label, rect.left + 9.0, rect.center_y(), width - 66.0, &label_spec);
             let switch = Rect::from_xywh(rect.right - 48.0, rect.center_y() - 11.0, 39.0, 22.0);
-            self.draw_toggle(canvas, switch, rect, &monitor_switch_key(card, item), &action, on, (knob, background), (hover, pressed));
+            let key = monitor_switch_key(card, item);
+            let state = self.switch_state(&key, on);
+            self.draw_toggle(canvas, switch, rect, &key, &action, on, state, (hover, pressed));
             self.push_viewport_btn(rect, action);
         }
-        y + entries.len().div_ceil(2) as f32 * (gap + row_h)
+        y + entries.len().div_ceil(2) as f32 * row_h
     }
 
     /// 插件二级设置子视图（顶部返回胶囊 + 插件标题头与总开关 + 该插件专属设置卡片）
@@ -4580,9 +4591,8 @@ impl SettingsPanel {
             glow.set_color(theme::opacity(pair.bg_tint, bg_p));
             canvas.draw_round_rect(head_r, 18.0, 18.0, &glow);
         }
-        let icon_r = Rect::from_xywh(head_r.left + 14.0, head_r.center_y() - 19.0, 38.0, 38.0);
-        draw_swatch(canvas, icon_r, 11.0, pair.bg_tint);
-        self.countdown_art.draw(canvas, icon, icon_r.center_x(), icon_r.center_y(), 19.0, pair.fg);
+        let icon_r = Rect::from_xywh(head_r.left + 14.0, head_r.center_y() - 13.0, 26.0, 26.0);
+        self.countdown_art.draw(canvas, icon, icon_r.center_x(), icon_r.center_y(), icon_r.width(), pair.fg);
 
         fonts.draw_text(canvas, title, icon_r.right + 12.0, head_r.top + 14.0, w - 140.0, &StyleContext::current().text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
         fonts.draw_text(canvas, subtitle, icon_r.right + 12.0, head_r.top + 36.0, w - 140.0, &StyleContext::current().text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
@@ -4757,6 +4767,24 @@ impl SettingsPanel {
 
 }
 
+// 微信与无会话目标的 QQ 共用打开来源的行为，仍需按消息区分悬停与按下。
+fn history_action(item: &crate::messenger::Message) -> SettingsAction {
+    let qq = item.source == "qq";
+    SettingsAction::OpenRecentMessage {
+        source: if qq { "qq" } else { "wechat" },
+        id: item.id.clone(),
+        chat: qq && item.opens_chat(),
+    }
+}
+
+fn history_text(item: &crate::messenger::Message, detailed: bool) -> (&str, &str) {
+    let source = if item.source == "qq" { "QQ 消息" } else { "微信消息" };
+    if !detailed { return (source, "有新内容待查看"); }
+    let title = if item.title.is_empty() { source } else { &item.title };
+    let body = if item.body.is_empty() { "新消息" } else { &item.body };
+    (title, body)
+}
+
 fn draw_swatch(canvas: &Canvas, rect: Rect, radius: f32, color: Color) {
     let mut paint = Paint::default();
     paint.set_anti_alias(true).set_color(color);
@@ -4840,12 +4868,28 @@ mod tests {
         let mut app = crate::AppHost::new(false);
         let assets = AssetLibrary::load();
         let mut surface = skia_safe::surfaces::raster_n32_premul((604, 446)).unwrap();
-        for manual in [false, true] {
-            panel.track_credentials = manual;
+        for method in [TrackMethod::Browser, TrackMethod::DeviceCode, TrackMethod::Credential] {
             panel.render(surface.canvas(), &assets, Rect::from_wh(604.0, 446.0), &app.store,
                 &app.quota, &app.live, &app.hub, &app.hw_snap, &app.sysmon);
-            assert!(panel.buttons.iter().any(|b| matches!(b.action,
-                SettingsAction::Track(TrackAction::NewBrowser("codex")))));
+            let tab = panel.buttons.iter().find(|b| b.action == SettingsAction::SetTrackMethod(method)).unwrap().rect;
+            panel.on_mouse_down(tab.center_x(), tab.center_y());
+            panel.on_mouse_up(tab.center_x(), tab.center_y(), &mut app.store, &mut app.quota, &app.hub, &app.mail,
+                &mut app.clipboard, &mut app.live);
+            panel.render(surface.canvas(), &assets, Rect::from_wh(604.0, 446.0), &app.store,
+                &app.quota, &app.live, &app.hub, &app.hw_snap, &app.sysmon);
+            assert_eq!(panel.track_method, method);
+            for (id, _) in tracked_accounts::BROWSER_PROVIDERS {
+                assert_eq!(panel.buttons.iter().filter(|b| b.action ==
+                    SettingsAction::Track(TrackAction::NewBrowser(id))).count(), usize::from(method == TrackMethod::Browser));
+            }
+            assert_eq!(panel.buttons.iter().filter(|b| b.action ==
+                SettingsAction::Track(TrackAction::CodexDevice)).count(), usize::from(method == TrackMethod::DeviceCode));
+            for i in 0..tracked_accounts::MANUAL_PROVIDERS.len() {
+                assert_eq!(panel.buttons.iter().filter(|b| b.action ==
+                    SettingsAction::ChooseTrackCredential(i)).count(), usize::from(method == TrackMethod::Credential));
+            }
+            assert!(panel.buttons.iter().any(|b| b.action == SettingsAction::ToggleTrackRealm));
+            assert!(panel.buttons.iter().any(|b| b.action == SettingsAction::ToggleTrackComposer));
             assert!(!panel.buttons.iter().any(|b| matches!(b.action,
                 SettingsAction::Track(TrackAction::NewManual(..)))));
         }
@@ -4890,6 +4934,113 @@ mod tests {
             assert_eq!(panel.scroll_y[APPEARANCE_TAB], 0.0);
             assert!(panel.page_push.is_none() && panel.look_push.is_none());
             assert!(panel.tab_slider.is_settled());
+        }
+    }
+
+    #[test]
+    fn account_removal_requires_an_unclipped_button_and_a_settled_page() {
+        let mut panel = SettingsPanel::new();
+        let assets = AssetLibrary::load();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((260, 120)).unwrap();
+        panel.viewport_rect = Rect::from_wh(260.0, 120.0);
+        panel.collect_hits = true;
+        let action = SettingsAction::Track(TrackAction::Stop("codex".into(), "first".into()));
+        let visible = Rect::from_xywh(12.0, 32.0, 82.0, 28.0);
+        panel.select_tab(AGENTS_TAB);
+        panel.track_button(surface.canvas(), &assets, visible, "取消追踪", action.clone());
+        assert!(panel.buttons.is_empty());
+        panel.tick(0.016, true);
+        for y in [-3.0, 105.0] {
+            let clipped = Rect::from_xywh(12.0, y, 82.0, 28.0);
+            panel.track_button(surface.canvas(), &assets, clipped, "取消追踪", action.clone());
+            assert!(panel.buttons.is_empty());
+        }
+        panel.track_button(surface.canvas(), &assets, visible, "取消追踪", action.clone());
+        assert_eq!(panel.buttons.len(), 1);
+        assert_eq!(panel.buttons[0].action, action);
+    }
+
+    #[test]
+    fn recent_message_hits_keep_row_identity_and_qq_target() {
+        let action = |id, source| history_action(&crate::messenger::preview_message(id, source, "小明", "周末见", 1, None));
+        assert_ne!(action("a", "wechat"), action("b", "wechat"));
+        assert_eq!(action("a", "wechat"), SettingsAction::OpenRecentMessage { source: "wechat", id: "a".into(), chat: false });
+        assert_eq!(action("b", "qq"), SettingsAction::OpenRecentMessage { source: "qq", id: "b".into(), chat: true });
+    }
+
+    #[test]
+    fn monitor_rows_preserve_both_column_hits_without_resting_tiles() {
+        let assets = AssetLibrary::load();
+        let rows = [("cpu", "CPU", true), ("gpu", "GPU", false), ("clock", "时钟", true)];
+        for (material, _) in SHELL_CHOICES {
+            let mut ctx = StyleContext::current().in_region(Region::SettingsPanel);
+            ctx.material = material;
+            ctx.scope(|| {
+                let mut panel = SettingsPanel::new();
+                panel.viewport_rect = Rect::from_wh(480.0, 100.0);
+                panel.collect_hits = true;
+                let mut surface = skia_safe::surfaces::raster_n32_premul((480, 100)).unwrap();
+                surface.canvas().clear(Color::TRANSPARENT);
+                panel.draw_monitor_switch_grid(surface.canvas(), &assets, 0.0, 0.0, 480.0, false, &rows);
+                let pixels = surface.peek_pixels().unwrap();
+                for (item, _, _) in rows {
+                    let action = SettingsAction::ToggleMonitor { card: false, item };
+                    let hit = panel.buttons.iter().find(|b| b.action == action).unwrap().rect;
+                    assert_eq!(pixels.get_color(((hit.left + 4.0) as i32, hit.center_y() as i32)).a(), 0);
+                    panel.on_mouse_down(hit.left + 12.0, hit.center_y());
+                    assert_eq!(panel.pressed, Some(action));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn resting_history_respects_message_privacy_for_all_sources() {
+        for source in ["qq", "wechat"] {
+            let item = crate::messenger::preview_message("fixture", source, "小明", "周末见", 1, None);
+            assert_eq!(history_text(&item, true), ("小明", "周末见"));
+            let (title, body) = history_text(&item, false);
+            assert!(!title.contains("小明") && !body.contains("周末见"));
+            assert!(!title.is_empty() && !body.is_empty());
+        }
+    }
+
+    #[test]
+    fn resting_appearance_sections_keep_only_the_selected_surface() {
+        let mut app = crate::AppHost::new(false);
+        app.live.pet_avatar = None;
+        let mut panel = SettingsPanel::new();
+        panel.look_subtab = ISLAND_APPEARANCE;
+        panel.viewport_rect = Rect::from_wh(554.0, 410.0);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((554, 410)).unwrap();
+        surface.canvas().clear(Color::TRANSPARENT);
+        panel.draw_look_sections(surface.canvas(), &AssetLibrary::load(), 0.0, 0.0, 554.0,
+            &app.store, &app.live, &app.quota);
+        let pixels = surface.peek_pixels().unwrap();
+        assert!(pixels.get_color((12, 30)).a() > 0, "selected section");
+        for x in [188, 376] {
+            assert_eq!(pixels.get_color((x + 8, 30)).a(), 0, "idle section has no outer frame");
+            assert_eq!(pixels.get_color((x + 24, 15)).a(), 0, "no thumbnail backdrop");
+            assert!((20..46).any(|y| (x + 12..x + 58).any(|i| pixels.get_color((i, y)).a() > 0)),
+                "the section has a recognizable glyph even without a pet");
+        }
+    }
+
+    #[test]
+    fn resting_plugin_icon_has_no_decorative_background_even_when_disabled() {
+        let assets = AssetLibrary::load();
+        for on in [false, true] {
+            let mut panel = SettingsPanel::new();
+            let card = Rect::from_wh(270.0, 84.0);
+            panel.viewport_rect = card;
+            let mut surface = skia_safe::surfaces::raster_n32_premul((270, 84)).unwrap();
+            surface.canvas().clear(Color::TRANSPARENT);
+            panel.draw_plugin_bento_card(surface.canvas(), &assets, card, "weather", "实况天气", "气温折线",
+                "昆明", PluginIconKind::Weather, theme::accent(AccentRole::Orange), on, false, true);
+            let pixels = surface.peek_pixels().unwrap();
+            assert_eq!(pixels.get_color((8, 27)).a(), 0, "no resting tile");
+            assert_eq!(pixels.get_color((29, 13)).a(), 0, "no swatch behind a plugin icon");
+            assert!((17..37).any(|y| (18..40).any(|x| pixels.get_color((x, y)).a() > 0)));
         }
     }
 
@@ -4962,6 +5113,95 @@ mod tests {
                 std::fs::write(std::path::PathBuf::from(dir).join(format!("{region:?}.png")), png.as_bytes()).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn material_page_suspends_regional_glass_until_global_liquid_glass_returns() {
+        let dir = std::env::temp_dir().join(format!("ciallo-region-glass-{}-{}", std::process::id(), crate::todo::now_ms()));
+        let paths = || crate::config::DataPaths::for_program(dir.clone(), Some(dir.join("profile")));
+        let mut app = crate::AppHost::with_store(false, ConfigStore::load_from(paths()));
+        let mut panel = SettingsPanel::new();
+        panel.material_section_for_preview(OUTER_GLASS);
+        // Each capture represents the settled selection, not the first frame of the tab slide.
+        panel.sync_liquid(true, true);
+        let width = SETTINGS_W - 50.0;
+        panel.viewport_rect = Rect::from_wh(width, 350.0);
+        let assets = AssetLibrary::load();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((width as i32 * 2, 700)).unwrap();
+        surface.canvas().scale((2.0, 2.0));
+        let mut paint = |panel: &mut SettingsPanel, app: &crate::AppHost| {
+            panel.buttons.clear();
+            panel.liquid.invalidate_layout();
+            surface.canvas().clear(colors::rgb(22, 29, 40));
+            let config = &app.store.cfg;
+            UiCtx::from_config(config, Region::SettingsPanel).scope(|| {
+                panel.draw_tab_material(surface.canvas(), &assets, 0.0, 0.0, width, &app.store);
+            });
+            if panel.glass_target.is_none() && !panel.glass_menu_visible() {
+                if let Some(dir) = std::env::var_os("CIALLO_GLASS_FILE_PREVIEW") {
+                    let png = surface.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, 100).unwrap();
+                    let name = format!("overrides-{:?}.png", config.shell_material());
+                    std::fs::write(std::path::PathBuf::from(dir).join(name), png.as_bytes()).unwrap();
+                }
+            }
+        };
+        let click = |panel: &mut SettingsPanel, app: &mut crate::AppHost, action: SettingsAction| {
+            let hit = panel.buttons.iter().find(|button| button.action == action).expect("missing material action").rect;
+            assert!(!panel.buttons.iter().any(|button| button.action != action && button.rect.intersects(hit)));
+            panel.on_mouse_down(hit.center_x(), hit.center_y());
+            assert_eq!(panel.pressed.as_ref(), Some(&action));
+            panel.on_mouse_up(hit.center_x(), hit.center_y(), &mut app.store, &mut app.quota, &app.hub, &app.mail,
+                &mut app.clipboard, &mut app.live);
+        };
+        let main = Region::MainCapsule;
+        let side = Region::SideIsland;
+        app.store.cfg.set_shell_material(ShellMaterial::LiquidGlass);
+        for region in [main, side, Region::TaskbarPopup] { app.store.cfg.copy_global_glass(region); }
+        app.store.cfg.region_glass.get_mut(&main).unwrap().liquid_shell.liquidglass.outer_shadow.amount = 37;
+        app.store.cfg.region_glass.get_mut(&Region::TaskbarPopup).unwrap().material = ShellMaterial::Plain;
+        let before = app.store.cfg.region_glass.clone();
+        let initial = app.store.cfg.glass_config();
+        paint(&mut panel, &app);
+        for material in [ShellMaterial::DarkGlass, ShellMaterial::Plain] {
+            click(&mut panel, &mut app, SettingsAction::SetShellMaterial(material));
+            paint(&mut panel, &app);
+            assert_eq!(app.store.cfg.shell_material(), material);
+            assert_eq!(app.store.cfg.region_glass, before);
+            let table = app.store.cfg.glass_config().for_rendering();
+            for region in before.keys().copied() { assert_eq!(table.resolve(region).material, material); }
+            panel.select_glass_target(Some(main));
+            assert!(panel.editable_glass(&mut app.store.cfg).is_none());
+            panel.glass_drag = Some((GlassEffect::Blur, 81));
+            let mut preview = app.store.cfg.glass_config();
+            panel.preview_glass_profiles(&app.store.cfg, &mut preview);
+            assert_eq!(preview.sample.take(), Some(app.store.cfg.global_glass()));
+            assert_eq!(preview, app.store.cfg.glass_config());
+            panel.cancel_liquid();
+            panel.glass_menu = Some(GlassMenu::Options);
+            paint(&mut panel, &app);
+            assert!(!panel.glass_menu_visible());
+            assert!(!panel.buttons.iter().any(|button| matches!(button.action,
+                SettingsAction::ToggleGlassOverride | SettingsAction::SetShellMaterial(_)
+                | SettingsAction::CopyGlobalGlass | SettingsAction::FollowGlobalGlass
+                | SettingsAction::ToggleGlassMenu(GlassMenu::Options))));
+            assert!(panel.buttons.iter().any(|button| button.action == SettingsAction::ImportGlass));
+            assert!(panel.buttons.iter().any(|button| button.action == SettingsAction::ExportGlass));
+            panel.select_glass_target(None);
+            paint(&mut panel, &app);
+            click(&mut panel, &mut app, SettingsAction::SetShellMaterial(ShellMaterial::LiquidGlass));
+            assert_eq!(app.store.cfg.glass_config(), initial);
+            assert_eq!(app.store.cfg.region_glass, before);
+            paint(&mut panel, &app);
+        }
+        panel.select_glass_target(Some(main));
+        paint(&mut panel, &app);
+        assert!(panel.buttons.iter().any(|button| button.action == SettingsAction::ToggleGlassOverride));
+        drop(app);
+        let store = ConfigStore::load_from(paths());
+        assert_eq!(store.cfg.region_glass, before);
+        assert_eq!(store.cfg.glass_config(), initial);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

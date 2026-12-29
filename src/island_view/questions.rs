@@ -82,10 +82,11 @@ impl IslandView {
         }
     }
 
-    pub(super) fn question_action(&mut self, id: u64, action: Action, hub: &AgentHub, main_w: f32) {
+    pub(super) fn question_action(&mut self, key: crate::agent_hub::AskKey, action: Action, hub: &AgentHub, main_w: f32) {
+        let id = key.id;
         let Some(ask) = self
             .active_ask(hub)
-            .filter(|a| a.ask_id == id && !a.sending && !a.questions.is_empty())
+            .filter(|a| a.key() == key && !a.sending && !a.questions.is_empty())
         else {
             return;
         };
@@ -113,7 +114,8 @@ impl IslandView {
             }
             Action::Collapse => self.close_question(main_w),
             Action::Open => {
-                if hub.open_notice(id) {
+                if !d.composing.is_empty() { return; }
+                if hub.open_notice(&ask) {
                     self.close_question(main_w);
                 } else {
                     d.error = "未找到客户端，已保留答案";
@@ -121,7 +123,7 @@ impl IslandView {
             }
             Action::Submit | Action::Skip => {
                 let skip = action == Action::Skip;
-                if !skip && (!d.ready(&ask.questions) || !d.composing.is_empty()) {
+                if (skip && !ask.can_skip()) || !d.composing.is_empty() || (!skip && !d.ready(&ask.questions)) {
                     return;
                 }
                 if ask.direct {
@@ -150,10 +152,19 @@ impl IslandView {
         }
     }
 
+    fn question_layout(&self, q: &Question, width: f32) -> (TextSpec, f32, f32) {
+        let title = StyleContext::current().text(TextScale::Heading,
+            TextInk::Role(TextRole::Primary)).emphasized(true);
+        let wrap = self.assets.fonts.measure_width(&q.text, &title) > width - 40.0 || q.text.contains('\n');
+        let row_h = if q.options.iter().any(|(_, note)| !note.is_empty()) { 44.0 } else { 36.0 };
+        (title, if wrap { 94.0 } else { 75.0 }, row_h)
+    }
+
     pub(super) fn form_height(&self, ask: &PendingAskView) -> f32 {
         let page = self.question_drafts.get(&ask.ask_id).map_or(0, |d| d.page);
-        ask.questions.get(page).map_or(174.0, |q| {
-            198.0 + 36.0 * q.options.len().min(3) as f32 - if q.custom { 0.0 } else { 36.0 }
+        ask.questions.get(page).map_or_else(|| self.approval_height(ask), |q| {
+            let (_, top, row_h) = self.question_layout(q, (self.viewport.1 - self.viewport.0).min(424.0));
+            top + row_h * q.options.len().min(3) as f32 + if q.custom { 91.0 } else { 53.0 }
         })
     }
 
@@ -238,7 +249,7 @@ impl IslandView {
                 } else {
                     Action::Submit
                 };
-                self.question_action(ask.ask_id, action, hub, main_w);
+                self.question_action(ask.key(), action, hub, main_w);
             }
             _ => return false,
         }
@@ -255,6 +266,12 @@ impl IslandView {
         let ctx = StyleContext::current();
         let assets = self.assets.clone();
         let fonts = &assets.fonts;
+        if interactive && !ask.sending {
+            self.register_btn(rect, 32.0, ClickTarget::Question(ask.key(), Action::Open));
+        }
+        let page = self.question_drafts.get(&ask.ask_id).map_or(0, |d| d.page)
+            .min(ask.questions.len() - 1);
+        let (title, top_offset, row_h) = self.question_layout(&ask.questions[page], rect.width());
         let d = self.question_drafts.entry(ask.ask_id).or_default();
         d.sync(&ask.questions);
         let q = &ask.questions[d.page];
@@ -264,106 +281,66 @@ impl IslandView {
         let count = q.options.len();
         let offset = d.offset.min(count.saturating_sub(3));
         let ready = d.ready(&ask.questions) && d.composing.is_empty();
-        let x = rect.left + 17.0;
+        let x = rect.left + 14.0;
         let y = rect.top;
-        let w = rect.width() - 34.0;
+        let w = rect.width() - 28.0;
         let right = x + w;
         let tint = crate::quota_data::agent_style(&ask.agent).1;
-        let primary = ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary));
+        let primary = ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary));
         let secondary = ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
         let ink = theme::text(TextRole::Secondary);
         let mut hits = Vec::new();
         assets
             .icons
-            .draw_agent(canvas, &ask.agent, x + 10.0, y + 22.0, 18.0, tint);
-        let header = format!("{}  ·  问题", AgentHub::agent_display_name(&ask.agent));
-        let hw = fonts.measure_width(&header, &primary).ceil() + 4.0;
-        fonts.draw_text_centered_y(canvas, &header, x + 26.0, y + 22.0, hw, &primary);
-        let sub = if total > 1 {
-            format!("{} / {}", page + 1, total)
-        } else if q.multi {
-            "可多选".into()
-        } else {
-            ask.project.clone()
-        };
+            .draw_agent(canvas, &ask.agent, x + 15.0, y + 25.0, 19.0, tint);
+        let header = AgentHub::agent_display_name(&ask.agent);
+        let hw = fonts.measure_width(header, &primary).ceil() + 4.0;
+        fonts.draw_text_centered_y(canvas, header, x + 33.0, y + 25.0, hw, &primary);
+        let mut meta = Vec::new();
+        if !ask.project.is_empty() { meta.push(ask.project.clone()); }
+        if total > 1 { meta.push(format!("{} / {}", page + 1, total)); }
+        if q.multi { meta.push("可多选".into()); }
         fonts.draw_text_centered_y(
             canvas,
-            &sub,
-            x + 31.0 + hw,
-            y + 22.0,
-            (w - hw - 110.0).max(1.0),
-            &secondary,
+            &meta.join(" · "),
+            x + 36.0 + hw,
+            y + 25.0,
+            (w - hw - 68.0).max(1.0),
+            &secondary.clone().align(TextAlign::Right),
         );
-        for (action, text, left) in [
-            (Action::Open, "↗", right - 59.0),
-            (Action::Collapse, "×", right - 27.0),
-        ] {
-            let r = Rect::from_xywh(left, y + 8.0, 28.0, 28.0);
-            let target = ClickTarget::Question(ask.ask_id, action);
-            if self.hovered.as_ref() == Some(&target) {
-                theme::draw_surface(canvas, r, 14.0, SurfaceRole::HoverSurface);
-            }
-            if action == Action::Collapse {
-                crate::primitives::draw_icon_close(canvas, r.center_x(), r.center_y(), 13.0, ink);
-            } else {
-                fonts.draw_text_centered_y(
-                    canvas,
-                    text,
-                    left,
-                    r.center_y(),
-                    28.0,
-                    &ctx.text(TextScale::Heading, TextInk::Role(TextRole::Secondary))
-                        .align(TextAlign::Center),
-                );
-            }
-            hits.push((r, target));
+        let close = Rect::from_xywh(right - 26.0, y + 11.0, 28.0, 28.0);
+        let collapse = ClickTarget::Question(ask.key(), Action::Collapse);
+        if self.hovered.as_ref() == Some(&collapse) {
+            theme::draw_surface(canvas, close, 14.0, SurfaceRole::HoverSurface);
         }
-        let title = ctx
-            .text(TextScale::Heading, TextInk::Role(TextRole::Primary))
-            .emphasized(true);
-        let wrap = fonts.measure_width(&q.text, &title) > w - 6.0 || q.text.contains('\n');
-        fonts.draw_text(
-            canvas,
-            &q.text,
-            x + 2.0,
-            y + 41.0,
-            w - 4.0,
-            &title.max_lines(2),
-        );
-        let top = y + if wrap { 87.0 } else { 69.0 };
+        crate::primitives::draw_icon_close(canvas, close.center_x(), close.center_y(), 13.0, ink);
+        hits.push((close, collapse));
+        fonts.draw_text(canvas, &q.text, x + 6.0, y + 47.0, (w - 12.0).max(1.0), &title.max_lines(2));
+        let top = y + top_offset;
         let rw = w - if count > 3 { 32.0 } else { 0.0 };
-        let row_h = if wrap { 37.0 } else { 42.0 };
         let text_spec = ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary));
         for i in offset..(offset + 3).min(count) {
             let row = Rect::from_xywh(x, top + (i - offset) as f32 * row_h, rw, row_h - 2.0);
-            let target = ClickTarget::Question(ask.ask_id, Action::Pick(i));
+            let target = ClickTarget::Question(ask.key(), Action::Pick(i));
             let selected = a.selected.contains(&i);
-            if selected || self.hovered.as_ref() == Some(&target) {
-                theme::draw_surface(
-                    canvas,
-                    row,
-                    11.0,
-                    if selected {
-                        SurfaceRole::ActivePill
-                    } else {
-                        SurfaceRole::HoverSurface
-                    },
-                );
+            if self.hovered.as_ref() == Some(&target) {
+                theme::draw_surface(canvas, row, 11.0, SurfaceRole::HoverSurface);
             }
             let (option, note) = &q.options[i];
-            let idx = format!("{}.", i + 1);
+            if i != offset {
+                super::notifications::hairline(canvas, row, 7.0, theme::divider());
+            }
             let cy = row.center_y();
-            fonts.draw_text_centered_y(canvas, &idx, x + 9.0, cy, 23.0, &secondary);
             fonts.draw_text_centered_y(
                 canvas,
                 option,
-                x + 32.0,
-                cy - if note.is_empty() { 0.0 } else { 7.5 },
-                rw - 62.0,
+                x + 7.0,
+                cy - if note.is_empty() { 0.0 } else { 8.0 },
+                rw - 40.0,
                 &text_spec,
             );
             if !note.is_empty() {
-                fonts.draw_text_centered_y(canvas, note, x + 32.0, cy + 8.0, rw - 62.0, &secondary);
+                fonts.draw_text_centered_y(canvas, note, x + 7.0, cy + 8.0, rw - 40.0, &secondary);
             }
             if selected {
                 crate::primitives::draw_icon_check(canvas, row.right - 16.0, cy, 14.0, tint);
@@ -392,10 +369,11 @@ impl IslandView {
                     )
                     .align(TextAlign::Center),
                 );
-                if enabled {
-                    hits.push((r, ClickTarget::Question(ask.ask_id, Action::Scroll(down))));
-                }
+                hits.push((r, if enabled {
+                    ClickTarget::Question(ask.key(), Action::Scroll(down))
+                } else { ClickTarget::PassiveToolbarControl }));
             }
+            hits.push((Rect::from_xywh(right - 30.0, top + row_h, 30.0, row_h), ClickTarget::PassiveToolbarControl));
             fonts.draw_text_centered_y(
                 canvas,
                 &format!("{}/{}", offset + 1, count - 2),
@@ -407,11 +385,11 @@ impl IslandView {
         }
         let bottom = rect.bottom - 14.0;
         if q.custom {
-            let r = Rect::from_xywh(x, bottom - 80.0, w, 35.0);
+            let r = Rect::from_xywh(x, bottom - 74.0, w, 32.0);
             theme::draw_surface(
                 canvas,
                 r,
-                12.0,
+                16.0,
                 if d.editing {
                     SurfaceRole::ActivePill
                 } else {
@@ -423,7 +401,7 @@ impl IslandView {
             }
             let placeholder = !d.editing && a.other.is_empty();
             let mut value = if placeholder {
-                "或自行撰写回复".into()
+                "自行填写回复".into()
             } else if d.editing {
                 format!("{}{}│", a.other, d.composing)
             } else {
@@ -463,7 +441,7 @@ impl IslandView {
                 r.width() - 24.0,
                 if placeholder { &secondary } else { &text_spec },
             );
-            hits.push((r, ClickTarget::Question(ask.ask_id, Action::Pick(count))));
+            hits.push((r, ClickTarget::Question(ask.key(), Action::Pick(count))));
         }
         let error = if d.error.is_empty() {
             ask.reply_error
@@ -476,11 +454,11 @@ impl IslandView {
             }
         }
         let last = page + 1 == total;
-        let left_end = right - 154.0;
+        let left_end = right - if ask.can_skip() { 206.0 } else { 112.0 };
         let mut status_x = x + 2.0;
         if page > 0 {
             let r = Rect::from_xywh(x, bottom - 34.0, 68.0, 34.0);
-            let back_target = ClickTarget::Question(ask.ask_id, Action::Back);
+            let back_target = ClickTarget::Question(ask.key(), Action::Back);
             let back_hov = self.hovered.as_ref() == Some(&back_target);
             if back_hov {
                 theme::draw_surface(canvas, r, 14.0, SurfaceRole::HoverSurface);
@@ -508,21 +486,12 @@ impl IslandView {
                 err_w,
                 &ctx.text(TextScale::Caption, TextInk::Accent(AccentRole::Orange)),
             );
-        } else if page == 0 && !q.custom && q.multi {
-            fonts.draw_text_centered_y(
-                canvas,
-                "可多选",
-                x + 3.0,
-                bottom - 17.0,
-                left_end - x,
-                &secondary,
-            );
         }
         for (action, text, r, enabled) in [
             (
                 Action::Skip,
                 "跳过",
-                Rect::from_xywh(right - 150.0, bottom - 34.0, 62.0, 34.0),
+                Rect::from_xywh(right - 204.0, bottom - 36.0, 84.0, 36.0),
                 true,
             ),
             (
@@ -534,13 +503,23 @@ impl IslandView {
                 } else {
                     "下一题"
                 },
-                Rect::from_xywh(right - 80.0, bottom - 34.0, 80.0, 34.0),
+                Rect::from_xywh(right - 104.0, bottom - 36.0, 104.0, 36.0),
                 !last || ready,
             ),
         ] {
-            let target = ClickTarget::Question(ask.ask_id, action);
+            let target = ClickTarget::Question(ask.key(), action);
             let on = enabled && !ask.sending;
-            let style = ButtonStyle::themed(if action == Action::Skip || !on {
+            if action == Action::Skip {
+                if !ask.can_skip() { continue; }
+                if self.hovered.as_ref() == Some(&target) {
+                    theme::draw_surface(canvas, r, 18.0, SurfaceRole::HoverSurface);
+                }
+                fonts.draw_text_centered_y(canvas, text, r.left, r.center_y(), r.width(),
+                    &ctx.text(TextScale::Label, TextInk::Role(TextRole::Secondary)).align(TextAlign::Center));
+                if interactive && on { self.register_btn(r, 18.0, target); }
+                continue;
+            }
+            let style = ButtonStyle::themed(if !on {
                 ButtonRole::Glass
             } else {
                 ButtonRole::Solid
@@ -554,7 +533,7 @@ impl IslandView {
                 canvas,
                 target.clone(),
                 r,
-                17.0,
+                18.0,
                 style,
                 self.hovered.as_ref() == Some(&target),
                 interactive && on,
@@ -569,8 +548,8 @@ impl IslandView {
                     );
                 },
             );
-            if interactive && on {
-                self.register_btn(r, 17.0, target);
+            if interactive && !ask.sending {
+                self.register_btn(r, 18.0, if on { target } else { ClickTarget::PassiveToolbarControl });
             }
         }
     }
@@ -580,6 +559,43 @@ impl IslandView {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn approval_card_prioritizes_local_decisions_and_scrolls_unabridged_commands() {
+        use crate::{config::ShellMaterial, graphics::surface::with_material};
+        let mut island = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((424, 360)).unwrap();
+        for command in ["cargo build".to_string(), "echo first\n".repeat(60) + "echo last"] {
+            let hub = AgentHub::new(0);
+            hub.set_approval_visible(true);
+            let event = json!({"session_id":"approval-preview","tool_name":"Bash",
+                "hook_event_name":"PermissionRequest","tool_input":{"command":command}});
+            let (tx, rx) = std::sync::mpsc::channel();
+            let id = hub.add_pending_ask("claude", &event, tx, 60).unwrap();
+            let ask = hub.ask(id).unwrap();
+            assert_eq!(ask.detail, command);
+            for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+                with_material(material, || {
+                    island.buttons.clear();
+                    let h = island.form_height(&ask);
+                    let long = command.contains('\n');
+                    assert_eq!(h, if long { 340.0 } else { 146.0 });
+                    island.notice_scroll = f32::MAX;
+                    island.render_agent_ask_card(surface.canvas(), Rect::from_wh(424.0, h), &hub, true);
+                    assert_eq!(island.notice_scroll > 0.0, long);
+                    assert_eq!(island.notice_scroll, island.notice_scroll_max);
+                    let target = |action| Some(ClickTarget::AgentAskDecision(ask.key(), action));
+                    for (x, y) in [(27., 26.), (68., 18.), (118., 70.), (3., 70.), (212., h - 32.)] {
+                        assert_eq!(island.hit_test_buttons(x, y), target("answer"));
+                    }
+                    assert_eq!(island.hit_test_buttons(105., h - 32.), target("deny"));
+                    assert_eq!(island.hit_test_buttons(315., h - 32.), target("allow"));
+                    assert_eq!(island.hit_test_buttons(0., 0.), None);
+                    assert!(rx.try_recv().is_err());
+                });
+            }
+        }
+    }
 
     #[test]
     fn form_survives_blur_and_only_submits_once() {
@@ -602,8 +618,12 @@ mod tests {
         app.island.shown_ask = Some(id);
         app.island.question_height = 270.0;
         app.island.snap_mode(IslandMode::AgentAsk, 264.0);
-        app.island
-            .question_action(id, Action::Pick(1), &app.hub, 264.0);
+        let key = app.hub.ask(id).unwrap().key();
+        let mut empty = skia_safe::surfaces::raster_n32_premul((424, 270)).unwrap();
+        app.island.render_agent_ask_card(empty.canvas(), Rect::from_wh(424.0, 270.0), &app.hub, true);
+        assert_eq!(app.island.hit_test_buttons(10., 100.), Some(ClickTarget::Question(key, Action::Open)));
+        assert_eq!(app.island.hit_test_buttons(364., 239.), Some(ClickTarget::PassiveToolbarControl));
+        app.island.question_action(key, Action::Pick(1), &app.hub, 264.0);
         app.on_island_input(InputEvent::WindowBlur);
         assert_eq!(app.island.mode, IslandMode::Archipelago);
         assert_eq!(app.hub.popup(), None);
@@ -624,22 +644,22 @@ mod tests {
             .open_seated_activity(app.engine.get(&format!("agent:ask:{id}")), &app.store);
         assert_eq!(app.island.mode, IslandMode::AgentAsk);
         assert_eq!(app.island.active_ask(&app.hub).unwrap().ask_id, id);
-        let mut surface = skia_safe::surfaces::raster_n32_premul((848, 540)).unwrap();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((848, 508)).unwrap();
         surface.canvas().clear(Color::BLACK);
         surface.canvas().scale((2.0, 2.0));
         app.island.render_agent_ask_card(
             surface.canvas(),
-            Rect::from_wh(424.0, 270.0),
+            Rect::from_wh(424.0, 254.0),
             &app.hub,
             true,
         );
         assert_eq!(
-            app.island.hit_test_buttons(364.0, 239.0),
-            Some(ClickTarget::Question(id, Action::Submit))
+            app.island.hit_test_buttons(364.0, 222.0),
+            Some(ClickTarget::Question(key, Action::Submit))
         );
         assert_eq!(
-            app.island.hit_test_buttons(285.0, 239.0),
-            Some(ClickTarget::Question(id, Action::Skip))
+            app.island.hit_test_buttons(250.0, 222.0),
+            Some(ClickTarget::Question(key, Action::Skip))
         );
         if let Some(path) = std::env::var_os("CIALLO_ASK_PREVIEW") {
             let png = surface
@@ -649,7 +669,7 @@ mod tests {
             std::fs::write(path, png.as_bytes()).unwrap();
         }
         app.island
-            .question_action(id, Action::Submit, &app.hub, 264.0);
+            .question_action(key, Action::Submit, &app.hub, 264.0);
         let out = rx.try_recv().unwrap().unwrap();
         assert_eq!(
             out["hookSpecificOutput"]["decision"]["updatedInput"]["answers"]
@@ -697,8 +717,9 @@ mod tests {
         app.island.shown_ask = Some(id);
         app.island.snap_mode(IslandMode::AgentAsk, 264.0);
         // Pick option 0, then click custom input without typing: option 0 stays selected.
-        app.island.question_action(id, Action::Pick(0), &app.hub, 264.0);
-        app.island.question_action(id, Action::Pick(2), &app.hub, 264.0);
+        let key = app.hub.ask(id).unwrap().key();
+        app.island.question_action(key, Action::Pick(0), &app.hub, 264.0);
+        app.island.question_action(key, Action::Pick(2), &app.hub, 264.0);
         assert!(app.island.question_drafts[&id].answers[0].selected.contains(&0));
         // Typing clears single-select option cleanly.
         assert!(app.island.question_input(&InputEvent::TextInput("自定义".into()), &app.hub, 264.0));
@@ -708,7 +729,7 @@ mod tests {
         assert!(app.island.question_input(&InputEvent::KeyEscape, &app.hub, 264.0));
         assert!(!app.island.question_drafts[&id].editing);
         // Clicking Skip directly denies AskUserQuestion without requiring window switch.
-        app.island.question_action(id, Action::Skip, &app.hub, 264.0);
+        app.island.question_action(key, Action::Skip, &app.hub, 264.0);
         let out = rx.try_recv().unwrap().unwrap();
         assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
         assert!(!app.hub.has_pending_ask());

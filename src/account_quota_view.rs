@@ -1,4 +1,4 @@
-use crate::design::colors::{self as semantic, ColorRole};
+use crate::design::colors::ColorRole;
 use crate::graphics::theme::AccentRole;
 use crate::design::{context::UiCtx as StyleContext, text::{TextInk, TextScale}};
 use crate::graphics::theme::{self, QuotaSurface, SurfaceRole, TextRole};
@@ -30,7 +30,7 @@ pub(crate) fn primary_reading(agent: &AgentQuotaRecord) -> (String, Option<Color
         .flat_map(|account| &account.windows).find_map(|window| window.remaining));
     let balance = agent.accounts.iter().flat_map(|account| &account.windows)
         .filter_map(|window| window.balance.as_deref()).find(|value| !value.trim().is_empty());
-    let text = remaining.map(|p| format!("{:.0}%", p * 100.0))
+    let text = remaining.map(crate::quota_data::compact_percent)
         .unwrap_or_else(|| balance.unwrap_or("—").to_owned());
     (text, quota_tint(agent.color, remaining, balance))
 }
@@ -257,6 +257,26 @@ fn summary_windows<'a>(card: &'a AccountCard<'_>) -> [Option<&'a QuotaWindow>; 2
     else { [first, card.windows().nth(1)] }
 }
 
+/// 账号列表、详情和任务栏悬停面板共用剩余额度条。未知值与仅有余额的账号没有百分比轨道。
+pub(crate) fn draw_quota_bar(
+    canvas: &Canvas, (x, y): (f32, f32), width: f32, window: &QuotaWindow, brand: Color,
+    ground: impl Into<theme::QuotaBackground>,
+) {
+    let Some(remaining) = window.remaining.filter(|p| p.is_finite()) else { return; };
+    let track = Rect::from_xywh(x, y, width, 5.0);
+    if track.is_empty() { return; }
+    draw_surface(canvas, track, track.height() * 0.5, StyleContext::current().color(ColorRole::ProgressTrack), 0.0);
+    if remaining <= 0.0 { return; }
+
+    // 小于 1% 的余量缩成轨道内的圆点，避免满高的窄色块穿出端部。
+    let length = (remaining * width).max(1.5).min(width);
+    let height = length.min(track.height());
+    let fill = Rect::from_xywh(x, track.center_y() - height * 0.5, length, height);
+    let tint = quota_tint(brand, Some(remaining), None).unwrap_or(brand);
+    let ink = theme::quota_icon_at(tint, (fill.center_x(), fill.center_y()), ground);
+    draw_surface(canvas, fill, height * 0.5, ink, 0.0);
+}
+
 fn draw_summary_window(canvas: &Canvas, assets: &AssetLibrary, rect: Rect, window: &QuotaWindow,
     tone: Color, ground: impl Into<theme::QuotaBackground> + Copy)
 {
@@ -265,9 +285,7 @@ fn draw_summary_window(canvas: &Canvas, assets: &AssetLibrary, rect: Rect, windo
     let tint = quota_tint(tone, window.remaining, window.balance.as_deref());
     let color = reading_ink_at(tint, (rect.right - 21.0, rect.top + 13.0), ground);
     let value = match window.remaining {
-        Some(p) if p > 0.0 && p < 0.01 => "<1%".into(),
-        Some(p) if (p * 100.0 - (p * 100.0).round()).abs() < 0.05 => format!("{:.0}%", p * 100.0),
-        Some(p) => format!("{:.1}%", p * 100.0),
+        Some(p) => crate::quota_data::remaining_percent(p),
         None => window.balance.clone().unwrap_or_else(|| "—".into()),
     };
     let label = if window.balance.is_some() { "余额" } else if window.is_5h { "5 小时剩余" }
@@ -277,15 +295,7 @@ fn draw_summary_window(canvas: &Canvas, assets: &AssetLibrary, rect: Rect, windo
     let value_w = (fonts.measure_width(&value, &number).ceil() + 2.0).min(rect.width() * 0.65);
     fonts.draw_text_centered_y(canvas, label, rect.left, rect.top + 12.0, rect.width() - value_w - 2.0, &caption);
     fonts.draw_text_centered_y(canvas, &value, rect.right - value_w, rect.top + 11.0, value_w, &number);
-    if let Some(p) = window.remaining {
-        let bar = Rect::from_xywh(rect.left, rect.top + 29.0, rect.width(), 4.0);
-        theme::draw_surface(canvas, bar, 2.0, SurfaceRole::Track);
-        if p > 0.0 {
-            let fill = theme::quota_icon_at(tint.unwrap_or(tone), (rect.left, bar.center_y()), ground);
-            let width = (p.min(1.0) * bar.width()).max(1.0);
-            draw_surface(canvas, Rect::from_xywh(bar.left, bar.top, width, bar.height()), (width / 2.0).min(2.0), fill, 0.0);
-        }
-    }
+    draw_quota_bar(canvas, (rect.left, rect.top + 29.0), rect.width(), window, tone, ground);
     fonts.draw_text_centered_y(canvas, &window.reset_text, rect.left, rect.top + 50.0, rect.width(),
         &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
 }
@@ -339,12 +349,11 @@ pub fn draw_rail(
         } else {
             QuotaSurface::Panel.into()
         };
-        hits.push(AccountHit { rect: visible, action: AccountAction::Open(card.key()) });
+        hits.push(AccountHit { rect, action: AccountAction::Open(card.key()) });
         let x = rect.left + 14.0;
         let split = rect.left + rect.width() * 0.40;
         let left_w = split - x - 16.0;
         let logo = (x + 9.0, rect.top + 20.0);
-        let tint = semantic::tint_pair(ctx, card.tone);
         assets.icons.draw_agent(canvas, card.id, logo.0, logo.1, 18.0, theme::quota_icon_at(card.tone, logo, ground));
         let name_w = (fonts.measure_width(card.name, &title) + 3.0).min(left_w - 26.0);
         fonts.draw_text_centered_y(canvas, card.name, x + 25.0, logo.1, name_w, &title);
@@ -357,14 +366,10 @@ pub fn draw_rail(
             let payback = ratio(month, fee);
             let plan = crate::quota_data::display_plan(&account.plan).replace('_', " ");
             let plan_x = x + 30.0 + name_w;
-            let plan_style = ctx.text(TextScale::SmallReading, TextInk::Color(tint.fg)).align(TextAlign::Center);
-            let plan_w = (fonts.measure_width(&plan, &plan_style).ceil() + 14.0).min(x + left_w - plan_x);
+            let plan_style = ctx.text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary));
+            let plan_w = x + left_w - plan_x;
             if !plan.is_empty() && plan_w >= 22.0 {
-                let plan_rect = Rect::from_xywh(plan_x, logo.1 - 9.0, plan_w, 18.0);
-                let ink = crate::primitives::draw_status_pill(canvas, plan_rect, tint.fg, tint.bg_tint, 0.0, 1.0);
-                let mut style = plan_style;
-                style.color = ink;
-                fonts.draw_text_centered_y(canvas, &plan, plan_x + 4.0, logo.1, plan_w - 8.0, &style);
+                fonts.draw_text_centered_y(canvas, &plan, plan_x, logo.1, plan_w, &plan_style);
             }
             fonts.draw_text_centered_y(canvas, &account.label, x, rect.center_y(), left_w, &caption);
             let windows = summary_windows(card);
@@ -411,7 +416,7 @@ pub fn draw_rail(
                 let button = Rect::from_xywh(x + left_w - 44.0, rect.bottom - 30.0, 44.0, 22.0);
                 draw_switch(canvas, button, id);
                 let mut target = button;
-                if target.intersect(visible) { hits.push(AccountHit { rect: target, action: AccountAction::Switch(id.to_owned()) }); }
+                if target.intersect(visible) { hits.push(AccountHit { rect: button, action: AccountAction::Switch(id.to_owned()) }); }
             }
             if windows.iter().all(Option::is_none) {
                 fonts.draw_text_centered_y(canvas, "等待读取额度", metrics.left, rect.center_y(), metrics.width(), &caption);
@@ -443,12 +448,8 @@ fn draw_window(canvas: &Canvas, assets: &AssetLibrary, rect: Rect, window: &Quot
     let design_ctx = StyleContext::current();
     let fonts = &assets.fonts;
     let tint = quota_tint(brand, window.remaining, window.balance.as_deref());
-    let value = window.remaining.map(|fraction| {
-        let percent = fraction * 100.0;
-        if percent > 0.0 && percent < 1.0 { "<1".into() }
-        else if (percent.round() - percent).abs() < 0.05 { format!("{percent:.0}") }
-        else { format!("{percent:.1}") }
-    }).or_else(|| window.balance.clone()).unwrap_or_else(|| "—".into());
+    let value = window.remaining.map(crate::quota_data::remaining_number)
+        .or_else(|| window.balance.clone()).unwrap_or_else(|| "—".into());
     let scale = if window.balance.is_some() { TextScale::ProminentReading } else { TextScale::LargeReading };
     let mut numeric = design_ctx.text(scale, TextInk::Color(theme::text(TextRole::Secondary))).align(TextAlign::Right);
     let value_size = numeric.size;
@@ -474,15 +475,7 @@ fn draw_window(canvas: &Canvas, assets: &AssetLibrary, rect: Rect, window: &Quot
     if suffix != 0.0 {
         fonts.draw_text(canvas, "%", rect.right - suffix, rect.top + 11.0, suffix + 2.0, &suffix_spec);
     }
-    if let Some(fraction) = window.remaining {
-        let y = rect.top + 34.0;
-        theme::draw_surface(canvas, Rect::from_xywh(rect.left, y, rect.width(), 3.0), 1.5, SurfaceRole::Track);
-        if fraction > 0.0 {
-            let width = rect.width() * fraction;
-            let fill = theme::quota_icon_at(tint.unwrap_or(brand), (rect.left + width * 0.5, y + 1.5), ground);
-            draw_surface(canvas, Rect::from_xywh(rect.left, y, width, 3.0), 1.5_f32.min(width / 2.0), fill, 0.0);
-        }
-    }
+    draw_quota_bar(canvas, (rect.left, rect.top + 33.0), rect.width(), window, brand, ground);
     let reset = if reset_clock && window.is_5h && window.remaining.is_some() {
         window.resets_at.map(|timestamp| {
             let datetime = token::time_label((timestamp * 1000.0) as u64);

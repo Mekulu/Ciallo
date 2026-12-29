@@ -73,7 +73,7 @@ pub(super) fn activity(pomo: bool) -> &'static str { if pomo { "activity:pomodor
 fn widget(pomo: bool) -> &'static str { if pomo { POMODORO_WIDGET } else { COUNTDOWN_WIDGET } }
 fn name(pomo: bool) -> &'static str { if pomo { "番茄专注" } else { "倒计时" } }
 fn icon(pomo: bool) -> PluginIconKind { if pomo { PluginIconKind::Pomodoro } else { PluginIconKind::Countdown } }
-fn tone(pomo: bool, timer: Option<&ActiveTimer>) -> AccentRole {
+pub(super) fn tone(pomo: bool, timer: Option<&ActiveTimer>) -> AccentRole {
     if timer.is_some_and(|t| t.finished) { AccentRole::Green }
     else if timer.is_some_and(|t| t.is_break) { AccentRole::Mint }
     else if pomo { AccentRole::Orange } else { AccentRole::Blue }
@@ -108,6 +108,17 @@ fn short_action(timer: Option<&ActiveTimer>) -> (&'static str, Glyph) {
     }
 }
 
+// Keep the outer arc of the last action concentric with the capsule, including
+// the wider restart / next-round button shown when the timer finishes.
+fn focus_actions(rect: Rect, finished: bool) -> (Rect, Rect) {
+    let diameter = 48.0;
+    let inset = (rect.height() - diameter) * 0.5;
+    let width = if finished { 98.0 } else { diameter };
+    let primary = Rect::from_xywh(rect.right - inset - width, rect.top + inset, width, diameter);
+    let end = Rect::from_xywh(primary.left - 8.0 - diameter, primary.top, diameter, diameter);
+    (primary, end)
+}
+
 impl IslandView {
     pub(crate) fn countdown_animating(&self) -> bool {
         self.countdown_art.animating() || (self.mode == IslandMode::Settings && self.settings.countdown_art.animating())
@@ -122,9 +133,9 @@ impl IslandView {
         self.set_mode(IslandMode::Workspace, main_w);
     }
 
-    pub(crate) fn pinned_timer(&self, cfg: &AppConfig) -> Option<bool> {
-        let CompactWidget::Timer(pomo) = self.compact_widget? else { return None };
-        (cfg.plugin_on(plugin(pomo)) && cfg.capsule.mode_of(widget(pomo)) == "pin").then_some(pomo)
+    pub(crate) fn pinned_timers(&self, cfg: &AppConfig) -> [bool; 2] {
+        [false, true].map(|pomo| cfg.plugin_on(plugin(pomo))
+            && cfg.capsule.mode_of(widget(pomo)) == "pin" && self.compact.fixed(CompactWidget::Timer(pomo)))
     }
 
     pub(super) fn selected_timer(&self) -> bool {
@@ -138,9 +149,10 @@ impl IslandView {
     }
 
     pub(crate) fn sync_timer_geometry(&mut self, store: &ConfigStore, live: &LiveSources, main_w: f32) {
-        let height = (visible(store, true) || visible(store, false)).then(||
-            (124.0 + Self::overview_list_height(store, live.music.active)).min(ISLAND_CANVAS_H - 12.0));
-        let previous = std::mem::replace(&mut self.timer_overview_height, height);
+        // All modules, including transient music, use the same visibility and height as the list.
+        let height = (OVERVIEW_FIXED_HEIGHT + Self::overview_list_height(store, live.music.active))
+            .min(ISLAND_CANVAS_H - 12.0);
+        let previous = std::mem::replace(&mut self.overview_height, height);
         for pomo in [false, true] {
             let i = pomo as usize;
             let default = TimerSetting::work(pomo).minutes(&store.cfg);
@@ -171,7 +183,7 @@ impl IslandView {
         }
     }
 
-    fn idle_seconds(&self, store: &ConfigStore, pomo: bool) -> u32 {
+    pub(super) fn idle_seconds(&self, store: &ConfigStore, pomo: bool) -> u32 {
         self.timer_drafts[pomo as usize].unwrap_or_else(|| TimerSetting::work(pomo).minutes(&store.cfg) * 60)
     }
 
@@ -341,7 +353,7 @@ impl IslandView {
         let spec = ctx.text(TextScale::ProminentReading, TextInk::Accent(accent)).align(TextAlign::Right);
         let time_w = fonts.measure_width(&time, &spec).ceil() + 4.0;
         let time_x = button.left - 14.0 - time_w;
-        let left = rect.left + 40.0;
+        let left = rect.left + OVERVIEW_TEXT_INSET;
         let w = (time_x - left - 10.0).max(1.0);
         fonts.draw_text_centered_y(canvas, name(pomo), left, cy - 9.0, w,
             &ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
@@ -696,15 +708,14 @@ impl IslandView {
         let ctx = UiCtx::current();
         let accent = tone(pomo, Some(timer));
         let cy = rect.center_y();
-        let cx = rect.left + 38.0;
+        let cap_radius = rect.height() * 0.5;
+        let cx = rect.left + cap_radius;
         let fraction = timer.ring_fraction();
-        draw_progress_ring(canvas, cx, cy, 36.0, 2.5, Some(fraction), theme::status_icon(theme::fill_accent(accent)), ctx.color(ColorRole::ProgressTrack));
+        draw_progress_ring(canvas, cx, cy, 42.0, 2.5, Some(fraction), theme::status_icon(theme::fill_accent(accent)), ctx.color(ColorRole::ProgressTrack));
         self.countdown_art.draw(canvas, icon(pomo), cx, cy, 23.0, ctx.accent_pair(accent).fg);
-        let time_x = cx + 28.0;
+        let time_x = cx + 35.0;
         let (action, _) = primary(pomo, Some(timer));
-        let primary_width = if timer.finished { 98.0 } else { 42.0 };
-        let button = Rect::from_xywh(rect.right - 16.0 - primary_width, cy - 21.0, primary_width, 42.0);
-        let end = Rect::from_xywh(button.left - 49.0, cy - 21.0, 42.0, 42.0);
+        let (button, end) = focus_actions(rect, timer.finished);
         let w = (end.left - time_x - 6.0).max(1.0);
         let caption = timer.focus.map_or_else(|| timer.phase_label().to_owned(),
             |round| format!("第 {} 轮 · {}", round.number, timer.phase_label()));

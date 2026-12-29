@@ -38,6 +38,7 @@ pub(super) struct TokenSettings {
     account_menu_open: bool,
     account_menu_progress: f32,
     account_menu_cursor: usize,
+    account_window: select_ui::MenuWindow,
     account_menu_keyboard: bool,
     invalid: bool,
 }
@@ -106,7 +107,7 @@ impl SettingsPanel {
             .filter(|(x, y)| self.viewport_rect.contains(Point::new(*x, *y - 5.0)))
     }
 
-    pub fn token_key(&mut self, event: &InputEvent) -> bool {
+    pub fn token_key(&mut self, event: &InputEvent, cfg: &AppConfig) -> bool {
         let state = &mut self.token_settings;
         if state.account_menu_open {
             let n = state.account_options.len();
@@ -121,6 +122,12 @@ impl SettingsPanel {
                     state.account_menu_keyboard = false;
                     return false;
                 }
+                InputEvent::MouseWheel(delta) => {
+                    state.account_window.scroll(n, *delta, &mut state.account_menu_cursor);
+                    state.account_menu_keyboard = false;
+                    self.hovered = None;
+                    return true;
+                }
                 InputEvent::KeyArrowDown | InputEvent::KeyArrowUp if n > 0 => {
                     let step = if matches!(event, InputEvent::KeyArrowUp) { n - 1 } else { 1 };
                     state.account_menu_cursor = (state.account_menu_cursor + step) % n;
@@ -130,6 +137,7 @@ impl SettingsPanel {
                 InputEvent::KeyEnter | InputEvent::KeySpace if n > 0 => {
                     if let Some(key) = state.account_options.get(state.account_menu_cursor).cloned() {
                         state.account = Some(key);
+                        Self::prefill_subscription_fields(state, cfg);
                     }
                     state.account_menu_open = false;
                     state.account_menu_keyboard = false;
@@ -655,7 +663,11 @@ impl SettingsPanel {
         if (!open && p == 0.0) || rows.is_empty() {
             return;
         }
-        let cursor = self.token_settings.account_menu_keyboard.then_some(self.token_settings.account_menu_cursor);
+        let (bounds, row_h, _) = self.select_geometry(anchor, 1.0, rows.len());
+        let capacity = ((bounds.height() - 12.0) / row_h + 0.001).floor() as usize;
+        let state = &mut self.token_settings;
+        let range = state.account_window.show(rows.len(), capacity, &mut state.account_menu_cursor);
+        let cursor = state.account_menu_keyboard.then_some(state.account_menu_cursor - range.start);
         let selected = self.token_settings.account.clone();
         if open {
             self.push_btn(self.viewport_rect, SettingsAction::Token(Action::DismissAccountMenu));
@@ -668,7 +680,7 @@ impl SettingsPanel {
             p,
             open,
             cursor,
-            rows.iter().map(|opt| {
+            rows[range].iter().map(|opt| {
                 let configured = store.cfg.token_subscriptions.contains_key(&opt.key);
                 select_ui::Choice {
                     label: opt.label.as_str().into(),
@@ -734,6 +746,14 @@ mod tests {
         assert_eq!(panel.token_settings.account.as_deref(), Some(rows[0].key.as_str()));
         assert_eq!(panel.token_settings.fields[0].text, "25");
         assert_eq!(panel.token_settings.fields[1].text, "15");
+
+        panel.apply_token_setting(Action::ToggleAccountMenu, &mut store, &mut quota);
+        panel.token_settings.account_options = rows.iter().map(|row| row.key.clone()).collect();
+        panel.token_key(&InputEvent::KeyArrowDown, &store.cfg);
+        panel.token_key(&InputEvent::KeyEnter, &store.cfg);
+        assert_eq!(panel.token_settings.account, Some(rows[1].key.clone()));
+        assert!(panel.token_settings.fields[0].text.is_empty());
+        assert!(panel.token_settings.fields[1].text.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

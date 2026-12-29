@@ -911,17 +911,8 @@ pub(super) fn export_token_monitor(app: &mut AppHost, out: &Path) -> io::Result<
     click_group(app, project);
     app.on_island_input(InputEvent::MouseLeave);
     group_steps(app, 32);
-    let session_row = app.island.monitor_preview_hit("session");
-    require(session_row.is_some(), "expanding a project reveals its sessions")?;
+    require(app.island.monitor_preview_hit("session").is_some(), "expanding a project reveals its sessions")?;
     show_group(app, out, "01-today-sessions.png", 396.0)?;
-    for key in ["today-cost", "today-tokens"] {
-        let hit = app.island.monitor_preview_hit(key).ok_or_else(|| io::Error::other(key))?;
-        click_group(app, hit);
-        app.on_island_input(InputEvent::MouseLeave);
-        group_steps(app, 36);
-        require(app.island.monitor_preview_hit("session") == session_row, "hourly metric preserves session layout")?;
-        if key == "today-cost" { show_group(app, out, "01-today-cost.png", 396.0)?; }
-    }
     let back = app.island.monitor_preview_hit("overview-back").ok_or_else(|| io::Error::other("today detail back"))?;
     click_group(app, back);
     group_steps(app, 36);
@@ -1750,7 +1741,7 @@ pub(super) fn export_notifications(app: &mut AppHost, out: &Path) -> io::Result<
         preview_message("qq-1", "qq", "设计讨论组", "我把圆角和内边距标在稿件上了。", now, Some("design")),
         preview_message("qq-2", "qq", "设计讨论组", "今天可以先确认展开状态。", now - 20_000, Some("design")),
         preview_message("qq-3", "qq", "林晓", "收到，下午一起核对各个入口。", now - 240_000, Some("lin")),
-        preview_message("wx-1", "wechat", "微信有新提醒", "点击打开微信查看", now - 60_000, None),
+        preview_message("wx-1", "wechat", "微信有新提醒", "有新消息待查看", now - 60_000, None),
         ];
         rows[0].avatar = avatar.clone();
         rows
@@ -1803,12 +1794,31 @@ pub(super) fn export_notifications(app: &mut AppHost, out: &Path) -> io::Result<
     app.on_island_input(InputEvent::MouseLeave);
     app.on_island_input(InputEvent::KeyEscape);
     group_steps(app, 6);
-    require(app.engine.get("messenger:qq").is_none(), "viewed QQ receipts clear on close")?;
+    // Closing a detail never acknowledges it. Remove only the preview
+    // fixtures explicitly so the next set of seats can be inspected.
+    let mut pending = crate::messenger::snapshot().items;
+    let qq_samples = ["qq-1", "qq-2", "qq-3"];
+    require(app.engine.get("messenger:qq").is_some()
+        && qq_samples.iter().all(|id| pending.iter().any(|row| row.id == *id)),
+        "closing QQ keeps both conversations and all three receipts")?;
+    pending.retain(|row| !qq_samples.contains(&row.id.as_str()));
+    seed_preview(pending);
+    group_steps(app, 6);
+    let receipts: Vec<_> = app.hub.summary().unseen_results.into_iter()
+        .filter(|row| matches!(row.id.as_str(), "notice-claude" | "notice-opencode" | "notice-agy"))
+        .filter_map(|row| row.result_at.map(|epoch| (row.id, epoch))).collect();
+    require(receipts.len() == 3, "all preview Agent receipts are present")?;
     open(app, "agent:results")?;
     show_group(app, out, "05-agent-group.png", 290.0)?;
     app.on_island_input(InputEvent::KeyEscape);
     group_steps(app, 6);
-    require(app.hub.summary().unseen_results.is_empty(), "viewed Agent results clear on close")?;
+    let unseen = app.hub.summary().unseen_results;
+    require(receipts.iter().all(|(id, epoch)| unseen.iter().any(|row|
+        &row.id == id && row.result_at == Some(*epoch))), "closing a group keeps every Agent receipt")?;
+    for (id, epoch) in receipts {
+        require(app.hub.mark_result_seen(&id, Some(epoch)), "acknowledge only the sample receipt and epoch")?;
+    }
+    group_steps(app, 6);
     show_group(app, out, "06-charge-wechat-mail.png", 100.0)?;
     let mail = app.island.side_rect("mail:unread").ok_or_else(|| io::Error::other("mail seat"))?;
     require(mail.width() == 36.0 && mail.height() == 36.0, "compact mail seat")?;
@@ -1829,9 +1839,18 @@ pub(super) fn export_notifications(app: &mut AppHost, out: &Path) -> io::Result<
     app.on_island_input(InputEvent::MouseLeave);
     app.on_island_input(InputEvent::KeyEscape);
     group_steps(app, 6);
+    require(app.engine.get("mail:unread").is_some(), "closing an OTP does not read its mail")?;
+    app.sources.consume_mail(app.mail.entries.as_slice());
+    group_steps(app, 6);
     open(app, "messenger:wechat")?;
     show_group(app, out, "09-wechat-detail.png", 192.0)?;
     app.on_island_input(InputEvent::KeyEscape);
+    group_steps(app, 6);
+    let mut pending = crate::messenger::snapshot().items;
+    require(app.engine.get("messenger:wechat").is_some() && pending.iter().any(|row| row.id == "wx-1"),
+        "closing WeChat keeps the receipt until a confirmed visit")?;
+    pending.retain(|row| row.id != "wx-1");
+    seed_preview(pending);
     group_steps(app, 6);
 
     let rows = vec![AgentReceipt { id: "preview:one".into(), epoch: now, agent: "codex".into(),
@@ -2311,6 +2330,144 @@ pub(super) fn export_todo(out: &Path) -> io::Result<()> {
     let _ = fs::remove_dir(paths.native_dir);
     let _ = fs::remove_dir(profile);
     result
+}
+
+// Export settled frames from the actual view. Keep the scene independent of
+// the interactive user's profile even when the tests run on a signed-in PC.
+#[cfg(test)]
+#[test]
+fn export_workspace_materials_when_requested() -> io::Result<()> {
+    use crate::config::{ConfigStore, DataPaths, ShellMaterial};
+    use crate::island_view::OverviewSubView;
+    use crate::graphics::liquid_shell::liquidglass_tests::render_preview_on;
+    let Some(output) = std::env::var_os("CIALLO_WORKSPACE_PREVIEW") else { return Ok(()) };
+    let out = Path::new(&output);
+    for (label, material) in [("plain", ShellMaterial::Plain), ("dark", ShellMaterial::DarkGlass),
+        ("liquid", ShellMaterial::LiquidGlass)] {
+        let dir = out.join(label);
+        fs::create_dir_all(&dir)?;
+        let mut store = ConfigStore::load_from(DataPaths::for_program(dir.clone(), Some(dir.join("sample"))));
+        store.cfg.set_shell_material(material);
+        store.cfg.sound = false;
+        store.cfg.detailed = true;
+        store.cfg.hide_in_fullscreen = false;
+        for item in store.cfg.plugins.values_mut() { item.on = false; }
+        for id in ["weather", "todo"] {
+            store.cfg.plugins.entry(id.into()).or_default().on = true;
+            store.cfg.capsule.set_mode(&format!("plugin:{id}"), "open");
+        }
+        store.cfg.plugins.entry("monitor".into()).or_default().on = true;
+        for key in ["widget:tokens", "widget:inbox", crate::config::MONITOR_WIDGET] {
+            store.cfg.capsule.set_mode(key, "open");
+        }
+        let width = store.main_island_width_dip();
+        let mut app = AppHost::with_store(false, store);
+        app.sync_reduced_motion(true);
+        app.quota.seed_monitor_preview();
+        seed_token_statistics(&mut app);
+        app.live.weather = fixture_weather("昆明".into());
+        app.live.music = Default::default();
+        let save = |app: &mut AppHost, name: &str, mode| -> io::Result<()> {
+            app.island.snap_mode(mode, width);
+            group_steps(app, 3);
+            app.sysmon.cpu_pct = 100;
+            let panel = app.island.notification_preview_bounds();
+            let w = panel.width() + 32.0;
+            let h = panel.height() + 32.0;
+            let draw = |canvas: &Canvas| {
+                canvas.translate((16.0 - panel.left, 16.0 - panel.top));
+                crate::graphics::surface::with_live_backdrop(material != ShellMaterial::Plain, || {
+                    app.render_island(canvas, 1.5)
+                });
+            };
+            let png = if material == ShellMaterial::LiquidGlass {
+                render_preview_on(w, h, 1.5, false, [[43, 54, 72], [62, 78, 97]], draw)?
+            } else {
+                capture_png(w, h, 1.5, draw)?
+            };
+            fs::write(dir.join(name), png.as_bytes())
+        };
+        app.island.select_tab(0);
+        for (sub, name) in [(OverviewSubView::Main, "overview.png"), (OverviewSubView::Weather, "weather.png"),
+            (OverviewSubView::TodayTokens, "tokens.png")] {
+            app.island.set_overview_sub(sub, width);
+            save(&mut app, name, IslandMode::Workspace)?;
+        }
+        app.island.select_tab(3);
+        save(&mut app, "accounts.png", IslandMode::Workspace)?;
+        if let Some(account) = app.island.monitor_preview_hit("account") {
+            click_group(&mut app, account);
+            save(&mut app, "account-detail.png", IslandMode::Workspace)?;
+        }
+        app.island.select_tab(0);
+        app.island.settings.open_appearance();
+        let capsule = app.store.cfg.capsule.clone();
+        for key in [crate::config::MONITOR_WIDGET, "widget:tokens", "plugin:weather"] {
+            app.store.cfg.capsule.set_mode(key, "pin");
+        }
+        save(&mut app, "appearance.png", IslandMode::Settings)?;
+        app.store.cfg.capsule = capsule;
+        export_account_popup(&mut app, &dir, material)?;
+        app.island.settings.select_tab(AGENTS_TAB);
+        app.island.settings.tracking_form_for_preview(true);
+        save(&mut app, "login.png", IslandMode::Settings)?;
+        app.hub.seed_preview_sample();
+        save(&mut app, "approval.png", IslandMode::AgentAsk)?;
+        // A full overview has enough content to scroll the entire activity row away.
+        app.island.set_overview_sub(OverviewSubView::Main, width);
+        for id in ["device-battery", "pomodoro", "countdown"] {
+            app.store.cfg.plugins.entry(id.into()).or_default().on = true;
+        }
+        for key in ["plugin:device-battery", crate::config::POMODORO_WIDGET, crate::config::COUNTDOWN_WIDGET] {
+            app.store.cfg.capsule.set_mode(key, "open");
+        }
+        app.store.cfg.overview_order = vec!["tokens".into(), "monitor".into(), "weather".into()];
+        app.island.sync_timer_geometry(&app.store, &app.live, width);
+        save(&mut app, "overview-top.png", IslandMode::Workspace)?;
+        app.on_island_input(InputEvent::MouseWheel(-0.5));
+        save(&mut app, "overview-partial.png", IslandMode::Workspace)?;
+        app.on_island_input(InputEvent::MouseWheel(-25.0 / 42.0));
+        save(&mut app, "overview-scrolled.png", IslandMode::Workspace)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn export_account_popup(app: &mut AppHost, dir: &Path, material: crate::config::ShellMaterial) -> io::Result<()> {
+    use crate::config::ShellMaterial;
+    use crate::graphics::liquid_shell::liquidglass_tests::render_preview_on;
+    app.store.cfg.tasklet_capsule.set_mode("plugin:codex-quota", "pin");
+    app.store.cfg.tasklet_quota_agents = ["codex", "agy", "claude", "dsh"]
+        .into_iter().map(str::to_owned).collect();
+    let (w, h) = (934.0, 482.0);
+    app.tasklet.set_placement(TaskbarPlacement {
+        canvas_pos: (0, 0), canvas_size: (934, 482), logical_w: w, logical_h: h,
+        bar_h_dip: 48.0, available_dip: 560.0, dpi_scale: 1.0,
+    });
+    let mut scratch = surfaces::raster_n32_premul((1, 1)).ok_or_else(|| io::Error::other("taskbar surface"))?;
+    let mut settle = |app: &mut AppHost| {
+        for _ in 0..32 { app.tasklet.tick(0.016, &app.store.cfg, &app.quota, false); }
+        app.render_tasklet(scratch.canvas(), 1.0);
+    };
+    settle(app);
+    let (pill, _, _) = app.tasklet.quota_preview_points();
+    require(!pill.is_empty(), "taskbar quota icon")?;
+    app.tasklet.set_global_cursor(Some((pill.center_x(), pill.center_y())));
+    settle(app);
+    let (_, _, tabs) = app.tasklet.quota_preview_points();
+    require(tabs.len() == 4, "four quota agents")?;
+    app.tasklet.set_global_cursor(Some((tabs[0].center_x(), tabs[0].center_y())));
+    settle(app);
+    require(app.tasklet.quota_preview_points().1.is_some(), "account popup opens")?;
+    let draw = |canvas: &Canvas| crate::graphics::surface::with_live_backdrop(material != ShellMaterial::Plain, || {
+        app.render_tasklet(canvas, 1.5)
+    });
+    let data = if material == ShellMaterial::LiquidGlass {
+        render_preview_on(w, h, 1.5, false, [[43, 54, 72], [62, 78, 97]], draw)?
+    } else {
+        capture_png(w, h, 1.5, draw)?
+    };
+    fs::write(dir.join("taskbar-quota.png"), data.as_bytes())
 }
 
 fn material_scene(app: &mut AppHost, out: &Path, name: &str, min_height: f32) -> io::Result<()> {

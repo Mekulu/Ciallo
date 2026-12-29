@@ -154,6 +154,19 @@ pub(crate) fn draw_panel_outline(canvas: &Canvas, path: &Path, rounded: Option<(
             }
         }
     }
+    // The settings panel and both taskbar flyouts share the dark reading
+    // palette. Their labels sit directly on the shell, even between rows.
+    // Tint that same silhouette once, without creating a second outline.
+    if live && material == ShellMaterial::LiquidGlass && glass_sample().is_none() {
+        let ctx = crate::design::context::UiCtx::current();
+        if ctx.liquidglass_reading_surface()
+            && ctx.liquidglass.ink == crate::config::LiquidGlassInk::Interface
+            && ctx.liquidglass_dark_ink()
+        {
+            let lift = if ctx.enhanced { 0.68 } else { 0.60 };
+            canvas.draw_path(path, &fill_paint(colors::with_alpha(Color::WHITE, lift)));
+        }
+    }
     paint_panel_shell(canvas, path, rounded, shadow, rim, material, live, studio);
 }
 
@@ -520,6 +533,36 @@ mod tests {
             assert!(crate::graphics::theme::legacy_surface(colors::rgb(18, 19, 20)).is_none());
             assert!(crate::graphics::theme::legacy_surface(colors::APPLE_ORANGE).is_none());
         });
+    }
+
+    #[test]
+    fn quota_popup_lifts_only_the_default_reading_surface() {
+        use crate::config::LiquidGlassInk;
+        use crate::design::context::{Region, UiCtx};
+        let mut raster = surfaces::raster_n32_premul((120, 100)).unwrap();
+        let mut center = |region, ink, enhanced| {
+            let mut ctx = UiCtx::for_host(ShellMaterial::LiquidGlass, region);
+            ctx.liquidglass.ink = ink;
+            ctx.enhanced = enhanced;
+            let canvas = raster.canvas();
+            canvas.clear(Color::BLACK);
+            let (_, regions) = backdrop::collect(|| with_live_backdrop(true, || ctx.scope(|| {
+                draw_rounded_panel_shell(canvas, Rect::from_xywh(10.0, 10.0, 100.0, 80.0), 16.0,
+                    0.0, 0.0, ctx.material);
+            })));
+            assert_eq!(regions.len(), 1);
+            let pixels = raster.peek_pixels().unwrap();
+            assert_eq!(pixels.get_color((1, 1)), Color::BLACK);
+            pixels.get_color((60, 50)).r()
+        };
+        let auto = center(Region::TaskbarPopup, LiquidGlassInk::Interface, false);
+        assert!(auto >= 150);
+        assert_eq!(auto, center(Region::SettingsPanel, LiquidGlassInk::Interface, false));
+        assert!(center(Region::TaskbarPopup, LiquidGlassInk::Interface, true) > auto);
+        assert!(center(Region::TaskbarCapsule, LiquidGlassInk::Interface, false) < 50);
+        for ink in [LiquidGlassInk::Light, LiquidGlassInk::Dark] {
+            assert!(center(Region::TaskbarPopup, ink, false) < 50);
+        }
     }
 
     #[test]

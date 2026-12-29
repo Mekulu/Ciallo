@@ -80,7 +80,8 @@ impl ContactGlow {
         // The same Skia pass draws the highlight below the glyphs on CPU and GPU.
         lens.lighting.white = 0.0;
         lens.lighting.glow = 0.0;
-        let ink = theme::opacity(optics.glow, intensity);
+        let light = if StyleContext::current().material.is_liquid() { 1.0 } else { 0.16 };
+        let ink = theme::opacity(optics.glow, intensity * light);
         (ink.a() > 0).then_some(Self { point, ink })
     }
 
@@ -488,15 +489,15 @@ impl<K: Clone + PartialEq> Controls<K> {
             changed |= lens_changed(before, g.state.lens(&g.items, lens_surface(), self.pointer, 0.0));
         }
         for r in self.ranges.iter_mut().filter(|r| !r.hit.is_empty()) {
-            let before = (r.state.position.x, r.state.expansion());
+            let before = r.state.signature();
             r.state.step(dt, geometry(r.track));
-            changed |= before != (r.state.position.x, r.state.expansion());
+            changed |= before != r.state.signature();
         }
         for b in self.buttons.iter_mut().filter(|b| !b.rect.is_empty()) {
             let bounds = geometry(b.rect);
             let before = b.state.lens(bounds, lens_surface(), self.pointer, 0.0);
             let before_scale = b.state.overall_scale();
-            b.state.step(dt, bounds);
+            b.state.step_control(dt, bounds);
             let after = b.state.lens(bounds, lens_surface(), self.pointer, 0.0);
             changed |= lens_changed(before, after) || before_scale != b.state.overall_scale();
         }
@@ -552,7 +553,7 @@ impl<K: Clone + PartialEq> Controls<K> {
         } else {
             entry.state.position.x.clamp(0.0, 1.0)
         };
-        let (press, stretch) = if live {
+        let (press, _) = if live {
             entry.state.expansion()
         } else {
             (0.0, 0.0)
@@ -562,11 +563,17 @@ impl<K: Clone + PartialEq> Controls<K> {
 
         // 对齐原版 Switch TSL 光学：按住/滑动时滑钮舒展为清澈放大液态水滴，透出底部彩色轨道。
         let d = track.height() - 4.0;
-        let w = d * (1.0 + 0.36 * pc + stretch * 1.4);
-        let h = d * (1.0 + 0.24 * pc - stretch * 0.45);
+        let velocity = if live && !self.reduced { entry.state.position.v } else { 0.0 };
+        let [sx, sy] = crate::controls::kinetics::toggle_scale(velocity);
+        let w = d * (1.0 + 0.36 * pc) * sx;
+        let h = d * (1.0 + 0.24 * pc) * sy;
         let x = (track.left + 2.0 + d * 0.5 + switch_travel(track) * f)
             .clamp(track.left + d * 0.42, track.right - d * 0.42);
         let knob = Box2::around([x, track.center_y()], w, h);
+        if !StyleContext::current().material.is_liquid() {
+            draw_control_thumb(canvas, knob.rect(), pc);
+            return true;
+        }
         if liquidglass_control() {
             draw_switch_thumb(canvas, knob.rect(), pc);
             return true;
@@ -579,7 +586,7 @@ impl<K: Clone + PartialEq> Controls<K> {
         lens.refraction = Some(mix(4.5, 26.0, pc));
         lens.frost = 1.0 - pc * 0.94;
         use_thumb_palette(&mut lens);
-        lens.stretch = [1.0 + stretch * 1.2, 1.0 - stretch * 0.45];
+
         lens.lighting = Lighting::new(
             knob.center(),
             self.pointer,
@@ -587,7 +594,7 @@ impl<K: Clone + PartialEq> Controls<K> {
             geometry(track),
             &entry.state.beam,
         );
-        let moving = pc > 0.002 || stretch > 0.001 || (f - on as u8 as f32).abs() > 0.001;
+        let moving = pc > 0.002 || velocity.abs() > 0.001 || (f - on as u8 as f32).abs() > 0.001;
         let use_gpu = live && !self.reduced && moving;
         if !use_gpu || !liquid_optics::submit(canvas, lens) {
             draw_control_thumb(canvas, knob.rect(), pc);
@@ -725,20 +732,8 @@ impl<K: Clone + PartialEq> Controls<K> {
                 theme::fill_accent(AccentRole::Blue),
             );
         }
-        let (press, stretch) = if self.reduced || !self.enabled {
-            (0.0, 0.0)
-        } else {
-            range.state.expansion()
-        };
-        thumb(
-            canvas,
-            track,
-            x,
-            11.0,
-            press,
-            stretch,
-            self.enabled && !hit.is_empty() && !self.reduced && (hover || press > 0.001 || stretch.abs() > 0.001),
-        );
+        let animated = self.enabled && !hit.is_empty() && !self.reduced;
+        thumb(canvas, track, x, &range.state, animated && (hover || range.state.moving()));
     }
 
     /// 完整液态玻璃按钮绘制：
@@ -810,7 +805,7 @@ impl<K: Clone + PartialEq> Controls<K> {
         let (pull_offset, [content_sx, content_sy]) = if self.reduced {
             ([0.0; 2], [1.0; 2])
         } else {
-            b.state.content_transform(rest)
+            b.state.control_pose(rest, &mut lens)
         };
         let shape_rect = if self.reduced { rect } else { lens.bounds.rect() };
         let scale_r = if rect.height() > 0.0 {
@@ -849,7 +844,8 @@ impl<K: Clone + PartialEq> Controls<K> {
         };
 
         // 延后绘制图标和文字，让它们覆盖当前按钮的玻璃表面。
-        let gpu_ready = !self.reduced && liquid_optics::active()
+        let gpu_ready = !self.reduced && StyleContext::current().material.is_liquid()
+            && liquid_optics::active()
             && (!liquidglass_control() || lens.adaptive && active_motion && crate::graphics::liquidglass::live_lenses());
         if gpu_ready {
             let fg_bounds = shape_rect.with_outset((6.0, 6.0));
@@ -906,7 +902,7 @@ pub(crate) fn render_liquid_tabs<F>(
         }
     };
 
-    if !pose.reduced && liquid_optics::active()
+    if !pose.reduced && StyleContext::current().material.is_liquid() && liquid_optics::active()
         && (!pose.lens.adaptive || (pose.moving || pose.hover || pose.glow.is_some())
             && crate::graphics::liquidglass::live_lenses()) {
         let mut bounds = pill;
@@ -1117,6 +1113,7 @@ fn draw_skia_liquid_button(
     }
 
     // 指针聚光与点击闪光
+    if !StyleContext::current().material.is_liquid() { return; }
     let flash = (flash_glow * 0.045 + pc * 0.04).min(0.20);
     let glow = flash.max(if hovered { 0.10 } else { 0.0 }) * alpha_mul * if style.is_solid() { 1.0 } else { 0.48 };
     if glow > 0.002 {
@@ -1175,34 +1172,38 @@ pub(crate) fn thumb(
     c: &Canvas,
     track: Rect,
     x: f32,
-    unpressed: f32,
-    press: f32,
-    stretch: f32,
+    slider: &Slider,
     active: bool,
 ) {
-    let pc = sat(press);
-    let adaptive = liquidglass_control();
-    let unpressed = if adaptive { unpressed.max(13.0) } else { unpressed };
+    // Resting size and the velocity tail are shared by CPU and GPU. Only
+    // lighting is material-specific. The value and hit area stay on the rail.
+    let (pc, shape) = if active {
+        let pc = slider.expansion().0;
+        (pc, slider.wake.shape(pc, slider.position.v))
+    } else {
+        (0.0, crate::controls::kinetics::SliderWake::default().shape(0.0, 0.0))
+    };
+    let diameter = 13.0;
+    let center = (x + diameter * shape.shift / 52.0).clamp(track.left, track.right);
     let b = Box2::around(
-        [x, track.center_y()],
-        unpressed * (1.0 + 0.85 * pc + 2.0 * stretch.abs()),
-        unpressed * (1.0 + 0.28 * pc - 0.45 * stretch.abs()),
+        [center, track.center_y()],
+        diameter * shape.width * shape.stretch[0] / 52.0,
+        diameter * shape.height * shape.stretch[1] / 27.0,
     );
-    let mut lens = Lens::new(b, (unpressed * 1.9).max(16.0), lens_surface());
+    if !active || !StyleContext::current().material.is_liquid() {
+        draw_control_thumb(c, b.rect(), pc);
+        return;
+    }
+    let adaptive = liquidglass_control();
+    let mut lens = Lens::new(b, diameter * 1.9, lens_surface());
     lens.kind = Shape::Tsl;
     lens.slider = true;
     lens.press = pc;
     lens.radius = (b.h * 0.5).max(1.0);
     lens.frost = 1.0 - pc * 0.94;
-    lens.stretch = [1.0 + stretch.abs() * 1.4, 1.0 - 0.45 * stretch.abs()];
-    lens.shift = -48.0 * stretch;
     if adaptive { adaptive_lens(&mut lens); }
     use_thumb_palette(&mut lens);
-    let use_gpu = if adaptive {
-        active && crate::graphics::liquidglass::live_lenses()
-    } else {
-        active && (pc > 0.002 || stretch.abs() > 0.001)
-    };
+    let use_gpu = if adaptive { crate::graphics::liquidglass::live_lenses() } else { slider.moving() };
     if !use_gpu || !liquid_optics::submit(c, lens) {
         draw_control_thumb(c, b.rect(), pc);
     }
@@ -1595,10 +1596,10 @@ mod tests {
     }
 
     #[test]
-    fn slide_confirmation_uses_the_window_spring_outside_paint() {
+    fn slide_confirmation_uses_the_same_window_spring_on_all_materials() {
         use crate::{config::ShellMaterial, design::context::{Region, UiCtx}};
         let mut positions = Vec::new();
-        for material in [ShellMaterial::Plain, ShellMaterial::LiquidGlass] {
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
             let ctx = UiCtx::for_host(material, Region::WorkspacePanel);
             let mut slider = LiquidSlideConfirm::default();
             slider.arm();
@@ -1608,7 +1609,42 @@ mod tests {
             assert_eq!(slider.open.x, expected.x);
             positions.push(slider.open.x);
         }
-        assert_ne!(positions[0], positions[1]);
+        assert!(positions[0] > 0.0 && positions[0] < 1.0);
+        assert!(positions.windows(2).all(|p| p[0] == p[1]));
+    }
+
+    #[test]
+    fn three_materials_share_pressed_bounds_and_drag_reversal() {
+        use crate::{config::ShellMaterial, graphics::surface::with_material};
+        let run = |material| with_material(material, || {
+            let mut raster = skia_safe::surfaces::raster_n32_premul((240, 96)).unwrap();
+            let c = raster.canvas();
+            let mut controls = Controls::<i32>::default();
+            controls.mode(true, false);
+            let rect = Rect::from_xywh(48., 12., 112., 32.);
+            let paint = |controls: &mut Controls<i32>| {
+                controls.button_with(c, 1, rect, 16., ButtonStyle::themed(ButtonRole::Glass),
+                    true, true, |_, _| {})
+            };
+            paint(&mut controls);
+            controls.down([98., 24.], &1);
+            let mut path = Vec::new();
+            for x in [178., 20., 98.] {
+                controls.moved([x, 24.], Some(&1));
+                for _ in 0..12 {
+                    controls.tick(1.0 / 120.0);
+                    path.push(paint(&mut controls));
+                }
+            }
+            controls.cancel();
+            assert!(!controls.captured());
+            assert!(path[8].center_x() > rect.center_x());
+            assert!(path[22].center_x() < rect.center_x());
+            path
+        });
+        let liquid = run(ShellMaterial::LiquidGlass);
+        assert_eq!(liquid, run(ShellMaterial::DarkGlass));
+        assert_eq!(liquid, run(ShellMaterial::Plain));
     }
 
     fn track() -> Rect {

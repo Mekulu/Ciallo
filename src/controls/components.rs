@@ -8,6 +8,24 @@ use super::{
     motion::{mix, sat, smooth, Beam, Pull, Spring, DRAG, HOVER_X, HOVER_Y, PRESS, SLIDE},
 };
 
+// The six original Studio specimens keep their own feedback profile.
+use super::kinetics;
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Feedback {
+    #[default]
+    Standard,
+    Studio,
+}
+
+impl Feedback {
+    fn response(self, standard: (f32, f32), studio: (f32, f32)) -> (f32, f32) {
+        match self {
+            Self::Standard => standard,
+            Self::Studio => studio,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Button {
     pub offset: [f32; 2],
@@ -24,6 +42,14 @@ pub struct Button {
 
 impl Button {
     pub fn step(&mut self, dt: f32, b: Box2) {
+        self.advance(dt, b, false);
+    }
+
+    pub fn step_control(&mut self, dt: f32, b: Box2) {
+        self.advance(dt, b, true);
+    }
+
+    fn advance(&mut self, dt: f32, b: Box2, control: bool) {
         let down = self.down || self.pull.held() || self.pulse > 0.0;
         let hover = self.hover || self.pulse > 0.0;
         let cap = 1.0 + 12.0 / b.w;
@@ -34,11 +60,13 @@ impl Button {
         } else {
             1.0
         };
-        self.press.step(down as u8 as f32, PRESS, dt);
+        let response = if control { kinetics::PRESS } else { PRESS };
+        self.press.step(down as u8 as f32, response, dt);
         self.grow_x.step(hover as u8 as f32, HOVER_X, dt);
         self.grow_y.step(hover as u8 as f32, HOVER_Y, dt);
-        self.scale.step(scale - 1.0, PRESS, dt);
-        self.pull.step(b.center(), b.size(), dt);
+        self.scale.step(scale - 1.0, response, dt);
+        let profile = control.then(|| kinetics::elastic(self.pull.held()));
+        self.pull.step_with(b.center(), b.size(), dt, profile);
         self.beam.step(dt, 1.0 - smooth(2.0, 2.4, b.w / b.h));
         self.pulse = (self.pulse - dt).max(0.0);
     }
@@ -102,6 +130,27 @@ impl Button {
 
     pub fn lens(&self, b: Box2, surface: [f32; 3], pointer: [f32; 2], light_mix: f32) -> Lens {
         self.lens_bloom(b, surface, pointer, light_mix, 1.0)
+    }
+
+    /// Share the Lab's long-press contour. Keep glyphs uniform inside it.
+    pub fn control_pose(&self, b: Box2, lens: &mut Lens) -> ([f32; 2], [f32; 2]) {
+        let [dx, dy] = self.pull.offset();
+        if b.w <= 1.4 * b.h {
+            return ([dx, dy], [self.overall_scale(); 2]);
+        }
+        let offset = [1.55 * dx, 1.38 * dy];
+        let [sx, sy] = kinetics::press_scale(self.press.x, dx);
+        // Fade out hover as the press takes over so the two deformations
+        // never double the displacement. The contact light stays at the pointer.
+        let hover = (1.0 - sat(self.press.x)).powi(2);
+        let [px, py] = self.pull.stretch(b.size());
+        let base = 1.0 + (12.0 / b.w).min(0.08) * self.press.x;
+        let width = b.w * sx + hover * (lens.bounds.w / px - b.w * base);
+        let height = b.h * sy + hover * (lens.bounds.h / py - b.h * base);
+        lens.bounds = Box2::around(b.translate(offset).center(), width, height);
+        lens.origin = lens.bounds.center();
+        let ink = 1.0 + 0.042 * self.press.x + hover * (self.overall_scale() - base);
+        (offset, [ink; 2])
     }
 
     pub fn lens_bloom(
@@ -200,7 +249,7 @@ impl Action {
     }
 
     pub fn rect(&self, b: Box2) -> Box2 {
-        Box2::new(b.x, b.y, 22.0 + self.width + 39.6, b.h)
+        Box2::around(b.center(), 22.0 + self.width + 39.6, b.h)
     }
 
     pub fn label_age(&self) -> f32 {
@@ -226,14 +275,20 @@ impl Action {
         }
         if self.state == Stage::Pending && self.timer >= 0.72 {
             self.enter(Stage::Success);
-            self.button.pulse(1.14);
+            self.button.pulse(0.20);
         } else if self.state == Stage::Success && self.timer >= 2.6 {
             self.reset();
         }
         let apart = self.state == Stage::Idle && !self.button.down;
         self.drop.step(
             apart as u8 as f32,
-            if apart { (5.0, 0.72) } else { (13.0, 0.7) },
+            if apart {
+                (10.8, 0.79)
+            } else if self.state == Stage::Idle {
+                (8.6, 0.80)
+            } else {
+                (20.0, 0.80)
+            },
             dt,
         );
         self.closing = sat(self.closing + if apart { -12.0 * dt } else { 12.0 * dt });
@@ -260,7 +315,7 @@ impl Action {
         let rest = self.rect(b);
         let mut lens = self.button.lens(rest, surface, pointer, mix);
         let t = self.drop.x.clamp(0.0, 1.06);
-        let [sx, sy] = self.button.pull.stretch(rest.size());
+        let [sx, _] = self.button.pull.stretch(rest.size());
         let k = self.button.press.x.clamp(-0.12, 1.15);
         let press_scale = 1.0 + (1.08_f32.min(1.0 + 12.0 / rest.w) - 1.0) * k;
         let pull = b.h * 1.25 * t * press_scale * sx;
@@ -282,7 +337,7 @@ impl Action {
             lens.bounds.h,
         );
         if t > 0.001 {
-            let bridge = b.h * 0.34 * sy * smooth(0.0, 0.15, t) * (1.0 - smooth(0.8, 1.0, t));
+            let bridge = b.h * 0.435 * smooth(0.0, 0.36, t) * (1.0 - smooth(0.60, 1.0, t));
             let dip = hy.hypot(pull * 0.5) - hy;
             lens.bubble = Some([
                 drop_x,
@@ -317,6 +372,7 @@ fn action_ease(progress: f32) -> f32 {
 
 #[derive(Default)]
 pub struct Tabs {
+    pub(super) feedback: Feedback,
     pub selected: usize,
     pub pointer: Option<f32>,
     pub pressed: bool,
@@ -327,6 +383,10 @@ pub struct Tabs {
 }
 
 impl Tabs {
+    pub(crate) fn studio() -> Self {
+        Self { feedback: Feedback::Studio, ..Self::default() }
+    }
+
     pub fn nearest(x: f32, boxes: &[Box2]) -> usize {
         (0..boxes.len())
             .min_by(|&a, &b| {
@@ -382,11 +442,15 @@ impl Tabs {
         let goal = self.pointer.map_or(target.center()[0], |x| {
             x.clamp(boxes[0].center()[0], boxes[boxes.len() - 1].center()[0])
         });
-        self.position
-            .step(goal, if self.pointer.is_some() { DRAG } else { SLIDE }, dt);
+        let response = if self.pointer.is_some() {
+            self.feedback.response(DRAG, (66.0, 0.89))
+        } else {
+            self.feedback.response(SLIDE, (21.4, 0.77))
+        };
+        self.position.step(goal, response, dt);
         let open = self.pressed
             || (self.pointer.is_none() && (self.position.x - goal).abs() > target.w * 0.06);
-        self.open.step(open as u8 as f32, PRESS, dt);
+        self.open.step(open as u8 as f32, self.feedback.response(PRESS, (24.0, 0.74)), dt);
         self.beam.step(dt, 0.0);
     }
     pub fn moving(&self, boxes: &[Box2]) -> bool {
@@ -417,15 +481,28 @@ impl Tabs {
         lens.design = 80.0;
         lens.press = p;
         lens.frost = 1.0 - sat(p);
-        lens.front = true;
+        if self.feedback == Feedback::Studio {
+            let lift = sat(p);
+            let speed = (self.position.v.abs() / 580.0).tanh();
+            let h = rect.h * (1.0 + 0.27 * lift - 0.095 * speed);
+            let w = rect.w * (1.0 + 0.065 * lift + 0.45 * speed);
+            lens.bounds = Box2::around(lens.origin, w, h);
+            lens.radius = h * 0.5;
+            lens.frost = 0.68 - 0.50 * lift;
+            lens.tint = [0.24, 0.32, 0.46];
+        } else {
+            lens.front = true;
+        }
         lens.lighting = Lighting::new(lens.origin, pointer, lm, rect, &self.beam);
         lens
     }
 }
 
 pub struct Slider {
+    pub(super) feedback: Feedback,
     pub value: f32,
     pub position: Spring,
+    pub wake: kinetics::SliderWake,
     press: Spring,
     stretch: f32,
     drag: Option<(f32, f32)>,
@@ -435,8 +512,10 @@ pub struct Slider {
 impl Default for Slider {
     fn default() -> Self {
         Self {
+            feedback: Feedback::Standard,
             value: 0.48,
             position: Spring::at(0.48),
+            wake: Default::default(),
             press: Spring::default(),
             stretch: 0.0,
             drag: None,
@@ -446,11 +525,23 @@ impl Default for Slider {
 }
 
 impl Slider {
+    pub(crate) fn studio() -> Self {
+        Self { feedback: Feedback::Studio, ..Self::default() }
+    }
+
     pub fn snap(&mut self, value: f32) {
         self.value = sat(value);
         self.position = Spring::at(self.value);
+        self.wake = Default::default();
         self.press = Spring::default();
         self.stretch = 0.0;
+    }
+    pub fn signature(&self) -> (Spring, (f32, f32), kinetics::SliderWake) {
+        (self.position, self.expansion(), self.wake)
+    }
+    pub fn moving(&self) -> bool {
+        // Playback advances the rail without continuously revealing the thumb.
+        self.held() || self.press.x.abs() > 0.001 || self.stretch.abs() > 0.001
     }
     pub fn follow(&mut self, fraction: f32) {
         self.value = sat(fraction);
@@ -489,8 +580,12 @@ impl Slider {
         self.beam.release();
     }
     pub fn step(&mut self, dt: f32, track: Box2) {
-        self.position.tsl(self.value, (30.0, 1.0), dt);
-        self.press.tsl(self.drag.is_some() as u8 as f32, PRESS, dt);
+        self.position.tsl(self.value, self.feedback.response(kinetics::SLIDER, (65.0, 0.96)), dt);
+        if self.feedback == Feedback::Standard {
+            self.wake.step(self.position.v, dt);
+        }
+        let press = self.feedback.response(PRESS, (23.5, 0.77));
+        self.press.tsl(self.drag.is_some() as u8 as f32, press, dt);
         let goal = (self.position.v * track.w / (track.h / 32.0) * 9e-5).clamp(-0.04, 0.04);
         self.stretch = mix(self.stretch, goal, (dt * 18.0).min(1.0));
         if self.stretch.abs() < 0.0001 && goal == 0.0 {
@@ -501,6 +596,12 @@ impl Slider {
     fn center(&self, track: Box2) -> (f32, f32) {
         let unit = track.h / 32.0;
         let pc = sat(self.press.x);
+        if self.feedback == Feedback::Studio {
+            let half = unit * (66.0 + 21.0 * pc + 17.0 * (self.position.v.abs() / 1.8).tanh());
+            let margin = (half * (1.0 - 0.36 * pc)).min(track.w * 0.5);
+            let x = (self.position.x * track.w).clamp(margin, track.w - margin);
+            return (track.x + x, half);
+        }
         let half = mix(132.0, 245.0, self.press.x.clamp(-0.12, 1.15)) * 0.5 * unit;
         let inset = half * (1.0 - 0.44 * pc);
         let cx = (self.position.x * track.w - 22.0 * pc * unit)
@@ -511,7 +612,11 @@ impl Slider {
     pub fn lens(&self, track: Box2, surface: [f32; 3], pointer: [f32; 2], lm: f32) -> Lens {
         let unit = track.h / 32.0;
         let (center, half) = self.center(track);
-        let height = mix(68.0, 120.0, self.press.x.clamp(-0.12, 1.15)) * unit;
+        let height = if self.feedback == Feedback::Studio {
+            unit * (68.0 + 38.0 * self.press.x - 11.0 * (self.position.v.abs() / 2.0).tanh())
+        } else {
+            mix(68.0, 120.0, self.press.x.clamp(-0.12, 1.15)) * unit
+        };
         let b = Box2::around([center, track.center()[1]], half * 2.0, height);
         let mut lens = Lens::new(b, 120.0 * unit, surface);
         lens.kind = Shape::Tsl;
@@ -520,7 +625,16 @@ impl Slider {
         lens.press = self.press.x;
         lens.frost = 1.0 - sat(self.press.x);
         lens.stretch = [1.0 + self.stretch.abs(), 1.0 - 0.45 * self.stretch.abs()];
-        lens.shift = -60.0 * self.stretch;
+        if self.feedback == Feedback::Studio {
+            let speed = (self.position.v / 1.85).tanh();
+            lens.stretch[0] += speed.abs() * 0.175;
+            lens.stretch[1] -= speed.abs() * 0.06;
+            lens.shift = -4.4 * speed;
+            lens.frost = 1.0 - 0.97 * sat(self.press.x);
+            lens.refraction = Some(6.0 + 23.0 * sat(self.press.x));
+        } else {
+            lens.shift = -60.0 * self.stretch;
+        }
         lens.lighting = Lighting::new(lens.origin, pointer, lm, b, &self.beam);
         lens
     }
@@ -528,6 +642,7 @@ impl Slider {
 
 #[derive(Default)]
 pub struct Switch {
+    pub(super) feedback: Feedback,
     pub on: bool,
     pub position: Spring,
     press: Spring,
@@ -538,6 +653,10 @@ pub struct Switch {
 }
 
 impl Switch {
+    pub(crate) fn studio() -> Self {
+        Self { feedback: Feedback::Studio, ..Self::default() }
+    }
+
     pub fn snap(&mut self, on: bool) {
         self.on = on;
         self.position = Spring::at(on as u8 as f32);
@@ -583,14 +702,14 @@ impl Switch {
         self.position.tsl(
             goal,
             if self.drag.is_some() {
-                (40.0, 1.0)
+                self.feedback.response((40.0, 1.0), (64.0, 0.91))
             } else {
-                (15.0, 0.7)
+                self.feedback.response(kinetics::TOGGLE, (23.0, 0.74))
             },
             dt,
         );
-        self.press
-            .tsl((self.grip.is_some() || travel) as u8 as f32, PRESS, dt);
+        let press = self.feedback.response(PRESS, (25.0, 0.74));
+        self.press.tsl((self.grip.is_some() || travel) as u8 as f32, press, dt);
         let stretch = (self.position.v.abs() * 0.0035).min(0.035);
         self.stretch = mix(self.stretch, stretch, (dt * 18.0).min(1.0));
         if self.stretch < 0.0001 && stretch == 0.0 {
@@ -600,18 +719,21 @@ impl Switch {
     }
     pub fn lens(&self, track: Box2, surface: [f32; 3], pointer: [f32; 2], lm: f32) -> Lens {
         let unit = track.h / 60.0;
-        let scale = mix(1.0, 1.55, self.press.x.clamp(-0.12, 1.15));
         let center = track.x + (4.5 + 81.0 / 2.0 + self.position.x * 47.0) * unit;
-        let b = Box2::around(
-            [center, track.center()[1]],
-            81.0 * unit * scale,
-            51.0 * unit * scale,
-        );
+        let lift = sat(self.press.x);
+        let (sx, sy, refraction) = if self.feedback == Feedback::Studio {
+            let speed = (self.position.v.abs() / 4.5).tanh();
+            (1.0 + 0.16 * lift + 0.25 * speed, 1.0 + 0.44 * lift - 0.14 * speed, 21.0)
+        } else {
+            let scale = mix(1.0, 1.55, self.press.x.clamp(-0.12, 1.15));
+            (scale, scale, 26.0)
+        };
+        let b = Box2::around([center, track.center()[1]], 81.0 * unit * sx, 51.0 * unit * sy);
         let mut lens = Lens::new(b, 120.0 * unit, surface);
         lens.kind = Shape::Tsl;
         lens.press = self.press.x;
         lens.radius = mix(25.5, 999.0, sat(self.press.x)).min(b.h / (2.0 * unit) - 1.0) * unit;
-        lens.refraction = Some(mix(6.0 * 51.0 * 1.55 / 120.0, 26.0, sat(self.press.x)));
+        lens.refraction = Some(mix(6.0 * 51.0 * 1.55 / 120.0, refraction, lift));
         lens.frost = 1.0 - sat(self.press.x);
         lens.lighting = Lighting::new(lens.origin, pointer, lm, b, &self.beam);
         lens
@@ -629,6 +751,7 @@ enum SlideInput {
 
 #[derive(Default)]
 pub struct Confirm {
+    pub(super) feedback: Feedback,
     pub state: Stage,
     pub timer: f32,
     pub x: Spring,
@@ -670,6 +793,10 @@ pub struct RailPose {
 }
 
 impl Confirm {
+    pub(crate) fn studio() -> Self {
+        Self { feedback: Feedback::Studio, ..Self::default() }
+    }
+
     pub const D: f32 = 40.0;
 
     pub fn usable(&self) -> bool {
@@ -793,17 +920,14 @@ impl Confirm {
         if self.input != SlideInput::None {
             self.homing = false;
         }
-        if !self.x.step(
-            goal,
-            if following {
-                DRAG
-            } else if self.homing {
-                (22.0, 0.75)
-            } else {
-                SLIDE
-            },
-            dt,
-        ) {
+        let response = if following {
+            self.feedback.response(DRAG, (62.0, 0.90))
+        } else {
+            let standard = if self.homing { (22.0, 0.75) } else { SLIDE };
+            let studio = if self.locked { (24.0, 0.87) } else { (18.8, 0.73) };
+            self.feedback.response(standard, studio)
+        };
+        if !self.x.step(goal, response, dt) {
             self.homing = false;
         }
         self.press.step(
@@ -811,8 +935,10 @@ impl Confirm {
             PRESS,
             dt,
         );
-        self.tail.step(self.x.x, (17.0, 0.8), dt);
-        self.membrane.step(following as u8 as f32, (24.0, 0.32), dt);
+        let tail = self.feedback.response((17.0, 0.8), (22.0, 0.82));
+        self.tail.step(self.x.x, tail, dt);
+        let membrane = self.feedback.response((24.0, 0.32), (22.0, 0.78));
+        self.membrane.step(following as u8 as f32, membrane, dt);
         if self.locked && !self.arrived && !self.reopening && (self.x.x - travel).abs() <= d * 0.06
         {
             self.arrived = true;
@@ -825,8 +951,8 @@ impl Confirm {
                 self.state = Stage::Success;
             }
         }
-        self.collapse
-            .step(self.arrived as u8 as f32, (13.4, 1.0), dt);
+        let collapse = self.feedback.response((13.4, 1.0), (16.5, 0.93));
+        self.collapse.step(self.arrived as u8 as f32, collapse, dt);
         if self.reopening && self.collapse.x <= 0.09 {
             self.reopening = false;
             self.locked = false;
@@ -920,6 +1046,11 @@ impl Confirm {
         lens.design = 80.0;
         lens.press = p;
         lens.frost = 1.0 - sat(p);
+        if self.feedback == Feedback::Studio {
+            lens.frost = 1.0 - 0.86 * sat(p);
+            lens.refraction = Some(9.0);
+            lens.rim_boost = 1.0 + 0.44 * sat(p);
+        }
         let color = [0.16, 0.49, 0.96];
         lens.tint = [
             mix(1.0, color[0], sat(self.dissolve.x)),
@@ -934,6 +1065,26 @@ impl Confirm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seek_thumb_follows_the_grab_then_disappears_after_release() {
+        let track = Box2::new(0.0, 0.0, 240.0, 6.0);
+        let mut slider = Slider::default();
+        slider.snap(0.0);
+        for frame in 1..=120 {
+            slider.follow(frame as f32 / (240.0 * 120.0));
+            slider.step(1.0 / 120.0, track);
+            assert!(!slider.moving());
+        }
+        slider.grab();
+        slider.follow(0.87);
+        for _ in 0..6 { slider.step(1.0 / 120.0, track); }
+        assert!(slider.moving());
+        slider.release();
+        for _ in 0..240 { slider.step(1.0 / 120.0, track); }
+        assert!(!slider.moving());
+        assert_eq!(slider.wake, Default::default());
+    }
 
     #[test]
     fn switch_threshold_and_release_exactly_once() {

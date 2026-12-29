@@ -209,7 +209,7 @@ impl AppHost {
 
         // 启动首帧登记基线，绝不回放旧状态
         sources.sync(&store.cfg, &sysmon, &live, &mut engine);
-        sources.sync_timer(&live, &mut engine, &store.cfg, 0.0, None, None);
+        sources.sync_timer(&live, &mut engine, &store.cfg, 0.0, None, [false; 2]);
         sources.sync_agent_and_downloads(&hub, &quota.usage.receipt_rounds, &downloads, &mut engine, 0.0, false);
         sources.sync_quota(&quota, &store.cfg, &hub, &mut engine);
         sources.sync_hardware_warnings(&hw_snap, &mut engine);
@@ -538,6 +538,7 @@ impl DualHost for AppHost {
     }
 
     fn pet_avatar_rect(&self) -> Option<Rect> { self.island.pet_avatar_rect() }
+    fn pet_avatar_at(&self, x: f32, y: f32) -> Option<Rect> { self.island.pet_avatar_at(x, y) }
 
     fn pet_home_rect(&self) -> Rect { self.island.pet_home_rect() }
 
@@ -723,7 +724,7 @@ impl DualHost for AppHost {
         let viewing_timer = [(true, "activity:pomodoro"), (false, "activity:timer")]
             .into_iter().find_map(|(focus, id)| self.island.viewing_timer(focus).then_some(id));
         self.sources.sync_timer(&self.live, &mut self.engine, &self.store.cfg, dt, viewing_timer,
-            self.island.pinned_timer(&self.store.cfg));
+            self.island.pinned_timers(&self.store.cfg));
         let suppressed = (self.store.cfg.hide_in_fullscreen && self.sysmon.is_fullscreen)
             || self.store.cfg.dnd;
         let has_special_banner = self.links.banner.is_some() || self.mail.active_otp.is_some();
@@ -732,6 +733,7 @@ impl DualHost for AppHost {
         self.sources.sync_agent_and_downloads(&self.hub, &self.quota.usage.receipt_rounds, &self.downloads, &mut self.engine, dt,
             self.island.viewing(IslandMode::DownloadCard));
         self.sources.sync_quota(&self.quota, &self.store.cfg, &self.hub, &mut self.engine);
+        self.island.finish_viewed_quota(&mut self.engine);
         self.sources
             .sync_hardware_warnings(&self.hw_snap, &mut self.engine);
         self.sources.sync_feedback(&mut self.engine);

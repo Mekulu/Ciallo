@@ -9,6 +9,16 @@ pub(crate) const TODO_ICON_X: f32 = 15.0;
 pub(crate) const TODO_LABEL_X: f32 = 28.0;
 pub(crate) const TODO_LABEL_END: f32 = 12.0;
 
+// The icon stays on the 18 DIP end-cap center. Reserve its 35 DIP lane,
+// 11 DIP at the outside end, and 2 DIP of rounding room for the reading.
+pub(crate) const QUOTA_ICON_LANE: f32 = 35.0;
+pub(crate) const QUOTA_END: f32 = 11.0;
+
+pub(crate) fn quota_peek_width(summary: &str, fonts: &FontSystem) -> f32 {
+    let spec = StyleContext::current().text(TextScale::Reading, TextInk::Role(TextRole::Primary));
+    (fonts.measure_width(summary, &spec) + QUOTA_ICON_LANE + QUOTA_END + 2.0).ceil()
+}
+
 pub(crate) fn todo_summary_spec(item: &ActivityItem) -> TextSpec {
     let grouped = matches!(&item.payload, NoticePayload::Todos(rows) if rows.len() > 1);
     let scale = if grouped { TextScale::Caption } else { TextScale::SmallReading };
@@ -92,7 +102,8 @@ pub fn expand_peek(seats: &mut [Seat], item: &ActivityItem, value: f32, bounds: 
     let reserved = outer.map_or(0.0, |i| seats[i].compact.width() + metrics::ISLAND_GAP);
     let available = (if left { seat.compact.right - bounds.0 } else { bounds.1 - seat.compact.left }) - reserved;
     let todo = item.kind.is_todo();
-    let scale = if todo { TextScale::Body } else { TextScale::Heading };
+    let quota = matches!(item.kind, ActivityKind::QuotaLow | ActivityKind::QuotaReset);
+    let scale = if quota { TextScale::Reading } else if todo { TextScale::Body } else { TextScale::Heading };
     let label = if item.kind.compact_notice() { &item.summary } else { &item.title };
     let title_width = fonts.measure_width(label, &design_ctx.text(scale, TextInk::Role(TextRole::Primary)));
     let min_width: f32 = if item.kind == ActivityKind::DeviceCharging { 150.0 }
@@ -101,9 +112,16 @@ pub fn expand_peek(seats: &mut [Seat], item: &ActivityItem, value: f32, bounds: 
                 .clamp(156.0, 320.0)
         } else { 92.0 };
     let title_pad = if todo { 36.0 + TODO_LABEL_END } else { 55.0 + agent_stack_width(item) };
-    let wanted = (title_width.ceil() + title_pad + 3.0).max(seat.compact.width()).clamp(min_width, 320.0);
-    let width = wanted.min(available).max(seat.compact.width());
-    let lines = if title_width > width - title_pad { 2 } else { 1 };
+    let width = if quota {
+        let wanted = quota_peek_width(label, fonts);
+        // Do not ellipsize a percentage or push the neighboring island off-screen.
+        if wanted > available { return; }
+        wanted
+    } else {
+        let wanted = (title_width.ceil() + title_pad + 3.0).max(seat.compact.width()).clamp(min_width, 320.0);
+        wanted.min(available).max(seat.compact.width())
+    };
+    let lines = if !quota && title_width > width - title_pad { 2 } else { 1 };
     let w = lerp(seat.compact.width(), width, value);
     let h = if item.kind.compact_notice() { 36.0 }
         else { lerp(seat.compact.height(), if lines == 1 { 60.0 } else { 78.0 }, value) };
@@ -166,6 +184,33 @@ mod tests {
                 assert_eq!((outer.left, inner.left - outer.right), (16.0, metrics::ISLAND_GAP));
             } else {
                 assert_eq!((outer.right, outer.left - inner.right), (284.0, metrics::ISLAND_GAP));
+            }
+        }
+    }
+
+    #[test]
+    fn quota_peek_fits_the_reading_or_stays_compact_on_both_sides() {
+        let mut engine = ActivityEngine::new();
+        let mut item = crate::activity_sources::new_notice(&mut engine, "quota", ActivityKind::QuotaLow,
+            Priority::P2, Presentation::Pending, "Codex".into(), "4%".into(),
+            String::new(), ActivityTone::Warning.marker(), None, 0.0);
+        let assets = crate::assets::AssetLibrary::load();
+        let fonts = &assets.fonts;
+        assert!(quota_peek_width("4%", fonts) < quota_peek_width("18%", fonts));
+        assert!(quota_peek_width("18%", fonts) < quota_peek_width("已用尽", fonts));
+        for left in [false, true] {
+            let compact = Rect::from_xywh(132., 0., 36., 36.);
+            for label in ["4%", "18%", "<1%", "已用尽", "已重置"] {
+                item.summary = label.into();
+                let mut seats = [Seat { id: item.id.clone(), epoch: item.epoch,
+                    side: if left { SideSlot::Left } else { SideSlot::Right },
+                    compact, painted: compact, peek: 0.0, title_lines: 1 }];
+                expand_peek(&mut seats, &item, 1., (115., 185.), fonts);
+                assert_eq!(seats[0].painted, compact);
+                expand_peek(&mut seats, &item, 1., (0., 300.), fonts);
+                let r = seats[0].painted;
+                assert_eq!((r.width(), r.height()), (quota_peek_width(label, fonts), 36.));
+                assert_eq!(if left { r.right } else { r.left }, if left { compact.right } else { compact.left });
             }
         }
     }

@@ -16,6 +16,11 @@ path = "src/main.rs"
 name = "glass-studio"
 path = "src/bin/glass_studio.rs"
 
+[[bin]]
+name = "ui-lab"
+path = "src/bin/ui_lab.rs"
+test = false
+
 [dependencies]
 ciallo-checklist = { path = "crates/checklist" }
 ciallo-scrollbar = { path = "crates/scrollbar" }

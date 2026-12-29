@@ -25,7 +25,6 @@ pub struct Layers {
     pub under: Texture,
     pub ink: Texture,
     pub card_shadow: Texture,
-    pub tab_ink: Texture,
     pub foreground: Texture,
     pub frame: Texture,
 }
@@ -39,7 +38,6 @@ impl Layers {
             under: make(true, true)?,
             ink: make(false, false)?,
             card_shadow: make(false, false)?,
-            tab_ink: make(false, false)?,
             foreground: make(false, false)?,
             frame: make(true, false)?,
         })
@@ -225,6 +223,18 @@ impl Gpu {
             [None; 4],
             false,
         );
+    }
+
+    /// Blend only the moving shell samples. The sharp ink is composited once.
+    pub(super) fn accumulate_exposure(&self, first: bool, fraction: f32) {
+        let l = &self.layers;
+        if first {
+            self.copy(&l.card, &l.frame);
+            return;
+        }
+        let u = Uniforms { tsl: [0.0, 0.0, 0.0, fraction], ..Default::default() };
+        self.draw(&l.card, l.card.full(), self.pipeline.composite.as_ref().unwrap(), &u,
+            [Some(&l.frame), None, None, None], true);
     }
 
     pub fn over(&self, target: &Texture, top: &Texture) {

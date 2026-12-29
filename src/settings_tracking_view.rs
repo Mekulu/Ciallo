@@ -55,6 +55,14 @@ fn tracked_row_height(row: &Row, store: &ConfigStore) -> f32 {
     h + 6.0
 }
 
+const CREDENTIAL_COLUMNS: usize = 5;
+const CHOICE_PITCH: f32 = 34.0;
+const METHOD_HEIGHT: f32 = 40.0;
+
+fn credential_grid_height() -> f32 {
+    MANUAL_PROVIDERS.len().div_ceil(CREDENTIAL_COLUMNS) as f32 * CHOICE_PITCH
+}
+
 impl SettingsPanel {
     pub(super) fn scroll_to_tracking(&mut self) {
         if self.in_plugin_detail() { self.plugin_detail_scroll = 0.0; }
@@ -65,7 +73,7 @@ impl SettingsPanel {
         self.track_checked = Some(Instant::now());
         self.track_rows.clear();
         self.track_composer = true;
-        self.track_credentials = manual;
+        self.track_method = if manual { TrackMethod::Credential } else { TrackMethod::Browser };
         self.track_selected = MANUAL_PROVIDERS.iter().position(|p| manual && p.0 == "moonshot");
     }
 
@@ -75,20 +83,14 @@ impl SettingsPanel {
         let left = x + 14.0;
         let right = x + w - 14.0;
         let rows = self.track_rows.clone();
-        let subtitle: Option<&str> = if self.track_composer && self.track_credentials {
-            Some("选择服务并按提示复制凭据")
-        } else if self.track_composer {
-            Some("选择服务后在浏览器完成登录")
-        } else if !crate::quota_enabled(store) {
-            Some("Agent 额度插件已关闭")
-        } else {
-            None
-        };
+        let subtitle = (!self.track_composer && !crate::quota_enabled(store)).then_some("Agent 额度插件已关闭");
         let header_h = if subtitle.is_some() { 54.0 } else { 46.0 };
-        let manual_height = if self.track_credentials {
-            MANUAL_PROVIDERS.len().div_ceil(5) as f32 * 32.0 + 40.0
+        let form_h = if self.track_composer {
+            METHOD_HEIGHT + match self.track_method {
+                TrackMethod::Credential => credential_grid_height() + 54.0,
+                TrackMethod::Browser | TrackMethod::DeviceCode => 42.0,
+            }
         } else { 0.0 };
-        let form_h = if self.track_composer { 76.0 + manual_height } else { 0.0 };
         let feedback_h = if self.track_feedback.is_empty() { 0.0 } else { 22.0 };
         let rows_h: f32 = rows.iter().map(|row| tracked_row_height(row, store)).sum();
         let bottom_pad = if rows.is_empty() && !self.track_composer && feedback_h == 0.0 { 0.0 } else { 4.0 };
@@ -102,9 +104,10 @@ impl SettingsPanel {
             assets.fonts.draw_text(canvas, sub, left, y + 31.0, right - left - 160.0, &caption);
         } else {
             let cy = y + header_h * 0.5;
-            let title_w = assets.fonts.measure_width("账号追踪", &title_spec).ceil();
-            assets.fonts.draw_text_centered_y(canvas, "账号追踪", left, cy, title_w + 2.0, &title_spec);
-            if !rows.is_empty() {
+            let title = if self.track_composer { "添加账号" } else { "账号追踪" };
+            let title_w = assets.fonts.measure_width(title, &title_spec).ceil();
+            assets.fonts.draw_text_centered_y(canvas, title, left, cy, title_w + 2.0, &title_spec);
+            if !self.track_composer && !rows.is_empty() {
                 let count = format!("·  {}", rows.len());
                 assets.fonts.draw_text_centered_y(canvas, &count, left + title_w + 8.0, cy, 48.0,
                     &ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary)));
@@ -120,9 +123,21 @@ impl SettingsPanel {
                 self.track_button(canvas, assets, Rect::from_xywh(right - 138.0, btn_y, 54.0, 26.0),
                     "刷新", SettingsAction::RefreshTracked);
             }
+            self.track_button(canvas, assets, Rect::from_xywh(right - 78.0, btn_y, 78.0, 26.0),
+                "添加账号", SettingsAction::ToggleTrackComposer);
+        } else {
+            let region = if self.track_realm_ai { "国际" } else { "中国大陆" };
+            let rect = Rect::from_xywh(right - 148.0, btn_y, 90.0, 26.0);
+            let act = SettingsAction::ToggleTrackRealm;
+            self.draw_liquid_btn(canvas, rect, 13.0, ButtonStyle::themed(ButtonRole::Ghost), &act, |c, r| {
+                let label = ctx.text(TextScale::Label, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right);
+                assets.fonts.draw_text_centered_y(c, region, r.left, r.center_y(), r.width() - 24.0, &label);
+                draw_chevron(c, r.right - 12.0, r.center_y(), 12.0, 0.0, theme::text(TextRole::Secondary));
+            });
+            self.push_viewport_btn(rect, act);
+            self.track_button(canvas, assets, Rect::from_xywh(right - 50.0, btn_y, 50.0, 26.0),
+                "收起", SettingsAction::ToggleTrackComposer);
         }
-        self.track_button(canvas, assets, Rect::from_xywh(right - 78.0, btn_y, 78.0, 26.0),
-            if self.track_composer { "收起" } else { "添加账号" }, SettingsAction::ToggleTrackComposer);
 
         let mut cy = y + header_h;
         if self.track_composer {
@@ -142,36 +157,47 @@ impl SettingsPanel {
 
     fn draw_tracking_form(&mut self, canvas: &Canvas, assets: &AssetLibrary, left: f32, right: f32, y: f32) {
         let width = right - left;
-        let col = (width + 6.0) / BROWSER_PROVIDERS.len() as f32;
-        for (i, (id, label)) in BROWSER_PROVIDERS.into_iter().enumerate() {
-            self.track_button(canvas, assets, Rect::from_xywh(left + i as f32 * col, y, col - 6.0, 28.0),
-                label, SettingsAction::Track(TrackAction::NewBrowser(id)));
+        let methods = [TrackMethod::Browser, TrackMethod::DeviceCode, TrackMethod::Credential];
+        let hovered = methods.iter().position(|m| self.hovered == Some(SettingsAction::SetTrackMethod(*m)));
+        let hits = self.draw_seg_control(canvas, assets, "tracking.method", Rect::from_xywh(left, y, width, 32.0),
+            &["浏览器", "设备码", "凭据"], self.track_method as usize, hovered);
+        for (rect, method) in hits.into_iter().zip(methods) {
+            self.push_viewport_btn(rect, SettingsAction::SetTrackMethod(method));
         }
-        let second = y + 35.0;
-        self.track_button(canvas, assets, Rect::from_xywh(left, second, 128.0, 26.0),
-            "Codex 设备码登录", SettingsAction::Track(TrackAction::CodexDevice));
-        self.track_button(canvas, assets, Rect::from_xywh(left + 135.0, second, 166.0, 26.0),
-            if self.track_credentials { "收起其他服务" } else { "其他服务 · 用凭据添加" }, SettingsAction::ToggleTrackCredentials);
-        self.track_button(canvas, assets, Rect::from_xywh(right - 140.0, second, 140.0, 26.0),
-            if self.track_realm_ai { "服务地区 · 国际" } else { "服务地区 · 中国大陆" }, SettingsAction::ToggleTrackRealm);
-        if !self.track_credentials { return; }
-
-        let start = y + 74.0;
-        let col = (width + 6.0) / 5.0;
-        for (i, &(_, label, _)) in MANUAL_PROVIDERS.iter().enumerate() {
-            let r = Rect::from_xywh(left + (i % 5) as f32 * col, start + (i / 5) as f32 * 32.0, col - 6.0, 26.0);
-            self.track_button(canvas, assets, r, label, SettingsAction::ChooseTrackCredential(i));
-        }
-        let foot = start + MANUAL_PROVIDERS.len().div_ceil(5) as f32 * 32.0 + 2.0;
-        let hint = StyleContext::current().text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
-        if let Some(&(provider, _, method)) = self.track_selected.and_then(|i| MANUAL_PROVIDERS.get(i)) {
-            let text = format!("请先复制{}", credential_hint(provider, method));
-            assets.fonts.draw_text_centered_y(canvas, &text, left, foot + 14.0, width - 134.0, &hint);
-            self.track_button(canvas, assets, Rect::from_xywh(right - 124.0, foot, 124.0, 27.0),
-                "从剪贴板添加", SettingsAction::Track(TrackAction::NewManual(provider, method)));
-        } else {
-            assets.fonts.draw_text_centered_y(canvas, "先选服务查看所需凭据，确认添加时读取剪贴板", left,
-                foot + 14.0, width, &hint);
+        let start = y + METHOD_HEIGHT;
+        match self.track_method {
+            TrackMethod::Browser => {
+                let col = (width + 6.0) / BROWSER_PROVIDERS.len() as f32;
+                for (i, (id, label)) in BROWSER_PROVIDERS.into_iter().enumerate() {
+                    self.track_button(canvas, assets, Rect::from_xywh(left + i as f32 * col, start, col - 6.0, 30.0),
+                        label, SettingsAction::Track(TrackAction::NewBrowser(id)));
+                }
+            }
+            TrackMethod::DeviceCode => {
+                self.track_button(canvas, assets, Rect::from_xywh((left + right) * 0.5 - 82.0, start, 164.0, 32.0),
+                    "Codex 设备码登录", SettingsAction::Track(TrackAction::CodexDevice));
+            }
+            TrackMethod::Credential => {
+                let col = (width + 5.0) / CREDENTIAL_COLUMNS as f32;
+                for (i, &(_, label, _)) in MANUAL_PROVIDERS.iter().enumerate() {
+                    let r = Rect::from_xywh(left + (i % CREDENTIAL_COLUMNS) as f32 * col,
+                        start + (i / CREDENTIAL_COLUMNS) as f32 * CHOICE_PITCH, col - 5.0, 28.0);
+                    self.track_button(canvas, assets, r, label, SettingsAction::ChooseTrackCredential(i));
+                }
+                let line = start + credential_grid_height() + 2.0;
+                let mut divider = Paint::default();
+                divider.set_color(theme::divider());
+                canvas.draw_line((left, line), (right, line), &divider);
+                let hint = StyleContext::current().text(TextScale::Body, TextInk::Role(TextRole::Secondary));
+                if let Some(&(provider, _, method)) = self.track_selected.and_then(|i| MANUAL_PROVIDERS.get(i)) {
+                    assets.fonts.draw_text_centered_y(canvas, credential_hint(provider, method), left,
+                        line + 26.0, width - 154.0, &hint);
+                    self.track_button(canvas, assets, Rect::from_xywh(right - 142.0, line + 9.0, 142.0, 34.0),
+                        "从剪贴板添加", SettingsAction::Track(TrackAction::NewManual(provider, method)));
+                } else {
+                    assets.fonts.draw_text_centered_y(canvas, "选择服务以查看所需凭据", left, line + 26.0, width, &hint);
+                }
+            }
         }
     }
 

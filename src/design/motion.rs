@@ -65,8 +65,8 @@ impl UiCtx {
     pub(crate) fn control_motion(self, reduced: bool) -> ControlMotion {
         ControlMotion {
             reduced,
-            // A captured liquid lens may overshoot. Solid material uses a more damped spring.
-            spring: if self.material.is_liquid() { (14.5, 0.78) } else { (14.5, 0.9) },
+            // Material changes light, never the trajectory of a captured control.
+            spring: crate::assets::liquid_motion::TOOLBAR,
         }
     }
 

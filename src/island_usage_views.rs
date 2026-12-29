@@ -7,6 +7,13 @@ use crate::music_visuals::draw_detail_cover;
 use serde_json::Value;
 use skia_safe::{Contains, Point};
 
+fn today_activity(data: &Value) -> Option<String> {
+    let turns = data["turns"].as_u64()?;
+    let minutes = data["workedMs"].as_u64()? / 60_000;
+    let duration = if minutes >= 60 { format!("{}h{:02}m", minutes / 60, minutes % 60) } else { format!("{minutes}m") };
+    Some(format!("{turns} 轮 · {duration}"))
+}
+
 impl IslandView {
     fn draw_overview_back(&mut self, canvas: &Canvas, body: Rect, title: &str, interactive: bool) {
         let design_ctx = StyleContext::current();
@@ -22,67 +29,60 @@ impl IslandView {
         let assets = self.assets.clone();
         let fonts = &assets.fonts;
         let body = Rect::new(page.left + 4.0, page.top + 48.0, page.right - 4.0, page.bottom - 6.0);
-        let switch = Rect::from_xywh(body.right - 94.0, page.top + 2.0, 94.0, 24.0);
-        let metrics = [UsageMetric::Tokens, UsageMetric::Cost];
-        let labels = ["Token", "费用"];
-        let selected = usize::from(self.today_metric == UsageMetric::Cost);
-        let hovered = match self.hovered {
-            Some(ClickTarget::TodayMetric(metric)) => Some(usize::from(metric == UsageMetric::Cost)),
-            _ => None,
-        };
-        let pose = if interactive && self.liquid.enabled() {
-            self.liquid.tabs("overview.today.metric", crate::control_widgets::segment_boxes(switch, 2), switch, selected, true)
-        } else { None };
-        let hits = if let Some(pose) = pose {
-            crate::ui::draw_liquid_segmented(canvas, fonts, switch, &labels, selected, hovered, &pose)
-        } else {
-            crate::ui::draw_segmented(canvas, fonts, switch, &labels, selected, hovered)
-        };
-        if interactive {
-            for (hit, metric) in hits.into_iter().zip(metrics) {
-                self.register_btn(hit, 12.0, ClickTarget::TodayMetric(metric));
-            }
-        }
         let data = &quota.usage.statistics;
         let today = &data["today"];
         let display = &quota.token_display;
         let options = |n: &Value| n.as_u64().map(QuotaStore::format_tokens).unwrap_or_else(|| "—".into());
-        fonts.draw_text(canvas, "总用量", body.left, body.top, 170.0, &design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-        let hit = format!("缓存命中 {}", token::percent_hit(today));
-        fonts.draw_text(canvas, &hit, body.right - 170.0, body.top, 170.0,
-            &design_ctx.text(TextScale::Reading, TextInk::Accent(AccentRole::Mint)).align(TextAlign::Right));
         let third = body.width() / 3.0;
-        fonts.draw_text(canvas, "平均速度", body.left + third, body.top, third,
-            &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).align(TextAlign::Center));
-        fonts.draw_text(canvas, &options(&today["tokens"]), body.left, body.top + 23.0, third,
-            &design_ctx.text(TextScale::LargeReading, TextInk::Role(TextRole::Primary)));
-        fonts.draw_text(canvas, &token::speed(today), body.left + third, body.top + 29.0, third,
-            &design_ctx.text(TextScale::ProminentReading, TextInk::Role(TextRole::Primary)).align(TextAlign::Center));
-        fonts.draw_text(canvas, &token::value_money(today, display), body.right - third, body.top + 28.0, third,
-            &design_ctx.text(TextScale::LargeReading, TextInk::Accent(AccentRole::Orange)).align(TextAlign::Right));
-        fonts.draw_text(canvas, &format!("输出 {}", options(&today["output"])), body.left, body.top + 62.0, 190.0,
+        let width = (third - 4.0).max(1.0);
+        let mid = body.center_x() - width * 0.5;
+        let right = body.right - width;
+        for (label, x, align) in [
+            ("总用量", body.left, TextAlign::Left),
+            ("平均速度", mid, TextAlign::Center),
+            ("估算费用", right, TextAlign::Right),
+        ] {
+            fonts.draw_text_centered_y(canvas, label, x, body.top + 8.0, width,
+                &design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Secondary)).align(align));
+        }
+        // 三列共用视觉中线。金额连同估算符号一起测量，先调整字阶，再考虑省略。
+        for (value, x, align, ink, large) in [
+            (options(&today["tokens"]), body.left, TextAlign::Left, TextInk::Role(TextRole::Primary), true),
+            (token::speed(today), mid, TextAlign::Center, TextInk::Role(TextRole::Primary), false),
+            (token::value_money(today, display), right, TextAlign::Right, TextInk::Accent(AccentRole::Orange), true),
+        ] {
+            let scales = [TextScale::LargeReading, TextScale::DisplayReading, TextScale::ProminentReading];
+            let spec = scales.into_iter().skip(if large { 0 } else { 2 })
+                .map(|scale| design_ctx.text(scale, ink))
+                .find(|spec| fonts.measure_width(&value, spec) + 2.0 <= width)
+                .unwrap_or_else(|| design_ctx.text(TextScale::Reading, ink));
+            fonts.draw_text_centered_y(canvas, &value, x, body.top + 36.0, width, &spec.align(align));
+        }
+        let summary_y = body.top + 66.0;
+        fonts.draw_text_centered_y(canvas, &format!("输出 {}", options(&today["output"])), body.left, summary_y, width,
             &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
-        let minutes = data["workedMs"].as_u64().unwrap_or(0) / 60_000;
-        let duration = if minutes >= 60 { format!("{}h{:02}m", minutes / 60, minutes % 60) } else { format!("{minutes}m") };
-        fonts.draw_text(canvas, &format!("{} 轮 · {duration}", data["turns"].as_u64().unwrap_or(0)),
-            body.right - 180.0, body.top + 62.0, 180.0, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
+        fonts.draw_text_centered_y(canvas, &format!("缓存命中 {}", token::percent_hit(today)), mid, summary_y, width,
+            &design_ctx.text(TextScale::Caption, TextInk::Accent(AccentRole::Mint)).align(TextAlign::Center));
+        if let Some(activity) = today_activity(data) {
+            fonts.draw_text_centered_y(canvas, &activity, right, summary_y, width,
+                &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
+        }
 
         let chart = Rect::from_xywh(body.left, body.top + 87.0, body.width(), 62.0);
         let bars = data["hours"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let peak = bars.iter().take(24).filter_map(|b| self.today_metric.amount(b)).fold(0.0, f64::max);
+        let hourly_tokens = |reading: &Value| reading["tokens"].as_u64().unwrap_or_default();
+        let peak = bars.iter().take(24).map(hourly_tokens).max().unwrap_or_default();
         let hour = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wHour as usize;
         let cell = (chart.width() + 4.0) / 24.0;
         let mut tooltip = None;
         for i in 0..24 {
             let reading = bars.get(i).unwrap_or(&Value::Null);
-            let total = reading["tokens"].as_u64().unwrap_or(0);
-            let amount = self.today_metric.amount(reading);
-            let value = amount.unwrap_or_default();
+            if !quota.usage.ready && reading["tokens"].as_u64().is_none() { continue; }
+            let total = hourly_tokens(reading);
             let slot = Rect::from_xywh(chart.left + cell * i as f32, chart.top, cell - 4.0, chart.height());
             let hot = self.mouse_pos.is_some_and(|(x,y)| slot.contains(Point::new(x,y)));
-            let height = if value == 0.0 { 2.0 } else { (chart.height() * (value / peak) as f32).max(3.0) };
-            let tone = if amount.is_none() && total > 0 { theme::text(TextRole::Tertiary) }
-                else if value == 0.0 { theme::divider() } else if value == peak || i == hour || hot { theme::accent(AccentRole::Orange) }
+            let height = if total == 0 { 2.0 } else { (chart.height() * (total as f64 / peak as f64) as f32).max(3.0) };
+            let tone = if total == 0 { theme::divider() } else if total == peak || i == hour || hot { theme::accent(AccentRole::Orange) }
                 else { colors::with_alpha(theme::accent(AccentRole::Orange), 0.42) };
             draw_surface(canvas, Rect::from_xywh(slot.left, slot.bottom - height, slot.width(), height),
                 3.0_f32.min(height * 0.5), tone, 0.0);
@@ -90,11 +90,7 @@ impl IslandView {
                 let time = format!("{i:02}:00–{:02}:00", i+1);
                 let tokens = format!("{} Token", token::count(total));
                 let cost = format!("估算费用 {}", token::value_money(reading, display));
-                let mut lines = match self.today_metric {
-                    UsageMetric::Tokens => vec![time, tokens, cost],
-                    UsageMetric::Cost => vec![time, cost, tokens],
-                };
-                lines.push(format!("均速 {}", token::speed(reading)));
+                let lines = vec![time, tokens, cost, format!("均速 {}", token::speed(reading))];
                 tooltip = Some((slot.center_x(), slot.top - 4.0, lines));
             }
         }
@@ -162,8 +158,9 @@ impl IslandView {
             };
             let indent = if project { 0.0 } else { 18.0 };
             let rect = Rect::from_xywh(viewport.left + indent, y, viewport.width() - 7.0 - indent, 29.0);
-            let hot = self.mouse_pos.is_some_and(|p| rect.contains(Point::new(p.0, p.1)) && viewport.contains(Point::new(p.0, p.1)));
-            if hot || selected { theme::draw_surface(canvas, rect, 14.5, SurfaceRole::HoverSurface); }
+            let radius = rect.height() * 0.5;
+            let hot = self.mouse_pos.is_some_and(|p| viewport.contains(Point::from(p)) && outline(rect, radius).contains(Point::from(p)));
+            if hot || selected { theme::draw_surface(canvas, rect, radius, SurfaceRole::HoverSurface); }
             let (_, tint) = crate::quota_data::agent_style(agent);
             let ground = if hot || selected {
                 theme::QuotaSurface::Panel.over(theme::surface_style(SurfaceRole::HoverSurface).fill)
@@ -187,10 +184,8 @@ impl IslandView {
             draw_icon_chevron_right(canvas, pos.0, pos.1, 8.0, theme::text(TextRole::Secondary));
             canvas.restore();
             if interactive && !id.is_empty() {
-                if let Some(hit) = token_intersection(viewport, rect) {
-                    let target = if project { ClickTarget::TodayProject(id.into()) } else { ClickTarget::TodaySession(id.into()) };
-                    self.register_btn(hit, 12.0, target);
-                }
+                let target = if project { ClickTarget::TodayProject(id.into()) } else { ClickTarget::TodaySession(id.into()) };
+                self.register_btn_in(rect, radius, target, viewport);
             }
             y += 31.0;
             if project || !selected || desired <= 0.0 { continue; }
@@ -246,8 +241,8 @@ impl IslandView {
                 let more = Rect::from_xywh(limit.center_x() - 55.0, y + self.today_shown as f32 * 76.0, 110.0, 25.0);
                 self.draw_frameless_btn(canvas, more, "显示更多", theme::text(TextRole::Secondary), self.hovered == Some(ClickTarget::TodayMore(id.into())));
                 if interactive {
-                    if let Some(rect) = token_intersection(viewport, more).and_then(|r| token_intersection(limit, r)) {
-                        self.register_btn(rect, 10.0, ClickTarget::TodayMore(id.into()));
+                    if let Some(visible) = token_intersection(viewport, limit) {
+                        self.register_btn_in(more, more.height() * 0.5, ClickTarget::TodayMore(id.into()), visible);
                     }
                 }
             }
@@ -383,11 +378,11 @@ impl IslandView {
             |c, button, id| self.draw_quota_switch(c, button, id, "切换", interactive));
         for hit in hits {
             if !interactive { continue; }
-            let target = match hit.action {
-                accounts::AccountAction::Open(key) => ClickTarget::QuotaAccount(key),
-                accounts::AccountAction::Switch(id) => ClickTarget::QuotaSwitch(id),
+            let (target, radius) = match hit.action {
+                accounts::AccountAction::Open(key) => (ClickTarget::QuotaAccount(key), 13.0),
+                accounts::AccountAction::Switch(id) => (ClickTarget::QuotaSwitch(id), hit.rect.height() * 0.5),
             };
-            self.register_btn(hit.rect, 12.0, target);
+            self.register_btn_in(hit.rect, radius, target, rail);
         }
         self.scrollbars.draw(canvas, ScrollArea::Quota, rail, height, self.quota_board_scroll, interactive);
         if paged {
@@ -626,10 +621,9 @@ impl IslandView {
             }
         }
         if liquid_slider {
-            let (press, stretch) = self.liquid_seek.expansion();
-            if track_hot || press > 0.001 || stretch.abs() > 0.001 {
-                crate::control_widgets::thumb(canvas, timeline, timeline.left + filled_w, 9.6, press, stretch,
-                    !self.liquid.reduced());
+            if track_hot || self.liquid_seek.moving() {
+                crate::control_widgets::thumb(canvas, timeline, timeline.left + filled_w,
+                    &self.liquid_seek, !self.liquid.reduced());
             }
         }
         if interactive && can_seek {
@@ -732,4 +726,18 @@ fn draw_music_transport(canvas: &Canvas, action: MusicAction, playing: bool,
 
 fn token_intersection(mut bounds: Rect, inner: Rect) -> Option<Rect> {
     bounds.intersect(inner).then_some(bounds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::today_activity;
+    use serde_json::json;
+
+    #[test]
+    fn today_activity_distinguishes_loading_from_zero() {
+        assert_eq!(today_activity(&json!({})), None);
+        assert_eq!(today_activity(&json!({"turns": 0})), None);
+        assert_eq!(today_activity(&json!({"turns": 0, "workedMs": 0})).as_deref(), Some("0 轮 · 0m"));
+        assert_eq!(today_activity(&json!({"turns": 10, "workedMs": 3780000})).as_deref(), Some("10 轮 · 1h03m"));
+    }
 }

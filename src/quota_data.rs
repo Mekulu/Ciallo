@@ -9,6 +9,26 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Small positive balances must stay distinct from an exhausted quota.
+pub(crate) fn remaining_number(fraction: f32) -> String {
+    let percent = fraction * 100.0;
+    if percent > 0.0 && percent < 1.0 { "<1".into() }
+    else if (percent.round() - percent).abs() < 0.05 { format!("{percent:.0}") }
+    else { format!("{percent:.1}") }
+}
+
+pub(crate) fn remaining_percent(fraction: f32) -> String {
+    let mut number = remaining_number(fraction);
+    number.push('%');
+    number
+}
+
+/// Fixed taskbar slots reserve room for "100%" but not a fractional digit.
+pub(crate) fn compact_percent(fraction: f32) -> String {
+    if fraction > 0.0 && fraction < 0.01 { return "<1%".into(); }
+    format!("{:.0}%", fraction * 100.0)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaWindow {
     pub label: String,
@@ -751,6 +771,14 @@ mod tests {
         }]}}}});
         let agents = parse_codex_quota_snapshot(&root, &UsageSnapshot::default()).unwrap();
         assert_eq!(crate::account_quota_view::primary_reading(&agents[0]).0, "75%");
+        let mut compact = agents[0].clone();
+        for (remaining, short, full) in [(0.0, "0%", "0%"), (0.003, "<1%", "<1%"),
+            (0.0099, "<1%", "<1%"), (0.01, "1%", "1%"), (0.182, "18%", "18.2%"), (1.0, "100%", "100%")]
+        {
+            compact.h5 = Some(remaining);
+            assert_eq!(crate::account_quota_view::primary_reading(&compact).0, short);
+            assert_eq!(remaining_percent(remaining), full);
+        }
         assert_eq!((agents[0].h5, agents[0].wk), (None, None));
     }
 

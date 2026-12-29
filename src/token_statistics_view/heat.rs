@@ -219,7 +219,6 @@ impl TokenStatisticsView {
         let current = self.stats_period.choice;
         let metric = self.heat_metric.choice;
         let window = Window::new(data, current);
-        theme::draw_surface(canvas, rect, 15.0, SurfaceRole::GroupCard);
         let switch = Rect::from_xywh(rect.right - PAD - 98.0, rect.top + 11.0, 98.0, 28.0);
         let origin = rect.left + PAD;
         let legend_width = 91.0;

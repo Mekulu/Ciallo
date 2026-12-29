@@ -144,9 +144,8 @@ impl SettingsPanel {
         for (i, pet) in live.pets.pets.iter().enumerate() {
             let row_y = top + i as f32 * row_h;
             if row_y + row_h <= self.viewport_rect.top || row_y >= self.viewport_rect.bottom { continue; }
-            if i > 0 { canvas.draw_line((x + 14.0, row_y), (x + w - 14.0, row_y), &divider); }
+            if i > 0 { canvas.draw_line((x + 68.0, row_y), (x + w - 14.0, row_y), &divider); }
             let portrait = Rect::from_xywh(x + 12.0, row_y + 9.0, 44.0, 44.0);
-            theme::draw_surface(canvas, portrait, 11.0, SurfaceRole::ControlWell);
             let image = pet.thumbnail();
             if let Some(image) = image {
                 canvas.save();
@@ -163,9 +162,16 @@ impl SettingsPanel {
             };
             fonts.draw_text(canvas, &credit, x + 68.0, row_y + 33.0, text_w, &note);
             let active = pet.id == cfg.pet && image.is_some();
-            let title = if image.is_none() { "无法加载" } else if active { "使用中" } else { "使用" };
-            self.draw_notice_action(canvas, assets, Rect::from_xywh(x + w - 80.0, row_y + 17.0, 68.0, 28.0),
-                title, SettingsAction::Pet(Action::Use(pet.id.clone())), !active && image.is_some());
+            let control = Rect::from_xywh(x + w - 80.0, row_y + 17.0, 68.0, 28.0);
+            if active {
+                crate::primitives::draw_icon_check(canvas, control.right - 14.0, control.center_y(),
+                    18.0, theme::accent(AccentRole::Blue));
+            } else if image.is_some() {
+                self.draw_notice_action(canvas, assets, control, "使用", SettingsAction::Pet(Action::Use(pet.id.clone())), true);
+            } else {
+                fonts.draw_text_centered_y(canvas, "无法加载", control.left, control.center_y(), control.width(),
+                    &note.clone().align(TextAlign::Right));
+            }
         }
         top + row_h * live.pets.pets.len() as f32 + 12.0
     }

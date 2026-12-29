@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 216" width="880" height="216" role="img" aria-labelledby="title desc">
+  <title id="title">等距内缩 8 DIP 时的两种圆角</title>
+  <desc id="desc">左图内外圆弧共用圆心，外半径 32，内半径 24，直边和斜向间隙都是 8。右图两条弧的半径都为 32，圆心错开，斜向间隙约为 11.3。图按三倍绘制。</desc>
+  <rect width="880" height="216" fill="#f5f6f8"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M440 38V178" stroke="#d8dbe1"/>
+    <!-- One DIP is three viewBox units. Both outer radii are 96. -->
+    <path d="M36 181V130A96 96 0 0 1 132 34H190 M466 181V130A96 96 0 0 1 562 34H620" stroke="#262a32" stroke-width="3"/>
+    <path d="M60 181V130A72 72 0 0 1 132 58H190" stroke="#0067cc" stroke-width="3"/>
+    <path d="M490 181V154A96 96 0 0 1 586 58H620" stroke="#9a5121" stroke-width="3"/>
+    <path d="M132 34V130H36 M562 34V130H466 M586 58V154H490" stroke="#9a9fab" stroke-dasharray="3 5"/>
+    <path d="M132 130L64.12 62.12 M586 154L494.12 62.12" stroke="#9a9fab" stroke-dasharray="3 5"/>
+    <path d="M64.12 62.12L81.09 79.09 M178 34V58" stroke="#0067cc" stroke-width="3"/>
+    <path d="M494.12 62.12L518.12 86.12 M608 34V58" stroke="#9a5121" stroke-width="3"/>
+  </g>
+  <circle cx="132" cy="130" r="4.5" fill="#0067cc"/>
+  <circle cx="562" cy="130" r="4.5" fill="#262a32"/>
+  <circle cx="586" cy="154" r="4.5" fill="#9a5121"/>
+  <g font-family="system-ui, Microsoft YaHei, PingFang SC, sans-serif" fill="#262a32">
+    <g font-size="22" font-weight="600">
+      <text x="218" y="79">共用圆心</text>
+      <text x="648" y="79">半径相同，圆心错开</text>
+    </g>
+    <g font-size="16">
+      <text x="218" y="113">外半径 32，内半径 24</text>
+      <text x="648" y="113">外半径 32，内半径 32</text>
+      <text x="218" y="144" fill="#0067cc">直边与斜向都留 8</text>
+      <text x="648" y="144" fill="#9a5121">直边留 8，斜向约 11.3</text>
+    </g>
+  </g>
+</svg>

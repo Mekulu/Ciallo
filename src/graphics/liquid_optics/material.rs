@@ -115,6 +115,10 @@ pub struct Lens {
     pub front: bool,
     pub halo: bool,
     pub bubble: Option<[f32; 3]>,
+    /// Local DIP center, radius and union distance for each attached mass.
+    pub droplets: [[f32; 4]; 4],
+    pub continuous_corners: bool,
+    pub flowing_shell: bool,
     pub stretch: [f32; 2],
     pub shift: f32,
     pub refraction: Option<f32>,
@@ -155,6 +159,9 @@ impl Lens {
             front: false,
             halo: false,
             bubble: None,
+            droplets: [[0.0; 4]; 4],
+            continuous_corners: false,
+            flowing_shell: false,
             stretch: [1.0; 2],
             shift: 0.0,
             refraction: None,
@@ -198,11 +205,20 @@ impl Lens {
             b.x = left;
             b.w = right - left;
         }
+        for [x, y, radius, join] in self.droplets {
+            if radius <= 0.0 { continue; }
+            let extent = radius + join * 0.25;
+            let (cx, cy) = (self.origin[0] + x, self.origin[1] + y);
+            let (left, top) = (b.x.min(cx - extent), b.y.min(cy - extent));
+            b = Box2::new(left, top, b.right().max(cx + extent) - left,
+                b.bottom().max(cy + extent) - top);
+        }
         let pad = if self.card {
             15.0
         } else {
             (self.rest * 0.33 + 10.0).clamp(14.0, 44.0)
         };
+        let pad = if self.flowing_shell { pad.max(self.rest * 0.95) } else { pad };
         b = b.expand(pad, pad);
         if !self.card {
             b.h += self.rest * 0.5;
@@ -285,6 +301,12 @@ impl Lens {
             0.5
         };
         let radius = self.radius.min((min_half - inset).max(0.0)) / unit;
+        u.profile[0] = self.continuous_corners as u8 as f32;
+        u.profile[3] = self.flowing_shell as u8 as f32;
+        for (i, drop) in self.droplets.into_iter().filter(|d| d[2] > 0.0).enumerate() {
+            u.drops[i] = drop.map(|v| v / unit);
+            u.drop_count[0] += 1.0;
+        }
         u.radius[0] = radius;
         u.corners = [radius; 4];
         if let Some([x, r, k]) = self.bubble {

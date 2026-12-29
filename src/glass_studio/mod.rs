@@ -5,10 +5,14 @@
 use crate::controls::{components, geometry, motion};
 use crate::liquid_optics::{material, uniforms};
 mod gpu;
+mod interaction;
+#[path = "../assets/liquid_motion.rs"]
+mod liquid_motion;
 mod metrics;
 mod paint;
 mod render;
 mod scene;
+mod studies;
 mod verify;
 
 use std::{
@@ -40,6 +44,7 @@ enum Event {
     Leave,
     Cancel,
     LostCapture,
+    Wheel(f32),
     Resize,
     KeyDown(u32, bool, bool),
     KeyUp(u32),
@@ -77,6 +82,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             });
             queue(Event::Move(coords(lp)));
         }
+        WM_MOUSEWHEEL => queue(Event::Wheel((wp.0 >> 16) as i16 as f32 / 120.0)),
         WM_LBUTTONDOWN => queue(Event::Down(coords(lp))),
         WM_LBUTTONUP => queue(Event::Up(coords(lp))),
         0x02A3 => {
@@ -115,7 +121,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     LRESULT(0)
 }
 
-fn create_window(dpi_override: Option<f32>) -> Result<HWND> {
+fn create_window(dpi_override: Option<f32>, lab: bool, visible: bool) -> Result<HWND> {
     let class = w!("WakuwakuGlassStudio");
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -131,11 +137,12 @@ fn create_window(dpi_override: Option<f32>) -> Result<HWND> {
         RegisterClassW(&registration);
         let actual_dpi = GetDpiForSystem().max(96);
         let initial = dpi_override.unwrap_or(actual_dpi as f32 / 96.0);
+        let (width, height) = if lab { (980., 650.) } else { (1140., 750.) };
         let mut area = RECT {
             left: 0,
             top: 0,
-            right: (1140.0 * initial).round() as i32,
-            bottom: (750.0 * initial).round() as i32,
+            right: (width * initial).round() as i32,
+            bottom: (height * initial).round() as i32,
         };
         let style = WS_OVERLAPPEDWINDOW;
         let ex = WS_EX_NOREDIRECTIONBITMAP;
@@ -172,7 +179,7 @@ fn create_window(dpi_override: Option<f32>) -> Result<HWND> {
         let hwnd = CreateWindowExW(
             ex,
             class,
-            w!("Glass Studio"),
+            if lab { w!("Ciallo · UI Lab") } else { w!("Glass Studio") },
             style,
             x,
             y,
@@ -183,7 +190,7 @@ fn create_window(dpi_override: Option<f32>) -> Result<HWND> {
             Some(instance),
             None,
         )?;
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        if visible { let _ = ShowWindow(hwnd, SW_SHOW); }
         Ok(hwnd)
     }
 }
@@ -258,7 +265,11 @@ pub fn run() -> Result<()> {
         .and_then(|w| w[1].to_str()?.parse::<u32>().ok())
         .filter(|x| [100, 150, 200].contains(x))
         .map(|x| x as f32 / 100.0);
-    let hwnd = create_window(requested)?;
+    let lab = args.iter().any(|arg| arg == "--ui-lab") || env!("CARGO_BIN_NAME") == "ui-lab";
+    let hwnd = create_window(requested, lab, !lab || output.is_none())?;
+    if lab {
+        return studies::run(hwnd, output, args.iter().any(|arg| arg == "--reduced-motion"));
+    }
     let size = client_size(hwnd).map(|x| x.max(2));
     let mut renderer = Renderer::new(
         hwnd,
@@ -298,6 +309,7 @@ pub fn run() -> Result<()> {
                         let _ = unsafe { ReleaseCapture() };
                     }
                 }
+                Event::Wheel(_) => (),
                 Event::Leave => scene.leave(),
                 Event::Cancel => {
                     scene.cancel();
@@ -339,7 +351,10 @@ pub fn run() -> Result<()> {
         // A settled studio sleeps for input and submits no periodic HUD updates.
         if suspended || (!drew && !scene.active) {
             unsafe {
-                MsgWaitForMultipleObjectsEx(None, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                // Keep the delayed action reset alive on a static backdrop,
+                // without forcing presents while the success glyph is still.
+                let timeout = if !suspended && scene.waiting_for_reset() { 30 } else { u32::MAX };
+                MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
     }

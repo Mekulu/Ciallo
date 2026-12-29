@@ -1,5 +1,5 @@
 // Slide-to-confirm visuals shared by Ciallo and Glass Studio.
-use super::{components::{Confirm, RailPose, Stage}, geometry::Box2, motion::{mix, sat, smooth}};
+use super::{components::{Confirm, Feedback, RailPose, Stage}, geometry::Box2, motion::{mix, sat, smooth}};
 use skia_safe::{paint::Style, Canvas, ClipOp, Color, Paint, Path, PathBuilder, Point};
 
 fn paint(color: Color) -> Paint {
@@ -44,7 +44,10 @@ pub(crate) fn draw_track(
         label(canvas, false, coverage);
     }
     if pose.tail.max(pose.head) > 6.0 || pose.bulge > 0.02 || model.state != Stage::Idle {
-        let fill = membrane(bounds, pose);
+        let fill = match model.feedback {
+            Feedback::Standard => membrane(bounds, pose),
+            Feedback::Studio => studio_membrane(bounds, pose),
+        };
         canvas.draw_path(&fill, &paint(fill_ink));
         if coverage > 0.002 {
             canvas.save();
@@ -139,6 +142,45 @@ fn rail_bed(b: Box2, head: f32, amplitude: f32) -> Path {
         (near - k * radius, y - z),
         (near, y - z),
     );
+    path.close();
+    path.detach()
+}
+
+// A trailing indentation that meets both straight runs tangentially. On
+// reversal the tail can pass the head, in which case the waist vanishes.
+fn studio_membrane(rail: Box2, q: RailPose) -> Path {
+    let r = Confirm::D * 0.5;
+    let x = rail.x + Confirm::pad(rail) + q.shift + r;
+    let y = rail.center()[1];
+    let head = x + q.head.max(0.0);
+    let length = head - x;
+    let span = (q.head - q.tail).max(0.0);
+    let squeeze = 0.22 * r * (span / 40.0).tanh() * smooth(0.0, 2.0 * r, length);
+    let pinch = (span + 19.0).min(length).max(1.0);
+    let height = |u: f32| {
+        let a = sat(u / pinch);
+        let neck = (a * (1.0 - a) * 4.0).powi(2);
+        let wave = 0.80 * q.bulge * (1.0 - smooth(0.0, 1.7 * r, u));
+        r + wave - squeeze * neck
+    };
+    let steps = (length / 2.0).ceil().max(1.0) as usize;
+    let mut path = PathBuilder::new();
+    let k = 0.55228475;
+    path.move_to((x, y - height(length)));
+    for j in 1..=steps {
+        let v = length * (j as f32 / steps as f32);
+        path.line_to((x + v, y - height(length - v)));
+    }
+    let a = height(0.0);
+    path.cubic_to((head + k * r, y - a), (head + r, y - k * a), (head + r, y));
+    path.cubic_to((head + r, y + k * a), (head + k * r, y + a), (head, y + a));
+    for j in (0..steps).rev() {
+        let v = length * (j as f32 / steps as f32);
+        path.line_to((x + v, y + height(length - v)));
+    }
+    let a = height(length);
+    path.cubic_to((x - k * r, y + a), (x - r, y + k * a), (x - r, y));
+    path.cubic_to((x - r, y - k * a), (x - k * r, y - a), (x, y - a));
     path.close();
     path.detach()
 }

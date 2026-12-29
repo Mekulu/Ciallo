@@ -376,7 +376,7 @@ pub fn inspect_local_agents(port: u16, seen_agents: &[String]) -> Vec<LocalAgent
         let caps = match client {
             Client::Claude => [CapLevel::Yes; 5],
             Client::Codex => [CapLevel::Yes, CapLevel::Yes, CapLevel::Part, CapLevel::Yes, CapLevel::Yes],
-            Client::Agy => [CapLevel::Yes, CapLevel::No, CapLevel::Yes, CapLevel::Yes, CapLevel::Yes],
+            Client::Agy => [CapLevel::Yes, CapLevel::No, CapLevel::Part, CapLevel::Yes, CapLevel::Yes],
             Client::Omp => [CapLevel::Yes, CapLevel::Part, CapLevel::No, CapLevel::Yes, CapLevel::No],
             Client::Dsh => [CapLevel::Yes, CapLevel::Yes, CapLevel::Yes, CapLevel::Yes, CapLevel::No],
             Client::Reasonix => [CapLevel::Yes, CapLevel::No, CapLevel::No, CapLevel::Yes, CapLevel::No],

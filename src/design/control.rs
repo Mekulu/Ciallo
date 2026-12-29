@@ -100,10 +100,6 @@ impl ControlApi {
         style
     }
 
-    pub(crate) fn quota_account_surface(&self) -> Option<SurfaceStyle> {
-        self.0.liquidglass_quota_detail().then(|| self.surface(SurfaceRole::GroupCard))
-    }
-
     pub(crate) fn hovering_card(&self) -> SurfaceStyle {
         let role = if self.0.material == crate::config::ShellMaterial::LiquidGlass {
             SurfaceRole::Popup

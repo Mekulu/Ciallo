@@ -69,6 +69,12 @@ impl UiCtx {
         }
     }
 
+    /// A mixed pair keeps the original contour until each island can draw its own material.
+    pub(crate) fn continuous_island_glass(self) -> bool {
+        self.material == ShellMaterial::LiquidGlass
+            && self.in_region(Region::SideIsland).material == ShellMaterial::LiquidGlass
+    }
+
     pub(crate) fn liquidglass_dark_ink(self) -> bool {
         self.material == ShellMaterial::LiquidGlass && match self.liquidglass.ink {
             LiquidGlassInk::Interface => self.liquidglass_reading_surface() && surface::has_live_backdrop(),

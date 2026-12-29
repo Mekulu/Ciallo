@@ -1269,20 +1269,25 @@ impl AppConfig {
         self.region_glass.get(&region).filter(|entry| entry.enabled)
     }
 
-    pub(crate) fn regional_materials_active(&self) -> bool { self.frosted_panels }
+    // Regional profiles belong to the liquid material. Keep their saved flags
+    // and tuning intact while either of the other global materials is selected.
+    pub(crate) fn regional_materials_active(&self) -> bool { self.shell_material() == ShellMaterial::LiquidGlass }
+
+    fn active_glass_override(&self, region: GlassRegion) -> Option<&RegionGlassOverride> {
+        if !self.regional_materials_active() { return None; }
+        self.region_glass_override(region)
+    }
 
     pub fn resolved_shell_material(&self, region: GlassRegion) -> ShellMaterial {
-        let global = self.shell_material();
-        // Plain temporarily suspends glass without discarding per-region tuning.
-        if !self.regional_materials_active() { return global; }
-        self.region_glass_override(region).map_or(global, |entry| entry.material)
+        self.active_glass_override(region).map_or_else(|| self.shell_material(), |entry| entry.material)
     }
 
     pub fn resolved_liquid_shell(&self, region: GlassRegion) -> LiquidShellOptions {
-        let mut options = self.region_glass_override(region).map_or(self.liquid_shell, |entry| entry.liquid_shell);
+        let Some(entry) = self.active_glass_override(region) else { return self.liquid_shell; };
+        let mut options = entry.liquid_shell;
         // In-panel hover tips share one setting even when the shell has a regional override.
         options.liquidglass_appearance.tooltip = self.liquid_shell.liquidglass_appearance.tooltip;
-        options.set_material_style(self.resolved_shell_material(region));
+        options.set_material_style(entry.material);
         options
     }
 
@@ -1299,6 +1304,7 @@ impl AppConfig {
 
     pub(crate) fn glass_config(&self) -> GlassConfigTable {
         let mut table = GlassConfigTable::uniform(self.global_glass());
+        if !self.regional_materials_active() { return table; }
         for region in GlassRegion::ALL {
             if self.region_glass_override(region).is_some() {
                 table.regions[region as usize] = Some(self.glass_for(region));
@@ -1546,20 +1552,30 @@ mod monitor_tests {
     }
 
     #[test]
-    fn plain_suspends_regional_glass_across_reload_without_losing_tuning() {
+    fn only_liquid_glass_activates_regional_profiles_even_after_reload() {
         let mut cfg = AppConfig::default();
         cfg.set_shell_material(ShellMaterial::LiquidGlass);
-        for region in GlassRegion::ALL {
+        for (index, region) in GlassRegion::ALL.into_iter().enumerate() {
             cfg.copy_global_glass(region);
-            cfg.region_glass.get_mut(&region).unwrap().liquid_shell.liquidglass.outer_shadow.amount = 37;
+            let entry = cfg.region_glass.get_mut(&region).unwrap();
+            entry.liquid_shell.liquidglass.outer_shadow.amount = 37 + index as u8;
+            entry.liquid_shell.text_contrast = !cfg.liquid_shell.text_contrast;
         }
         let before = cfg.glass_config();
-        cfg.set_shell_material(ShellMaterial::Plain);
-        let mut cfg: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
-        let table = cfg.glass_config().for_rendering();
-        for region in GlassRegion::ALL {
-            assert_eq!(cfg.glass_for(region).material, ShellMaterial::Plain);
-            assert_eq!(table.resolve(region).material, ShellMaterial::Plain);
+        let saved = cfg.region_glass.clone();
+        for material in [ShellMaterial::DarkGlass, ShellMaterial::Plain, ShellMaterial::DarkGlass] {
+            cfg.set_shell_material(material);
+            cfg = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+            let table = cfg.glass_config().for_rendering();
+            assert_eq!(cfg.region_glass, saved);
+            assert_eq!(table, GlassConfigTable::uniform(cfg.global_glass().for_rendering()));
+            assert!(!table.supports_shell_optics(&GlassRegion::ALL));
+            for region in GlassRegion::ALL {
+                assert_eq!(cfg.resolved_shell_material(region), material);
+                assert_eq!(cfg.resolved_liquid_shell(region), cfg.liquid_shell);
+                assert_eq!(cfg.glass_for(region), cfg.global_glass());
+                assert_eq!(table.resolve(region).material, material);
+            }
         }
         cfg.set_shell_material(ShellMaterial::LiquidGlass);
         assert_eq!(cfg.glass_config(), before);

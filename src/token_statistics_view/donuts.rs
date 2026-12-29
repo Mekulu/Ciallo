@@ -351,7 +351,6 @@ impl TokenStatisticsView {
                 if reduced { slice.emphasis = f32::from(slice.hovered); }
             }
             if intersect(card, viewport).is_none() { continue; }
-            theme::draw_surface(canvas, card, 13.0, SurfaceRole::GroupCard);
             let heading = if i == 0 { "Token 分布" } else { "费用分布" };
             text(canvas, assets, heading, card.left + 13.0, card.top + 10.0, 90.0,
                 ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));

@@ -3,6 +3,7 @@ use windows::{core::Result, Win32::Foundation::HWND};
 
 use super::{
     gpu::{image_info, Gpu},
+    interaction::{button_tuning, Specimen},
     material::{neighbors, Lens, Shape, Tuning},
     metrics::{Clock, Meter},
     paint::Art,
@@ -120,7 +121,6 @@ impl Renderer {
         let background_key = (s.background, s.time.to_bits());
         let bg_changed = self.background != Some(background_key);
         if bg_changed {
-            let mode_changed = self.background.map(|b| b.0) != Some(s.background);
             g.backdrop(s.background, s.time, dpi);
             if matches!(s.background, 1 | 3) {
                 Self::paint(&mut self.raster, dpi, |canvas| a.backdrop(canvas, s));
@@ -128,26 +128,23 @@ impl Renderer {
                 g.over(&layer.background, &layer.ink);
             }
             g.mips(&layer.background);
-            if mode_changed {
-                Self::paint(&mut self.raster, dpi, |canvas| a.tabs_front(canvas, s));
-                g.upload(&layer.tab_ink, &mut self.raster)?;
-            }
             self.background = Some(background_key);
         }
 
         let paint_lens = |lens: Lens,
                           target: &crate::liquid_optics::Texture,
                           back: &crate::liquid_optics::Texture,
-                          group: Option<usize>| {
+                          specimen: Specimen| {
             if let Some(roi) = lens.pixels(dpi, size) {
                 let mut u = lens.uniforms(roi, size, dpi, tuning);
-                if let Some(index) = group {
-                    neighbors(lens, &pose.buttons, index, &mut u, tuning);
+                if let Specimen::Button(index) = specimen {
+                    neighbors(lens, &pose.buttons, index, &mut u, &button_tuning(s));
                 }
+                specimen.light(lens, &mut u);
                 g.glass(
                     target,
                     back,
-                    lens.front.then_some(&layer.tab_ink),
+                    None,
                     roi,
                     u,
                     lens.kind == Shape::Tsl,
@@ -164,7 +161,7 @@ impl Renderer {
         if card_changed {
             g.copy(&layer.card, &layer.background);
             g.over(&layer.card, &layer.card_shadow);
-            paint_lens(pose.card, &layer.card, &layer.background, None);
+            paint_lens(pose.card, &layer.card, &layer.background, Specimen::Sample);
             self.card = Some(*tuning);
         }
 
@@ -196,18 +193,20 @@ impl Renderer {
 
         g.copy(&layer.frame, &layer.under);
         for (i, lens) in pose.buttons.into_iter().enumerate() {
-            paint_lens(lens, &layer.frame, &layer.background, Some(i));
+            paint_lens(lens, &layer.frame, &layer.background, Specimen::Button(i));
         }
-        for lens in [pose.action, pose.sample] {
-            paint_lens(lens, &layer.frame, &layer.background, None);
+        paint_lens(pose.action, &layer.frame, &layer.background, Specimen::Action);
+        paint_lens(pose.sample, &layer.frame, &layer.background, Specimen::Sample);
+        for lens in [pose.slider, pose.switch] {
+            paint_lens(lens, &layer.frame, &layer.under, Specimen::Thumb);
         }
-        for lens in [pose.slider, pose.switch].into_iter().chain(pose.cap) {
-            paint_lens(lens, &layer.frame, &layer.under, None);
+        if let Some(cap) = pose.cap {
+            paint_lens(cap, &layer.frame, &layer.under, Specimen::Sample);
         }
         if s.tabs.moving(&s.layout.tabs) {
-            paint_lens(pose.tabs, &layer.frame, &layer.under, None);
+            paint_lens(pose.tabs, &layer.frame, &layer.under, Specimen::Tabs);
         }
-        paint_lens(pose.slide, &layer.frame, &layer.under, None);
+        paint_lens(pose.slide, &layer.frame, &layer.under, Specimen::Confirm);
         Self::paint(&mut self.raster, dpi, |canvas| {
             a.foreground(canvas, s, &pose, &self.meter, self.idle, self.dpi, self.hz)
         });

@@ -396,6 +396,13 @@ impl IslandView {
         self.context_rows.push(ButtonZone { hit: HitShape::new(rect, 0.0), target });
     }
 
+    pub(super) fn register_context_row_in(&mut self, row: Rect, radius: f32, target: ClickTarget, mut viewport: Rect) {
+        if viewport.intersect(row) {
+            let hit = HitShape::within(&outline(row, radius), viewport);
+            self.context_rows.push(ButtonZone { hit, target });
+        }
+    }
+
     fn context_rows_at(&self, hit: Option<&ClickTarget>, store: &ConfigStore, quota: &QuotaStore,
         clipboard: &ClipboardStore, shelf: &FileShelfStore, live: &LiveSources, engine: &ActivityEngine,
         links: &LinkActivityStore, hub: &AgentHub, downloads: &DownloadStore, mail: &MailStore) -> Vec<MenuRow>
@@ -443,7 +450,9 @@ impl IslandView {
         }
         if let Some(rows) = self.ecology_rows(hit, store, clipboard, shelf, links, mail) { return rows; }
         let mut globals = self.panel_rows(hit, store, live, engine, downloads, hub);
-        if self.mode == IslandMode::Archipelago && matches!(hit, Some(ClickTarget::MainIsland)) {
+        if self.mode == IslandMode::Archipelago
+            && (matches!(hit, Some(ClickTarget::CompactTile(CompactWidget::Todo)))
+                || (matches!(hit, Some(ClickTarget::MainIsland)) && !self.compact.multiple())) {
             let mut rows = tasks::capsule_rows(self, store);
             if !rows.is_empty() {
                 if let Some(first) = globals.first_mut() { first.separated = true; }

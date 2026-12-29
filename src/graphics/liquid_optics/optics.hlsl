@@ -100,7 +100,7 @@ cbuffer Lens : register(b0) {
     float4 uShellEffects;
     float4 uShellPointer; // Window pixel xy, intensity, encoded contour depth in physical pixels.
     float4 uShellStyle;   // x: 0 = Classic, 1 = Liquid Glass.
-    float4 uProfile;      // y: Adaptive Glass.
+    float4 uProfile;      // continuous corners, adaptive veil, Lab finish, flowing contour.
     float4 uLiquidGlassOptics;
     float4 uLiquidGlassRim;     // x: neutral contour strength.
     float4 uLiquidGlassFace;
@@ -332,7 +332,15 @@ float3 bent(float2 p, float2 bend, float split, float lod) {
 }
 float roundRect(float2 p, float2 b, float r) {
   float2 q = abs(p) - b + r;
-  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+  float2 a = max(q, 0.0);
+  if (uProfile.x > 0.5) {
+    float2 sq = a*a;
+    float quartic = sqrt(sqrt(dot(sq,sq)));
+    // Normalize the implicit field by its gradient near the contour.
+    float norm = quartic > 1e-4 ? length(a*sq) / (quartic*quartic*quartic) : 1.0;
+    return (quartic - r + min(max(q.x,q.y),0.0)) / max(norm, 0.5);
+  }
+  return length(a) + min(max(q.x, q.y), 0.0) - r;
 }
 // The body: a rounded box with a radius of its own in each corner. (The four distances agree
 // where the quadrants meet: away from a corner, a rounded box does not depend on its radius.)
@@ -496,6 +504,47 @@ float4 glassPixel(float4 position : SV_Position) : SV_Target {
   float2 px = fc;
   float2 local = px / uUnit - uCenter;
   float dist = shape(local);
+#ifndef CIALLO_SHELL
+  // The three finishes share the same signed distance and pixel coverage.
+  // A solid or smoked surface never samples a refracted copy of its own ink.
+  if (uProfile.z > 0.5 && !pre) {
+    float width = max(fwidth(dist), uDevicePx * 0.5);
+    float coverage = 1.0 - smoothstep(-width, width, dist);
+    float smoked = 1.0 - step(1.5, uProfile.z);
+    float edge = 1.0 - smoothstep(0.0, width * 2.0, abs(dist));
+    float3 dark = lerp(float3(.012,.014,.019), float3(.092,.104,.121), smoked);
+    dark += smoked * 0.16 * backdrop(px / uSize, 2.6);
+    float3 color = dark + edge * lerp(.08,.15,smoked);
+    return float4(color * coverage, coverage);
+  }
+  // One normal and one coverage value across the entire changing contour.
+  if (uProfile.w > 0.5 && !pre) {
+    const float h = 120.0;
+    float aaWidth = max(fwidth(dist), uDevicePx * 0.5);
+    float coverage = 1.0 - smoothstep(-aaWidth, aaWidth, dist);
+    float e = max(uDevicePx,0.55);
+    float2 grad = float2(shape(local+float2(e,0))-shape(local-float2(e,0)),
+                         shape(local+float2(0,e))-shape(local-float2(0,e)));
+    float2 n = grad / max(length(grad), 0.0001);
+    float edgeDepth = max(-dist,0.0);
+    float shoulder = exp(-edgeDepth / (h*0.080));
+    float thinRim = exp(-edgeDepth / max(1.0*uDevicePx,h*0.012));
+    float energy = saturate((uFrost-0.15)/0.82);
+    float2 displacement = -n * (h*0.16*shoulder);
+    float3 body = bent(px / uUnit, displacement, .021*shoulder, .5+1.8*shoulder);
+    float lightAngle = abs(dot(n,normalize(float2(.26,.966))));
+    float direction = .12 + .88*lightAngle*lightAngle;
+    body = lerp(body, float3(.955,.971,.982), .17 + shoulder*.13);
+    body = lerp(body, 1.0, direction*(.33*shoulder+.50*thinRim));
+    body = lerp(body, float3(.994,1.,1.), energy);
+    float projected = max(shape(local-float2(h*.035,h*.15)),0.);
+    float sh = .095*exp(-projected*projected/(h*h*.13))*(1.-energy) * lerp(.32,1.,smoothstep(-.38*h,.7*h,local.y));
+    float haloDist = max(shape(local-float2(0,h*.17)),0.);
+    float halo = pow(energy,3.3)*.93*exp(-haloDist*haloDist/(h*h*.18)) * smoothstep(-.64*h,.47*h,local.y);
+    float4 outside = float4(halo.xxx,halo+(1.-halo)*sh);
+    return lerp(outside,float4(body,1.),coverage);
+  }
+#endif
 #ifdef CIALLO_SHELL
   float depthInside = -dist;
   // At rest, the center has the exact color and detail of the point on the desktop

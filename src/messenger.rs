@@ -46,8 +46,15 @@ impl Message {
     }
 }
 
+struct ConversationVisit {
+    started: std::time::Instant,
+    opened: Vec<Message>,
+    confirmed: bool,
+}
+
 #[derive(Default)]
 struct History {
+    visit: Option<ConversationVisit>,
     items: Vec<Message>,
     // Keep the current system snapshot after clear, so unchanged notices do not reappear.
     seen: HashSet<String>,
@@ -57,6 +64,7 @@ struct History {
     wechat_status: String,
     wechat_pending: HashMap<isize, (std::time::Instant, String)>,
     wechat_target: Option<isize>,
+    wechat_visit: Option<(std::time::Instant, Vec<Message>)>,
     wechat_enabled: bool,
     qq_enabled: bool,
     foreground_revision: u64,
@@ -117,6 +125,27 @@ impl History {
             item.same_conversation(selected) && (item.id == id || shown.contains(&item.id))
         ).cloned().collect();
         Some((target, opened))
+    }
+
+    // A targeted visit must not let the ordinary "QQ came to the foreground"
+    // path clear another conversation, or a replacement for the same toast.
+    fn observe_qq(&mut self, foreground: bool, was_foreground: bool, brief_visit: bool) {
+        if let Some(visit) = self.visit.as_mut() {
+            if !visit.confirmed && visit.started.elapsed().as_secs() >= 5 {
+                self.visit = None;
+            } else {
+                if !visit.confirmed && (foreground || brief_visit) {
+                    visit.confirmed = true;
+                    let opened = std::mem::take(&mut visit.opened);
+                    self.consume_opened(&opened);
+                }
+                if !foreground && self.visit.as_ref().is_some_and(|v| v.confirmed) {
+                    self.visit = None;
+                }
+                return;
+            }
+        }
+        if foreground || was_foreground || brief_visit { self.clear(Some("qq")); }
     }
 
     fn consume_opened(&mut self, opened: &[Message]) {
@@ -223,6 +252,7 @@ pub fn configure(enabled: bool) {
     if h.qq_enabled == enabled { return; }
     h.qq_enabled = enabled;
     h.qq_generation += 1;
+    h.visit = None;
     h.baseline = false;
     h.seen.clear();
     h.qq_status.clear();
@@ -234,6 +264,7 @@ pub fn configure_wechat(enabled: bool) {
     let mut h = history().lock().unwrap();
     if h.wechat_enabled == enabled { return; }
     h.wechat_enabled = enabled;
+    h.wechat_visit = None;
     h.wechat_pending.clear();
     h.wechat_target = None;
     h.clear(Some("wechat"));
@@ -250,7 +281,7 @@ pub fn wechat_attention(hwnd: isize, enabled: bool) {
     h.wechat_pending.insert(hwnd, (std::time::Instant::now(), id.clone()));
     h.wechat_target = Some(hwnd);
     h.items.push(Message { id, source: "wechat".into(), title: "微信有新提醒".into(),
-        body: "点击打开微信查看".into(), at, conversation: None, avatar: None, chat_target: None });
+        body: "有新消息待查看".into(), at, conversation: None, avatar: None, chat_target: None });
     h.trim();
 }
 
@@ -266,6 +297,12 @@ pub fn foreground(qq: bool) {
     let mut h = history().lock().unwrap();
     if qq {
         h.foreground_revision = h.foreground_revision.wrapping_add(1);
+    } else if let Some((_, opened)) = h.wechat_visit.take().filter(|(started, _)| started.elapsed().as_secs() < 5) {
+        h.consume_opened(&opened);
+        h.wechat_pending.retain(|_, (_, id)| !opened.iter().any(|old| old.id == *id));
+        if h.wechat_target.is_some_and(|hwnd| !h.wechat_pending.contains_key(&hwnd)) {
+            h.wechat_target = h.wechat_pending.keys().next().copied();
+        }
     } else {
         h.wechat_pending.clear();
         h.wechat_target = None;
@@ -273,11 +310,29 @@ pub fn foreground(qq: bool) {
     }
 }
 
-pub fn consume(items: &[Message]) { history().lock().unwrap().consume_opened(items); }
-
 pub fn clear(source: Option<&str>) {
     let mut h = history().lock().unwrap();
     h.clear(source);
+}
+
+pub(crate) fn open_wechat(displayed: &[Message]) {
+    let mut h = history().lock().unwrap();
+    let opened: Vec<_> = displayed.iter().filter(|item| item.source == "wechat" &&
+        h.items.iter().any(|m| m.same_receipt(item))).cloned().collect();
+    let Some(first) = opened.first() else { return };
+    let Some(target) = h.wechat_pending.iter()
+        .find_map(|(&hwnd, (_, id))| (*id == first.id).then_some(hwnd)) else { return };
+    let started = std::time::Instant::now();
+    h.wechat_visit = Some((started, opened));
+    drop(h);
+    std::thread::spawn(move || {
+        let result = if native::focus_wechat(target) { Ok(()) } else { native::open("wechat") };
+        let mut h = history().lock().unwrap();
+        if result.is_err() && h.wechat_visit.as_ref().is_some_and(|(time, _)| *time == started) {
+            h.wechat_visit = None;
+        }
+        h.operation_error = result.err().unwrap_or_default();
+    });
 }
 
 pub fn authorize() { native::authorize(); }
@@ -287,19 +342,48 @@ pub fn settings(banners: bool) {
     history().lock().unwrap().operation_error = native::settings(banners).err().unwrap_or_default();
 }
 
+pub(crate) fn open_conversation(id: &str, displayed: &[Message]) {
+    let h = history().lock().unwrap();
+    let current: Vec<_> = displayed.iter().filter(|old|
+        h.items.iter().any(|m| m.source == "qq" && m.same_receipt(old)))
+        .map(|m| m.id.clone()).collect();
+    if !current.iter().any(|shown| shown == id) { return; }
+    let request = h.qq_open_request(id, &current);
+    drop(h);
+    launch("qq", request, true);
+}
+
 pub fn open(source: &'static str, id: Option<String>, shown: Vec<String>) {
     let request = id.as_deref().and_then(|id| history().lock().unwrap().qq_open_request(id, &shown));
-    let wechat_target = history().lock().unwrap().wechat_target;
+    launch(source, request, id.is_some() && source == "qq");
+}
+
+fn launch(source: &'static str, request: Option<(String, Vec<Message>)>, targeted: bool) {
+    let started = std::time::Instant::now();
+    let (target, opened) = request.unzip();
+    let wechat_target = {
+        let mut h = history().lock().unwrap();
+        if targeted {
+            h.visit = Some(ConversationVisit { started, opened: opened.unwrap_or_default(), confirmed: false });
+        }
+        h.wechat_target
+    };
     std::thread::spawn(move || {
-        let result = if let Some((target, opened)) = request {
+        let result = if let Some(target) = target {
             if crate::jump_native::shell_open(&target, None) {
-                consume(&opened);
                 Ok(())
-            } else { native::open(source) }
+            } else {
+                let mut h = history().lock().unwrap();
+                if let Some(v) = h.visit.as_mut().filter(|v| v.started == started) { v.opened.clear(); }
+                drop(h);
+                native::open(source)
+            }
         } else if source == "wechat" && wechat_target.is_some_and(native::focus_wechat) {
             Ok(())
         } else { native::open(source) };
-        history().lock().unwrap().operation_error = result.err().unwrap_or_default();
+        let mut h = history().lock().unwrap();
+        if result.is_err() && h.visit.as_ref().is_some_and(|v| v.started == started) { h.visit = None; }
+        h.operation_error = result.err().unwrap_or_default();
     });
 }
 
@@ -432,7 +516,14 @@ mod tests {
         arriving.id = "arriving".into();
         arriving.at = 4;
         h.sync_qq(vec![older, other.clone(), selected, arriving.clone()]);
-        h.consume_opened(&opened);
+        h.visit = Some(ConversationVisit { started: std::time::Instant::now(), opened, confirmed: false });
+        h.observe_qq(false, false, false);
+        assert_eq!(h.items.len(), 4);
+        h.observe_qq(true, false, true);
+        h.observe_qq(true, true, false);
+        h.observe_qq(false, true, false);
         assert_eq!(h.items, vec![arriving, other]);
+        h.observe_qq(true, false, true);
+        assert!(h.items.is_empty());
     }
 }

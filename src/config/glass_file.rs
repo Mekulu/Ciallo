@@ -47,6 +47,8 @@ impl GlassFile {
         cfg.region_glass.clone_from(&self.region_glass);
         cfg.liquid_controls = self.liquid_controls;
         cfg.liquid_glass_controls = self.liquid_glass_controls;
+        // Import and restart must activate the same profiles for old material files.
+        cfg.upgrade_classic_glass();
     }
 
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
@@ -156,6 +158,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ciallo-glass-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn glass_file_keeps_dormant_regions_and_matches_startup_migration() {
+        let mut source = example();
+        let before = source.glass_config();
+        source.set_shell_material(ShellMaterial::DarkGlass);
+        let mut imported = AppConfig::default();
+        GlassFile::capture(&source).apply(&mut imported);
+        assert_eq!(imported.region_glass, source.region_glass);
+        assert_eq!(imported.glass_for(GlassRegion::NotificationCard), imported.global_glass());
+        imported.set_shell_material(ShellMaterial::LiquidGlass);
+        assert_eq!(imported.glass_config(), before);
+
+        source.set_shell_material(ShellMaterial::Legacy);
+        source.copy_global_glass(GlassRegion::SideIsland);
+        GlassFile::capture(&source).apply(&mut imported);
+        assert!(source.upgrade_classic_glass());
+        assert_eq!(imported.glass_config(), source.glass_config());
+        assert_eq!(imported.region_glass, source.region_glass);
+        assert!(!imported.upgrade_classic_glass());
     }
 
     #[test]

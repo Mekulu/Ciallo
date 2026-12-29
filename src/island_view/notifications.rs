@@ -15,6 +15,13 @@ const MESSAGE_ROW: f32 = 61.5;
 const AGENT_ROW: f32 = 58.0;
 const MAIL_ROW: f32 = 70.0;
 const TODO_NOTICE_ROW: f32 = 64.0;
+const NOTICE_RADIUS: f32 = 32.0;
+const NOTICE_INSET: f32 = 8.0;
+const MAIL_INSET: f32 = 10.0;
+
+fn notice_row_radius(row: Rect, inset: f32) -> f32 {
+    concentric_radius(NOTICE_RADIUS, inset, row.width(), row.height())
+}
 
 pub(super) struct TodoNoticeExit {
     item: TodoDueEntry,
@@ -123,11 +130,6 @@ fn circle(canvas: &Canvas, x: f32, y: f32, size: f32, color: Color) {
     canvas.draw_circle((x, y), size * 0.5, &paint);
 }
 
-fn icon_well(canvas: &Canvas, x: f32, y: f32, size: f32) {
-    let r = size * 0.5;
-    theme::draw_surface(canvas, Rect::from_xywh(x - r, y - r, size, size), r, SurfaceRole::ControlWell);
-}
-
 fn meter(canvas: &Canvas, rect: Rect, value: Option<f32>, color: Color, track: Color) {
     let radius = rect.height() * 0.5;
     draw_surface(canvas, rect, radius, track, 0.0);
@@ -138,6 +140,20 @@ fn meter(canvas: &Canvas, rect: Rect, value: Option<f32>, color: Color, track: C
 }
 
 impl IslandView {
+    // A group row's context menu can jump directly, before opening its detail.
+    // A stale menu must not jump to a different row or a newer result.
+    pub(super) fn receipt_target(&self, item: &ActivityItem, id: &str, epoch: u64) -> bool {
+        let NoticePayload::Agents(rows) = &item.payload else { return false; };
+        let matches = |row: &AgentReceipt| row.id == id && row.epoch == epoch;
+        match item.kind {
+            ActivityKind::AgentResult => rows.first().is_some_and(matches),
+            ActivityKind::AgentGroup if self.notice_agent.is_some() =>
+                self.selected_agent_receipt(rows).is_some_and(matches),
+            ActivityKind::AgentGroup => rows.iter().any(matches),
+            _ => false,
+        }
+    }
+
     pub(super) fn selected_agent_receipt<'a>(&self, rows: &'a [AgentReceipt]) -> Option<&'a AgentReceipt> {
         let (id, epoch) = self.notice_agent.as_ref()?;
         rows.iter().find(|row| &row.id == id && row.epoch == *epoch)
@@ -149,9 +165,7 @@ impl IslandView {
             Some(CompactNotice::Otp(_)) => (width.max(240.0), metrics::MAIN_ISLAND_H),
             Some(CompactNotice::Activity(banner)) => match banner.kind {
                 ActivityKind::DeviceCharging | ActivityKind::SystemPower => (300.0, 72.0),
-                ActivityKind::DeviceBrief | ActivityKind::DeviceLow | ActivityKind::LowBattery
-                | ActivityKind::QuotaLow | ActivityKind::QuotaReset
-                | ActivityKind::Network => (width.max(300.0), 72.0),
+                ActivityKind::DeviceBrief | ActivityKind::DeviceLow | ActivityKind::LowBattery => (width.max(300.0), 72.0),
                 ActivityKind::Volume | ActivityKind::Brightness | ActivityKind::CapsLock => (width.max(300.0), metrics::MAIN_ISLAND_H),
                 ActivityKind::TodoDue => (width.max(260.0), metrics::MAIN_ISLAND_H),
                 _ => (width.max(348.0), 58.0),
@@ -161,9 +175,8 @@ impl IslandView {
     }
 
     fn agent_icon(&self, canvas: &Canvas, agent: &str, x: f32, y: f32, size: f32, dot: Option<Color>) {
-        let (_, tint) = crate::quota_data::agent_style(agent);
         let glyph = if size == 24.0 { 14.0 } else if size >= 38.0 { 20.0 } else { 19.0 };
-        self.assets.icons.draw_agent(canvas, agent, x, y, glyph, tint);
+        self.draw_quota_logo(canvas, agent, x, y, glyph);
         if let Some(color) = dot {
             let diameter = if size == 24.0 { 6.5 } else { 8.5 };
             let offset = glyph * 0.5 + 1.0;
@@ -175,7 +188,6 @@ impl IslandView {
         summary: &str, x: f32, y: f32, size: f32, accent: Color) {
         if kind == ActivityKind::FocusTimer {
             let tint = crate::activity_engine::ActivityTone::display(accent);
-            circle(canvas, x, y, size, colors::with_alpha(tint, 0.16));
             let glyph = size * 0.81;
             if id == crate::activity_sources::COUNTDOWN_DONE_ID {
                 crate::ui::CountdownArtwork::draw_finished(canvas, x, y, glyph, tint);
@@ -196,6 +208,8 @@ impl IslandView {
         }
         if let NoticePayload::Quota(quota) = payload {
             self.draw_quota_logo(canvas, &quota.agent_id, x, y, size.min(18.0));
+            let (role, _) = quota_tone_and_status(quota, accent);
+            circle(canvas, x + 8.0, y + 8.0, 5.0, theme::accent(role));
             return;
         }
         if let NoticePayload::Todos(rows) = payload {
@@ -232,12 +246,13 @@ impl IslandView {
                 return;
             }
             ActivityKind::Network if summary == "网络已断开" => ("wifi-off", theme::accent(AccentRole::Orange)),
+            ActivityKind::Network if summary.starts_with("有线") => ("wired", theme::accent(AccentRole::Green)),
+            ActivityKind::Network => ("wifi", theme::accent(AccentRole::Green)),
             ActivityKind::DiskLowSpace => ("disk", theme::accent(AccentRole::Orange)),
             ActivityKind::ResourceP0 => ("warning", theme::accent(AccentRole::Red)),
             _ => ("battery", crate::activity_engine::ActivityTone::display(accent)),
         };
-        circle(canvas, x, y, size, colors::with_alpha(tint, 0.16));
-        draw_notice_icon(canvas, icon, x, y, if size == 24.0 { 14.0 } else { 19.0 }, tint);
+        draw_notice_icon(canvas, icon, x, y, if size <= 24.0 { 17.0 } else { 28.0 }, tint);
     }
 
     pub(super) fn render_notification_banner(&self, canvas: &Canvas, rect: Rect, banner: &MainBanner, detailed: bool) {
@@ -339,28 +354,13 @@ impl IslandView {
             }
             ActivityKind::QuotaLow | ActivityKind::QuotaReset => {
                 if let NoticePayload::Quota(quota) = &banner.payload {
-                    let (role, status) = quota_tone_and_status(quota, banner.accent);
-                    let tone = theme::accent(role);
-                    let foreground = theme::text(TextRole::Primary);
-                    let x = rect.left + 63.0;
-                    let width = rect.width() - 136.0;
-                    let heading = if quota.window_label.is_empty() {
-                        quota.agent_name.clone()
-                    } else {
-                        format!("{} · {}", quota.agent_name, quota.window_label)
-                    };
-                    self.draw_quota_logo(canvas, &quota.agent_id, rect.left + 34.0, cy, 32.0);
-                    fonts.draw_text_centered_y(canvas, &heading, x, cy - 10.0, width,
-                        &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)));
-                    fonts.draw_text_centered_y(canvas, status, x, cy + 9.0, width,
-                        &design_ctx.text(TextScale::Heading, TextInk::Color(foreground)));
-                    self.quota_preview_ring(canvas, rect.right - 39.0, cy, quota.remaining, tone, quota.is_reset);
+                    self.draw_quota_row(canvas, rect, quota, banner.accent, detailed, true);
                 }
             }
             ActivityKind::Network => {
                 let tone = if crate::activity_engine::signals_charging(banner.accent) { theme::accent(AccentRole::Green) } else { theme::accent(AccentRole::Orange) };
                 let icon = if banner.summary.starts_with("有线") { "wired" } else if banner.summary == "网络已断开" { "wifi-off" } else { "wifi" };
-                let secondary = if banner.details.is_empty() { banner.title.as_str() } else { banner.details.as_str() };
+                let secondary = if !detailed || banner.details.is_empty() { banner.title.as_str() } else { banner.details.as_str() };
                 let status = &banner.summary;
                 let name_spec = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
                 let state_spec = design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary));
@@ -374,26 +374,12 @@ impl IslandView {
         }
     }
 
-    fn quota_preview_ring(&self, canvas: &Canvas, x: f32, y: f32, value: Option<f32>, color: Color, glow: bool) {
-        let digit = theme::text(TextRole::Primary);
-        let color = theme::status_icon(color);
-        if let Some(fraction) = value.filter(|&v| glow && v > 0.0) {
-            let mut paint = Paint::default();
-            paint.set_anti_alias(true).set_color(colors::with_alpha(color, 0.42))
-                .set_style(skia_safe::paint::Style::Stroke).set_stroke_width(3.8).set_stroke_cap(skia_safe::paint::Cap::Round)
-                .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 2.3, false));
-            let oval = Rect::from_xywh(x - 21.1, y - 21.1, 42.2, 42.2);
-            if fraction >= 1.0 { canvas.draw_oval(oval, &paint); }
-            else { canvas.draw_arc(oval, -90.0, fraction * 360.0, false, &paint); }
-        }
-        let track = theme::opacity(color, if value.is_none() { 0.52 } else { 0.28 });
-        draw_progress_ring(canvas, x, y, 46.0, 3.8, value, color, track);
-        self.draw_percentage(canvas, value, x, y, 13.5, 9.5, digit, true);
-    }
-
     fn draw_quota_logo(&self, canvas: &Canvas, id: &str, x: f32, y: f32, size: f32) {
         let (_, tint) = crate::quota_data::agent_style(id);
-        self.assets.icons.draw_agent(canvas, id, x, y, size, tint);
+        let ground = if StyleContext::current().region == Region::NotificationCard {
+            theme::QuotaSurface::Panel
+        } else { theme::QuotaSurface::Clear };
+        self.assets.icons.draw_agent(canvas, id, x, y, size, theme::quota_icon_at(tint, (x, y), ground));
     }
 
     fn device_preview_ring(&self, canvas: &Canvas, x: f32, y: f32, reading: BatteryReading, connected: bool) {
@@ -441,12 +427,13 @@ impl IslandView {
 
     fn rich_preview(&self, canvas: &Canvas, rect: Rect, banner: &MainBanner, detailed: bool) {
         let design_ctx = StyleContext::current();
-        let agent_preview = match &banner.payload { NoticePayload::Agents(rows) => rows.first().map(AgentReceipt::preview_text), _ => None };
+        let agent_preview = match &banner.payload { NoticePayload::Agents(rows) if detailed => rows.first().map(AgentReceipt::preview_text), _ => None };
         let (title, body, time, status, tone) = match &banner.payload {
             NoticePayload::Agents(rows) => {
                 let Some(row) = rows.first() else { return; };
                 let status = if crate::activity_engine::signals_error(row.accent) { "出错" } else { row.status.as_str() };
-                (banner.title.as_str(), if detailed { agent_preview.as_deref().unwrap_or("") } else { &row.status },
+                let title = if detailed || banner.kind == ActivityKind::AgentGroup { &banner.title } else { &row.name };
+                (title.as_str(), agent_preview.as_deref().unwrap_or("有新结果待查看"),
                     row.elapsed.clone(), status.to_owned(), agent_tone(row))
             }
             NoticePayload::Mail(rows) => {
@@ -485,7 +472,7 @@ impl IslandView {
             (false, false, true) => "QQ",
             (false, false, false) => "QQ 消息",
         };
-        let body = if !detailed {
+        let body = if wechat { "有新消息待查看" } else if !detailed {
             if preview { "有新消息待查看" } else { "有新内容待查看" }
         } else if group.latest.body.is_empty() { "新消息" } else { &group.latest.body };
         let time = time_label(group.latest.at);
@@ -520,14 +507,9 @@ impl IslandView {
             canvas.draw_image_rect_with_sampling_options(image, None, cover, icon_sampling(), &Paint::default());
             canvas.restore();
             let mark = Rect::from_xywh(dest.right - 12.0, dest.bottom - 13.0, 14.0, 14.0);
-            theme::draw_surface(canvas, mark.with_outset((1.0, 1.0)), 5.0, SurfaceRole::ControlWell);
-            canvas.save();
-            canvas.clip_path(&outline(mark, 4.0), ClipOp::Intersect, true);
             self.assets.icons.draw_qq(canvas, mark.center_x(), mark.center_y(), 14.0);
-            canvas.restore();
         } else {
-            icon_well(canvas, x, y, 36.0);
-            self.assets.icons.draw_qq(canvas, x, y, 23.0);
+            self.assets.icons.draw_qq(canvas, x, y, 29.0);
         }
     }
 
@@ -543,6 +525,16 @@ impl IslandView {
         let title_w = fonts.measure_width(title, &title_spec).ceil().min((width - count_w).max(1.0));
         fonts.draw_text_centered_y(canvas, title, x, y, title_w + 1.0, &title_spec);
         if count_w > 0.0 { fonts.draw_text_centered_y(canvas, &count, x + title_w + 7.0, y + 0.5, count_w, &count_spec); }
+    }
+
+    pub(super) fn compact_notice_tone(item: &ActivityItem) -> AccentRole {
+        if let NoticePayload::Quota(quota) = &item.payload {
+            quota_tone_and_status(quota, item.accent).0
+        } else if item.kind == ActivityKind::WeChatAttention {
+            AccentRole::Green
+        } else {
+            AccentRole::Blue
+        }
     }
 
     pub(super) fn draw_side_summary(&self, canvas: &Canvas, item: &ActivityItem, summary: &str,
@@ -613,20 +605,20 @@ impl IslandView {
     pub(super) fn notice_pose(&self, item: Option<&ActivityItem>) -> ShellPose {
         let (w, h) = match item.map(|item| &item.payload) {
             Some(NoticePayload::Messages(rows)) =>
-                (424.0, 16.0 + (MESSAGE_ROW * conversations(rows).len().max(1) as f32).min(MAX_LIST_HEIGHT)),
+                (424.0, 2.0 * NOTICE_INSET + (MESSAGE_ROW * conversations(rows).len().max(1) as f32).min(MAX_LIST_HEIGHT)),
             Some(NoticePayload::Agents(rows)) if item.is_some_and(|item| item.kind == ActivityKind::AgentGroup) => (
                 424.0_f32.min((self.viewport.1 - self.viewport.0).max(1.0)),
                 self.selected_agent_receipt(rows).map_or_else(
-                    || 16.0 + (AGENT_ROW * rows.len().max(1) as f32).min(MAX_LIST_HEIGHT),
+                    || 2.0 * NOTICE_INSET + (AGENT_ROW * rows.len().max(1) as f32).min(MAX_LIST_HEIGHT),
                     |row| AGENT_GROUP_HEADER + self.agent_card_height(row)),
             ),
             Some(NoticePayload::Agents(rows)) => (
                 424.0_f32.min((self.viewport.1 - self.viewport.0).max(1.0)),
                 rows.first().map_or(90.0, |row| self.agent_card_height(row)),
             ),
-            Some(NoticePayload::Mail(rows)) => (424.0, 20.0 + self.mail_height(rows).min(MAX_LIST_HEIGHT)),
-            Some(NoticePayload::Quota(_)) => (300.0, 76.0),
-            Some(NoticePayload::Todos(rows)) => (424.0, 16.0 + todo_notice_height(rows, &self.todo_notice_exits).clamp(TODO_NOTICE_ROW, MAX_LIST_HEIGHT)),
+            Some(NoticePayload::Mail(rows)) => (424.0, 2.0 * MAIL_INSET + self.mail_height(rows).min(MAX_LIST_HEIGHT)),
+            Some(NoticePayload::Quota(_)) => (424.0, 2.0 * NOTICE_INSET + MESSAGE_ROW),
+            Some(NoticePayload::Todos(rows)) => (424.0, 2.0 * NOTICE_INSET + todo_notice_height(rows, &self.todo_notice_exits).clamp(TODO_NOTICE_ROW, MAX_LIST_HEIGHT)),
             Some(NoticePayload::Device { .. }) => {
                 let height = item.filter(|item| item.kind == ActivityKind::DeviceCharging).map_or(116.0, |selected| {
                     let count = self.active_charging_rows(selected).count().max(1);
@@ -636,7 +628,7 @@ impl IslandView {
             }
             _ => (424.0, 76.0),
         };
-        ShellPose { w, h, r: 32.0 }
+        ShellPose { w, h, r: NOTICE_RADIUS }
     }
 
     pub(super) fn render_activity_card(&mut self, canvas: &Canvas, rect: Rect, interactive: bool) {
@@ -649,6 +641,9 @@ impl IslandView {
             NoticePayload::Messages(rows) => self.render_message_card(canvas, rect, rows, interactive),
             NoticePayload::Agents(rows) if item.kind == ActivityKind::AgentGroup => {
                 if let Some(row) = self.selected_agent_receipt(rows) {
+                    if interactive {
+                        self.register_btn(rect, NOTICE_RADIUS, ClickTarget::OpenAgentResult(row.id.clone(), row.epoch));
+                    }
                     let back = Rect::from_xywh(rect.left + 16.0, rect.top + 9.0, 28.0, 28.0);
                     self.draw_back_icon_btn(canvas, back, ClickTarget::BackToAgentReceipts, interactive);
                     self.render_agent_result(canvas, Rect::new(rect.left, rect.top + AGENT_GROUP_HEADER, rect.right, rect.bottom), row, interactive);
@@ -669,7 +664,7 @@ impl IslandView {
     fn render_todo_due_card(&mut self, canvas: &Canvas, rect: Rect, rows: &[TodoDueEntry], interactive: bool) {
         let ctx = StyleContext::current();
         let assets = self.assets.clone();
-        let inside = rect.with_inset((8.0, 8.0));
+        let inside = rect.with_inset((NOTICE_INSET, NOTICE_INSET));
         let content = todo_notice_height(rows, &self.todo_notice_exits);
         let mut shown: Vec<_> = rows.iter()
             .filter(|row| !self.todo_notice_exits.iter().any(|exit| exit.item.run() == row.run()))
@@ -697,8 +692,9 @@ impl IslandView {
                     canvas.save_layer_alpha_f(Some(row), frame.opacity);
                 }
                 if group_separator_visible(i, hover) { hairline(canvas, row, 48.0, theme::divider()); }
-                if hover == Some(i) { theme::draw_surface(canvas, row, 22.0, SurfaceRole::HoverSurface); }
-                view.register_visible_row(row, visible, 0.0, ClickTarget::TodoNoticeRow(item.id), interactive);
+                let radius = notice_row_radius(row, NOTICE_INSET);
+                if hover == Some(i) { theme::draw_surface(canvas, row, radius, SurfaceRole::HoverSurface); }
+                view.register_visible_row(row, visible, radius, ClickTarget::TodoNoticeRow(item.id), interactive);
 
                 let complete = ClickTarget::TodoNoticeComplete(item.id);
                 let check = Rect::from_xywh(row.left + 8.0, row.top + 8.0, 28.0, 28.0);
@@ -802,15 +798,18 @@ impl IslandView {
             if group.latest.source == "wechat" { ClickTarget::OpenActivitySource }
             else { ClickTarget::OpenQqConversation(group.target.unwrap_or(&group.latest.id).into()) }
         }).collect();
+        if interactive && actions.len() == 1 { self.register_btn(rect, NOTICE_RADIUS, actions[0].clone()); }
         let hover = actions.iter().position(|target| self.hovered.as_ref() == Some(target));
-        let inside = rect.with_inset((8.0, 8.0));
+        let inside = rect.with_inset((NOTICE_INSET, NOTICE_INSET));
         self.notice_list(canvas, inside, cards.len() as f32 * MESSAGE_ROW, interactive, |view, visible| {
             for (i, group) in cards.iter().enumerate() {
                 let row = Rect::from_xywh(inside.left, inside.top + i as f32 * MESSAGE_ROW - view.notice_scroll, inside.width(), MESSAGE_ROW);
                 if !row.intersects(visible) { continue; }
-                if Some(i) == hover { theme::draw_surface(canvas, row, 24.0, SurfaceRole::HoverSurface); }
+                if group_separator_visible(i, hover) { hairline(canvas, row, 60.0, theme::divider()); }
+                let radius = notice_row_radius(row, NOTICE_INSET);
+                if Some(i) == hover { theme::draw_surface(canvas, row, radius, SurfaceRole::HoverSurface); }
                 view.draw_message_row(canvas, row, group, view.detailed_notifications, false);
-                view.register_visible_row(row, visible, 24.0, actions[i].clone(), interactive);
+                view.register_visible_row(row, visible, radius, actions[i].clone(), interactive);
             }
         });
     }
@@ -863,7 +862,7 @@ impl IslandView {
 
     fn render_agent_group(&mut self, canvas: &Canvas, rect: Rect, rows: &[AgentReceipt], interactive: bool) {
         let design_ctx = StyleContext::current();
-        let inside = rect.with_inset((8.0, 8.0));
+        let inside = rect.with_inset((NOTICE_INSET, NOTICE_INSET));
         let actions: Vec<_> = rows.iter().map(|row| ClickTarget::ViewAgentReceipt(row.id.clone(), row.epoch)).collect();
         let hover = actions.iter().position(|target| self.hovered.as_ref() == Some(target));
         self.notice_list(canvas, inside, rows.len() as f32 * AGENT_ROW, interactive, |view, visible| {
@@ -874,7 +873,8 @@ impl IslandView {
                 if i > 0 && group_separator_visible(i, hover) {
                     hairline(canvas, row, 60.0, theme::divider());
                 }
-                if hovered { theme::draw_surface(canvas, row, 24.0, SurfaceRole::HoverSurface); }
+                let radius = notice_row_radius(row, NOTICE_INSET);
+                if hovered { theme::draw_surface(canvas, row, radius, SurfaceRole::HoverSurface); }
                 view.agent_icon(canvas, &result.agent, row.left + 30.0, row.top + 24.0, 36.0, None);
                 let fonts = &view.assets.fonts;
                 let x = row.left + 60.0;
@@ -888,7 +888,7 @@ impl IslandView {
                 let time_x = copy_right - time_w;
                 let name = design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary));
                 let project = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Tertiary));
-                let distinct = !result.project.is_empty() && result.project != result.name;
+                let distinct = view.detailed_notifications && !result.project.is_empty() && result.project != result.name;
                 let available = (time_x - x - 7.0).max(1.0);
                 let project_width = if distinct {
                     (fonts.measure_width(&result.project, &project).ceil() + 2.0).min(100.0).min(available * 0.53)
@@ -901,11 +901,12 @@ impl IslandView {
                     fonts.draw_text_centered_y(canvas, &result.project, x + name_width + 7.0, y + 1.0, project_width, &project);
                 }
                 fonts.draw_text_centered_y(canvas, &time, time_x, y + 1.0, time_w, &clock);
-                fonts.draw_text_centered_y(canvas, &result.preview_text(), x, row.top + 38.0, (copy_right - x).max(1.0),
+                let summary = if view.detailed_notifications { result.preview_text() } else { "有新结果待查看".to_owned() };
+                fonts.draw_text_centered_y(canvas, &summary, x, row.top + 38.0, (copy_right - x).max(1.0),
                     &design_ctx.text(TextScale::Caption, TextInk::Color(if result.error.is_some() { theme::accent(AccentRole::Red) } else { theme::text(TextRole::Secondary) })));
                 fonts.draw_text_centered_y(canvas, &result.status, status_x, row.center_y(), status_w, &status);
                 if hovered { draw_icon_chevron_right(canvas, row.right - 19.0, row.center_y(), 10.0, theme::text(TextRole::Tertiary)); }
-                view.register_visible_row(row, visible, 24.0, actions[i].clone(), interactive);
+                view.register_visible_row(row, visible, radius, actions[i].clone(), interactive);
             }
         });
     }
@@ -936,10 +937,11 @@ impl IslandView {
         let action = ClickTarget::OpenAgentResult(row.id.clone(), row.epoch);
         let toggle = ClickTarget::ToggleAgentResultFiles(row.id.clone(), row.epoch);
         let hovered = self.hovered.as_ref() == Some(&action);
-        if interactive { self.register_btn(hit, 22.0, action); }
+        let radius = notice_row_radius(hit, AGENT_CARD_EDGE);
+        if interactive { self.register_btn(rect, NOTICE_RADIUS, action); }
         if hovered {
             let ink = if row.error.is_some() { colors::with_alpha(theme::accent(AccentRole::Red), 0.09) } else { theme::surface_style(SurfaceRole::HoverSurface).fill };
-            draw_surface(canvas, hit, 22.0, ink, 0.0);
+            draw_surface(canvas, hit, radius, ink, 0.0);
         }
         let heading_y = hit.top + AGENT_HEADING_CENTER;
         self.agent_icon(canvas, &row.agent, hit.left + 31.0, heading_y, 36.0, None);
@@ -993,7 +995,6 @@ impl IslandView {
                 self.assets.fonts.draw_text_centered_y(canvas, label, x, center, layout.width, &receipt_usage_spec());
             }
         }
-        if hovered { draw_icon_chevron_right(canvas, hit.right - 20.0, heading_y, 10.0, theme::text(TextRole::Tertiary)); }
     }
 
     fn render_agent_files(&mut self, canvas: &Canvas, chips: &[AgentFileChip], visible: Rect,
@@ -1003,11 +1004,10 @@ impl IslandView {
         for chip in chips {
             let area = chip.rect.with_offset((visible.left, y));
             if !area.intersects(visible) { continue; }
-            let role = if chip.toggle && over_toggle { SurfaceRole::HoverSurface }
-                else if chip.toggle { SurfaceRole::ControlWell } else { SurfaceRole::NestedCard };
-            theme::draw_surface(canvas, area, 7.0, role);
-            self.assets.fonts.draw_text_centered_y(canvas, &chip.label, area.left + 7.0,
-                area.center_y(), area.width() - 14.0, &agent_file_chip_spec(chip.toggle));
+            if chip.toggle && over_toggle { theme::draw_surface(canvas, area, 7.0, SurfaceRole::HoverSurface); }
+            let pad = if chip.toggle { 7.0 } else { 0.0 };
+            self.assets.fonts.draw_text_centered_y(canvas, &chip.label, area.left + pad,
+                area.center_y(), area.width() - pad * 2.0, &agent_file_chip_spec(chip.toggle));
             if chip.toggle { self.register_visible_row(area, visible, 7.0, toggle.clone(), interactive); }
         }
     }
@@ -1026,11 +1026,11 @@ impl IslandView {
         fonts.draw_text_centered_y(canvas, time, right - time_w - 1.0, y, time_w + 1.0, &time_spec);
     }
 
-    fn rich_row(&mut self, canvas: &Canvas, row: Rect, item: &ActivityItem, title: &str, state: &str, time: &str,
-        body: &str, action: ClickTarget, interactive: bool) {
+    fn rich_row(&self, canvas: &Canvas, row: Rect, item: &ActivityItem, title: &str, state: &str, time: &str,
+        body: &str, action: &ClickTarget, radius: f32) {
         let design_ctx = StyleContext::current();
-        let hovered = self.hovered.as_ref() == Some(&action);
-        if hovered { theme::draw_surface(canvas, row, 22.0, SurfaceRole::HoverSurface); }
+        let hovered = self.hovered.as_ref() == Some(action);
+        if hovered { theme::draw_surface(canvas, row, radius, SurfaceRole::HoverSurface); }
         self.draw_notification_icon(canvas, &item.id, item.kind, &item.payload, "", row.left + 31.0, row.top + 30.0, 36.0, item.accent);
         let x = row.left + 62.0;
         let right = row.right - 34.0;
@@ -1038,7 +1038,6 @@ impl IslandView {
         self.assets.fonts.draw_text(canvas, body, x, row.top + 34.0, right - x,
             &design_ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary)).max_lines(2));
         if hovered { draw_icon_chevron_right(canvas, row.right - 16.0, row.top + 22.0, 10.0, theme::text(TextRole::Secondary)); }
-        if interactive { self.register_btn(row, 22.0, action); }
     }
 
     fn mail_height(&self, rows: &[crate::mail_store::MailEntry]) -> f32 {
@@ -1047,7 +1046,12 @@ impl IslandView {
 
     fn render_mail_card(&mut self, canvas: &Canvas, rect: Rect, item: &ActivityItem, rows: &[crate::mail_store::MailEntry], interactive: bool) {
         let design_ctx = StyleContext::current();
-        let inside = rect.with_inset((10.0, 10.0));
+        let inside = rect.with_inset((MAIL_INSET, MAIL_INSET));
+        if let [mail] = rows {
+            if interactive {
+                self.register_btn(rect, NOTICE_RADIUS, ClickTarget::OpenNoticeMail(mail.account_id.clone(), mail.uid));
+            }
+        }
         self.notice_list(canvas, inside, self.mail_height(rows), interactive, |view, visible| {
             let mut y = inside.top - view.notice_scroll;
             for mail in rows {
@@ -1059,8 +1063,9 @@ impl IslandView {
                     if interactive { view.register_context_row(mail_hit, action.clone()); }
                     let title = if detailed && !mail.from_name.trim().is_empty() { mail.from_name.as_str() } else { "新邮件" };
                     let subject = if !detailed { "有新内容待查看" } else if mail.subject.trim().is_empty() { "无主题" } else { &mail.subject };
-                    view.rich_row(canvas, row, item, title, "邮件", &time_label(mail.date_ms), subject, action.clone(), false);
-                    view.register_visible_row(row, visible, 22.0, action.clone(), interactive);
+                    let radius = notice_row_radius(row, MAIL_INSET);
+                    view.rich_row(canvas, row, item, title, "邮件", &time_label(mail.date_ms), subject, &action, radius);
+                    view.register_visible_row(row, visible, radius, action.clone(), interactive);
                 }
                 y = row.bottom;
                 if let Some(code) = mail.otp.as_ref().filter(|_| detailed) {
@@ -1077,7 +1082,7 @@ impl IslandView {
                         spec.letter_spacing = 2.8;
                         fonts.draw_text_centered_y(canvas, code, otp.left + 62.0, otp.center_y(), otp.width() - 165.0, &spec);
                         let copied = view.notice_otp_copied.as_deref() == Some(code.as_str());
-                        fonts.draw_text_centered_y(canvas, if copied { "已复制 ✓" } else { "点击复制" },
+                        fonts.draw_text_centered_y(canvas, if copied { "已复制 ✓" } else { "复制" },
                             otp.right - 91.0, otp.center_y(), 78.0,
                             &design_ctx.text(TextScale::Caption, TextInk::Color(if copied { theme::accent(AccentRole::Green) } else { theme::text(TextRole::Secondary) })).align(TextAlign::Right));
                         view.register_visible_row(otp, visible, 18.0, copy, interactive);
@@ -1088,24 +1093,76 @@ impl IslandView {
         });
     }
 
+    fn draw_quota_row(&self, canvas: &Canvas, row: Rect, quota: &QuotaNotice,
+        accent: Color, detailed: bool, preview: bool)
+    {
+        let ctx = StyleContext::current();
+        let fonts = &self.assets.fonts;
+        let (role, status) = quota_tone_and_status(quota, accent);
+        let cy = row.center_y();
+        let x = row.left + if preview { 57.0 } else { 60.0 };
+        let right = row.right - if preview { 20.0 } else { 17.0 };
+        self.draw_quota_logo(canvas, &quota.agent_id, row.left + 30.0, cy, if preview { 28.0 } else { 32.0 });
+
+        // Reserve the full-height reading first. A small unit shares the number's baseline.
+        let value = quota.remaining.map_or_else(|| "—".into(), crate::quota_data::remaining_number);
+        let ink = if quota.remaining.is_some() { TextInk::Accent(role) } else { TextInk::Role(TextRole::Secondary) };
+        let number = ctx.text(TextScale::DisplayReading, ink);
+        let unit = ctx.text(TextScale::Reading, ink);
+        let unit_w = if quota.remaining.is_some() { fonts.measure_width("%", &unit).ceil() + 1.0 } else { 0.0 };
+        let number_w = fonts.measure_width(&value, &number).ceil() + 1.0;
+        let number_x = right - unit_w - number_w;
+        fonts.draw_text_centered_y(canvas, &value, number_x, cy, number_w, &number);
+        if unit_w > 0.0 {
+            fonts.draw_text_centered_y(canvas, "%", right - unit_w, cy + (number.size - unit.size) * 0.30, unit_w, &unit);
+        }
+        let end = number_x.min(right - 54.0) - 16.0;
+        let width = (end - x).max(1.0);
+        let heading = ctx.text(if preview { TextScale::Heading } else { TextScale::Title }, TextInk::Role(TextRole::Primary));
+        let caption = ctx.text(if preview { TextScale::Body } else { TextScale::Caption }, TextInk::Role(TextRole::Secondary));
+        let period = match quota.window_label.trim() {
+            _ if !detailed => "额度",
+            "每周" => "周额度",
+            "每日" => "日额度",
+            "每月" => "月额度",
+            "5 小时" => "5 小时额度",
+            "" => "额度",
+            label => label,
+        };
+        // Keep the compact label still during countdown updates. Details belong in the open card.
+        if preview {
+            let label = if quota.is_reset { "额度已重置" }
+                else if quota.remaining == Some(0.0) { "额度已用尽" }
+                else { period };
+            let name_w = (fonts.measure_width(&quota.agent_name, &heading).ceil() + 1.0).min(width);
+            fonts.draw_text_centered_y(canvas, &quota.agent_name, x, cy, name_w, &heading);
+            if width - name_w >= 36.0 {
+                fonts.draw_text_centered_y(canvas, label, x + name_w + 8.0, cy, width - name_w - 8.0, &caption);
+            }
+            return;
+        }
+        let reset = quota.reset_text.trim();
+        let note = if detailed && !quota.is_reset && !reset.is_empty() && reset != "等待读取最新额度" {
+            format!("{period} · {reset}")
+        } else if period.ends_with("额度") {
+            format!("{}{}", period.trim_end_matches("额度"), status)
+        } else {
+            format!("{period} · {status}")
+        };
+        fonts.draw_text_centered_y(canvas, &quota.agent_name, x, cy - 9.0, width, &heading);
+        fonts.draw_text_centered_y(canvas, &note, x, cy + 10.0, width, &caption);
+    }
+
     fn render_quota_card(&mut self, canvas: &Canvas, rect: Rect, item: &ActivityItem, quota: &QuotaNotice, interactive: bool) {
+        if interactive && !item.unavailable { self.record_viewed_quota(item); }
         let action = ClickTarget::JumpQuotaApp(item.id.clone(), item.epoch);
-        let hit = rect.with_inset((4.0, 4.0));
+        let row = rect.with_inset((NOTICE_INSET, NOTICE_INSET));
+        let radius = notice_row_radius(row, NOTICE_INSET);
         if self.hovered.as_ref() == Some(&action) {
-            theme::draw_surface(canvas, hit, hit.height() * 0.5, SurfaceRole::HoverSurface);
+            theme::draw_surface(canvas, row, radius, SurfaceRole::HoverSurface);
         }
-        if interactive {
-            self.register_btn(rect, rect.height() * 0.5, action);
-        }
-        let cy = rect.center_y();
-        let x = rect.left + 66.0;
-        let right = rect.right - 21.0;
-        let (role, _) = quota_tone_and_status(quota, item.accent);
-        let ink = theme::status_text(theme::accent(role));
-        self.draw_quota_logo(canvas, &quota.agent_id, rect.left + 36.0, cy, 32.0);
-        let label = StyleContext::current().text(TextScale::Title, TextInk::Role(TextRole::Primary));
-        self.assets.fonts.draw_text_centered_y(canvas, &quota.agent_name, x, cy, (right - x - 82.0).max(1.0), &label);
-        self.draw_percentage(canvas, quota.remaining, right, cy, 25.0, 16.0, ink, false);
+        self.draw_quota_row(canvas, row, quota, item.accent, self.detailed_notifications, false);
+        self.register_visible_row(rect, rect, NOTICE_RADIUS, action, interactive);
     }
 
     fn render_resource_row(&mut self, canvas: &Canvas, rect: Rect, item: &ActivityItem, interactive: bool) {
@@ -1115,6 +1172,7 @@ impl IslandView {
         let title = if network { &item.summary } else { &item.title };
         let note = if item.unavailable { "数据暂不可用" }
             else if network && item.details.is_empty() { "等待网络重新连接" }
+            else if network && !self.detailed_notifications { &item.title }
             else if item.details.is_empty() { &item.summary } else { &item.details };
         let ack = matches!(item.kind, ActivityKind::Network | ActivityKind::DiskLowSpace);
         self.draw_notification_icon(canvas, &item.id, item.kind, &item.payload, &item.summary, row.left + 18.0, row.center_y(), 36.0, item.accent);
@@ -1193,7 +1251,7 @@ impl IslandView {
         }
     }
 
-    fn notice_list(&mut self, canvas: &Canvas, visible: Rect, total: f32, interactive: bool, draw: impl FnOnce(&mut Self, Rect)) {
+    pub(super) fn notice_list(&mut self, canvas: &Canvas, visible: Rect, total: f32, interactive: bool, draw: impl FnOnce(&mut Self, Rect)) {
         self.notice_scroll_max = (total - visible.height()).max(0.0);
         self.notice_scroll = self.notice_scroll.clamp(0.0, self.notice_scroll_max);
         canvas.save();
@@ -1206,10 +1264,7 @@ impl IslandView {
     }
 
     pub(super) fn register_visible_row(&mut self, row: Rect, visible: Rect, radius: f32, action: ClickTarget, interactive: bool) {
-        if interactive {
-            let mut hit = row;
-            if hit.intersect(visible) { self.register_btn(hit, radius.min(hit.height() * 0.5), action); }
-        }
+        if interactive { self.register_btn_in(row, radius, action, visible); }
     }
 }
 
@@ -1272,7 +1327,7 @@ fn agent_file_chips(fonts: &crate::assets::fonts::FontSystem, files: &[String], 
 fn quota_tone_and_status(quota: &QuotaNotice, accent: Color) -> (AccentRole, &'static str) {
     if quota.is_reset {
         (AccentRole::Green, "额度已重置")
-    } else if quota.remaining.is_some_and(|r| (r * 100.0).round() as u32 == 0) {
+    } else if quota.remaining.is_some_and(|r| r <= 0.0) {
         (AccentRole::Red, "额度已用尽")
     } else if crate::activity_engine::signals_error(accent) {
         (AccentRole::Red, "额度即将用尽")
@@ -1302,6 +1357,34 @@ pub(super) fn group_separator_visible(index: usize, hover: Option<usize>) -> boo
 mod tests {
     use super::*;
     use crate::motion::{compact_direction, FocusDirection};
+
+    #[test]
+    fn notice_corners_follow_insets_and_fit_collapsing_rows() {
+        let row = Rect::from_wh(408.0, MESSAGE_ROW);
+        assert_eq!(notice_row_radius(row, NOTICE_INSET), 24.0);
+        assert_eq!(notice_row_radius(row, MAIL_INSET), 22.0);
+        assert_eq!(notice_row_radius(Rect::from_wh(408.0, 15.0), NOTICE_INSET), 7.5);
+        assert_eq!(notice_row_radius(Rect::from_wh(28.0, 60.0), NOTICE_INSET), 14.0);
+        assert_eq!(notice_row_radius(row, 40.0), 0.0);
+    }
+
+    #[test]
+    fn scrolling_clips_the_painted_row_without_rounding_the_cut_edge() {
+        let mut view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let action = ClickTarget::OpenQqConversation("sample".into());
+        for scale in [1., 1.25, 1.5, 2.] {
+            let row = Rect::from_xywh(0., 0., 160. * scale, 60. * scale);
+            let visible = Rect::from_xywh(0., 30. * scale, row.width(), row.height());
+            view.overview_clip = Some(Rect::from_xywh(0., 0., 140. * scale, row.height()));
+            view.buttons.clear();
+            view.register_visible_row(row, visible, 24. * scale, action.clone(), true);
+            let hit = &view.buttons.last().unwrap().hit;
+            assert!(hit.contains(1. * scale, 31. * scale), "cut edge lost at {scale}");
+            assert!(!hit.contains(80. * scale, 29. * scale), "above scroll clip");
+            assert!(!hit.contains(150. * scale, 35. * scale), "outside parent clip");
+            assert!(!hit.contains(2. * scale, 58. * scale), "original transparent corner");
+        }
+    }
 
     #[test]
     fn full_receipts_size_success_and_error_from_the_same_content_used_to_draw() {
@@ -1406,15 +1489,194 @@ mod tests {
     }
 
     #[test]
+    fn message_banners_share_the_qq_shell_and_keep_icons_unframed() {
+        use crate::graphics::surface::with_material;
+        let view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        for width in [264.0, 415.0] {
+            let qq = IslandView::banner_pose(Some(&activity(ActivityKind::QqNotice)), width);
+            for kind in [ActivityKind::WeChatAttention, ActivityKind::QuotaLow, ActivityKind::QuotaReset,
+                ActivityKind::MailNotice, ActivityKind::AgentResult, ActivityKind::AgentGroup,
+                ActivityKind::Download, ActivityKind::Network, ActivityKind::DiskLowSpace] {
+                let pose = IslandView::banner_pose(Some(&activity(kind)), width);
+                assert_eq!((pose.w, pose.h, pose.r), (qq.w, qq.h, qq.r), "{kind:?}");
+            }
+        }
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+            with_material(material, || {
+                for wechat in [false, true] {
+                    let mut surface = skia_safe::surfaces::raster_n32_premul((48, 48)).unwrap();
+                    surface.canvas().clear(Color::TRANSPARENT);
+                    view.draw_message_avatar(surface.canvas(), 24., 24., wechat, None);
+                    let pixels = surface.peek_pixels().unwrap();
+                    for point in [(7, 24), (40, 24)] {
+                        assert_eq!(pixels.get_color(point).a(), 0, "{material:?} icon well at {point:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn grouped_context_jump_targets_the_clicked_epoch_before_opening_detail() {
+        let mut view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let mut item = event_fixture(ActivityKind::AgentGroup, "", None);
+        let row = |id: &str, epoch| AgentReceipt {
+            id: id.into(), epoch, agent: "codex".into(), name: "Codex".into(),
+            project: "Ciallo".into(), status: "已完成".into(), elapsed: "00:23".into(),
+            summary: String::new(), error: None, accent: colors::GREEN, context: Default::default(), usage: None,
+        };
+        item.payload = NoticePayload::Agents(vec![row("a", 1), row("b", 2)]);
+        assert!(view.receipt_target(&item, "b", 2));
+        assert!(!view.receipt_target(&item, "b", 1));
+        assert!(!view.receipt_target(&item, "missing", 2));
+        view.notice_agent = Some(("a".into(), 1));
+        assert!(!view.receipt_target(&item, "b", 2));
+        assert!(view.receipt_target(&item, "a", 1));
+    }
+
+    #[test]
+    fn private_agent_notices_hide_projects_and_reply_text() {
+        let mut view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        view.detailed_notifications = false;
+        let mut surface = skia_safe::surfaces::raster_n32_premul((424, 140)).unwrap();
+        let mut render = |project: &str, summary: &str| {
+            let receipt = AgentReceipt {
+                id: "1".into(), epoch: 123, agent: "codex".into(), name: "Codex".into(),
+                project: project.into(), status: "已完成".into(), elapsed: "00:23".into(),
+                summary: summary.into(), error: None, accent: colors::GREEN, context: Default::default(), usage: None,
+            };
+            let CompactNotice::Activity(mut banner) = activity(ActivityKind::AgentResult) else { unreachable!() };
+            banner.title = receipt.heading();
+            banner.payload = NoticePayload::Agents(vec![receipt.clone()]);
+            surface.canvas().clear(Color::TRANSPARENT);
+            view.render_notification_banner(surface.canvas(), Rect::from_xywh(0., 0., 348., 58.), &banner, false);
+            view.render_agent_group(surface.canvas(), Rect::from_xywh(0., 60., 424., 16. + AGENT_ROW), &[receipt], false);
+            surface.peek_pixels().unwrap().bytes().unwrap().to_vec()
+        };
+        let a = render("Project A", "first reply");
+        let b = render("Other project", "second reply");
+        assert!(a.iter().any(|byte| *byte != 0));
+        assert!(a == b, "private preview or grouped row leaked project or reply");
+    }
+
+    #[test]
+    fn notification_glyphs_and_file_labels_have_no_static_backplates() {
+        let mut view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((200, 90)).unwrap();
+        let visible = Rect::from_xywh(0., 0., 200., 90.);
+        let toggle = ClickTarget::ToggleAgentResultFiles("id".into(), 1);
+        let (files, _) = agent_file_chips(&view.assets.fonts, &["main.rs".into()], false, 180.0);
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+            crate::graphics::surface::with_material(material, || {
+                surface.canvas().clear(Color::TRANSPARENT);
+                for (i, kind) in [ActivityKind::DiskLowSpace, ActivityKind::FocusTimer, ActivityKind::Network]
+                    .into_iter().enumerate() {
+                    let x = 25. + i as f32 * 50.;
+                    view.draw_notification_icon(surface.canvas(), "test", kind, &NoticePayload::None, "", x, 25., 36., Color::WHITE);
+                }
+                view.render_agent_files(surface.canvas(), &files, visible, 56., &toggle, false);
+                let pixels = surface.peek_pixels().unwrap();
+                // Probe above the monospace glyphs, away from the file label's left edge.
+                for point in [(8, 25), (58, 25), (108, 25), (6, 57)] {
+                    assert_eq!(pixels.get_color(point).a(), 0, "{material:?} static frame at {point:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn mail_code_keeps_its_hit_target_and_respects_hidden_details() {
+        let mut view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((424, 160)).unwrap();
+        let mail = crate::mail_store::MailEntry {
+            account_id: "test".into(), uid: 42, from_name: "测试".into(), subject: "验证码".into(),
+            otp: Some("840215".into()), ..Default::default()
+        };
+        let rows = [mail];
+        let mut item = event_fixture(ActivityKind::MailNotice, "1 封", None);
+        item.payload = NoticePayload::Mail(rows.to_vec());
+        view.detailed_notifications = false;
+        let hidden = view.notice_pose(Some(&item));
+        assert_eq!(hidden.h, 20.0 + MAIL_ROW);
+        view.detailed_notifications = true;
+        let pose = view.notice_pose(Some(&item));
+        assert_eq!(pose.h, hidden.h + OTP_ROW);
+        view.render_mail_card(surface.canvas(), Rect::from_xywh(0., 0., pose.w, pose.h), &item, &rows, true);
+        assert_eq!(view.hit_test_buttons(100., 42.), Some(ClickTarget::OpenNoticeMail("test".into(), 42)));
+        assert_eq!(view.hit_test_buttons(2., 42.), Some(ClickTarget::OpenNoticeMail("test".into(), 42)));
+        assert_eq!(view.hit_test_buttons(100., 10. + MAIL_ROW + 10.), Some(ClickTarget::MailCopyOtp("840215".into())));
+    }
+
+    #[test]
+    fn quota_banner_is_one_line_with_a_stable_reading_and_no_meter() {
+        use crate::{activity_engine::ActivityTone, config::ShellMaterial, graphics::surface::with_material};
+        let view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((348, 58)).unwrap();
+        let mut quota = QuotaNotice {
+            agent_id: "codex".into(), agent_name: "Codex".into(), account_key: String::new(),
+            account_label: "private@example.com".into(), window_label: "每周".into(),
+            remaining: None, reset_text: "40 分钟后重置".into(), is_reset: false,
+        };
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+            with_material(material, || {
+                let mut sample = |remaining, reset: &str, preview, detailed| {
+                    quota.remaining = remaining;
+                    quota.reset_text = reset.into();
+                    let canvas = surface.canvas();
+                    canvas.clear(Color::TRANSPARENT);
+                    view.draw_quota_row(canvas, Rect::from_xywh(0., 0., 348., 58.), &quota,
+                        ActivityTone::Warning.marker(), detailed, preview);
+                    let pixels = surface.peek_pixels().unwrap();
+                    if preview {
+                        let reading = (0..58).filter(|&y| (278..338).any(|x| pixels.get_color((x, y)).a() != 0));
+                        if remaining.is_some() { assert!(reading.count() >= 14, "{material:?}: reading too small"); }
+                        assert!((41..54).all(|y| (56..257).all(|x| pixels.get_color((x, y)).a() == 0)),
+                            "{material:?}: compact quota must not add a second row or a progress bar");
+                    }
+                    pixels.bytes().unwrap().to_vec()
+                };
+                let soon = "即将重置";
+                let later = "40 分钟后重置";
+                assert!(sample(Some(0.18), soon, true, true) == sample(Some(0.18), later, true, true));
+                assert!(sample(Some(0.18), soon, false, true) != sample(Some(0.18), later, false, true));
+                assert!(sample(Some(0.18), soon, false, false) == sample(Some(0.18), later, false, false));
+                assert!(sample(Some(0.003), soon, true, true) != sample(Some(0.0), soon, true, true));
+                assert!(sample(None, soon, true, true) != sample(Some(1.0), soon, true, true));
+            });
+        }
+    }
+
+    #[test]
     fn quota_notification_states_and_actions() {
         use crate::{activity_engine::ActivityTone, config::ShellMaterial, graphics::surface::with_material};
         let mut view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
-        let mut surface = skia_safe::surfaces::raster_n32_premul((1110, 880)).unwrap();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((1290, 1296)).unwrap();
         let canvas = surface.canvas();
         canvas.clear(Color::from_rgb(24, 24, 36));
         canvas.scale((1.5, 1.5));
         let material = ShellMaterial::LiquidGlass;
         with_material(material, || {
+            let panel = |x, top, w, h, r| {
+                let rect = Rect::from_xywh(x, top, w, h);
+                crate::graphics::surface::draw_rounded_panel_shell(canvas, rect, r, 0.7, 0.085, material);
+                rect
+            };
+            view.detailed_notifications = true;
+            for (i, (kind, source, title, body)) in [
+                (ActivityKind::QqNotice, "qq", "设计讨论组", "下午一起核对通知样式。"),
+                (ActivityKind::WeChatAttention, "wechat", "微信", "有新消息待查看"),
+            ].into_iter().enumerate() {
+                let y = 13.0 + i as f32 * 142.0;
+                let messages = vec![crate::messenger::preview_message("1", source, title, body, 1_800_000_000_000, None)];
+                let CompactNotice::Activity(mut banner) = activity(kind) else { unreachable!() };
+                banner.payload = NoticePayload::Messages(messages.clone());
+                let mut item = event_fixture(kind, "1 条", None);
+                item.payload = banner.payload.clone();
+                view.render_notification_banner(canvas, panel(30., y, 348., 58., 29.), &banner, true);
+                view.draw_side_content(canvas, &item, panel(125., y+70., 36., 36., 18.), 0., 1, None);
+                view.draw_side_content(canvas, &item, panel(175., y+70., 92., 36., 18.), 1., 1, None);
+                view.render_message_card(canvas, panel(412., y+16., 424., 16.0 + MESSAGE_ROW, 32.), &messages, false);
+            }
             for (i, (id, pct, summary, tone, state)) in [
                 ("claude", 18, "18%", ActivityTone::Warning, "额度过低"),
                 ("codex", 4, "4%", ActivityTone::Error, "额度即将用尽"),
@@ -1432,6 +1694,11 @@ mod tests {
                     remaining: value, reset_text: "40 分钟后重置".into(), is_reset: reset,
                 };
                 assert_eq!(quota_tone_and_status(&quota, tone.marker()).1, state);
+                if pct == 0 {
+                    let mut partial = quota.clone();
+                    partial.remaining = Some(0.003);
+                    assert_eq!(quota_tone_and_status(&partial, tone.marker()).1, "额度即将用尽");
+                }
                 let mut item = crate::activity_sources::new_notice(&mut ActivityEngine::new(), id, kind,
                     Priority::P2, Presentation::Pending, name.into(), summary.into(), String::new(), tone.marker(), value, 3.5);
                 item.payload = NoticePayload::Quota(quota.clone());
@@ -1440,18 +1707,26 @@ mod tests {
                     accent: item.accent, progress: value, payload: item.payload.clone(), details: String::new(),
                     remaining_s: 2.4, will_split_to_side: true,
                 };
-                let y = 13.0 + i as f32 * 144.0;
-                let panel = |x, top, w, h, r| {
-                    let rect = Rect::from_xywh(x, top, w, h);
-                    crate::graphics::surface::draw_rounded_panel_shell(canvas, rect, r, 0.7, 0.085, material);
-                    rect
-                };
-                view.render_notification_banner(canvas, panel(30., y, 336., 72., 36.), &banner, true);
-                view.draw_side_content(canvas, &item, panel(62., y+84., 100., 36., 18.), 0., 1, None);
-                view.draw_side_content(canvas, &item, panel(178., y+76., 160., 56., 28.), 1., 1, Some((1., 0.)));
-                let card = panel(412., y+28., 300., 76., 38.);
+                let y = 13.0 + (i + 2) as f32 * 142.0;
+                let compact = IslandView::banner_pose(Some(&CompactNotice::Activity(banner.clone())), 264.0);
+                let expanded = view.notice_pose(Some(&item));
+                assert_eq!((compact.w, compact.h, compact.r), (348.0, 58.0, 29.0));
+                assert_eq!((expanded.w, expanded.h, expanded.r), (424.0, 16.0 + MESSAGE_ROW, 32.0));
+                view.render_notification_banner(canvas, panel(30., y, compact.w, compact.h, compact.r), &banner, view.detailed_notifications);
+                let mut engine = ActivityEngine::new();
+                engine.upsert(item.clone());
+                let layout = ArchipelagoLayout { right_visible: vec![item.id.clone()], ..Default::default() };
+                let mut seats = seats::arrange(Rect::from_xywh(0., y+70., 117., 36.), (0., 400.), &layout, &engine, &view.assets.fonts);
+                let side = seats[0].compact;
+                assert_eq!((side.width(), side.height()), (36., 36.));
+                view.draw_side_content(canvas, &item, panel(125., y+70., side.width(), side.height(), 18.), 0., 1, None);
+                seats::expand_peek(&mut seats, &item, 1., (0., 400.), &view.assets.fonts);
+                let peek = seats[0].painted;
+                assert_eq!(peek.height(), 36.);
+                view.draw_side_content(canvas, &item, panel(175., y+70., peek.width(), peek.height(), 18.), 1., 1, None);
+                let card = panel(412., y+16., expanded.w, expanded.h, expanded.r);
                 view.render_quota_card(canvas, card, &item, &quota, true);
-                for x in [448., 530., 666.] {
+                for x in [card.left + 2., 448., 530., card.right - 2.] {
                     assert_eq!(view.hit_test_buttons(x, card.center_y()), Some(ClickTarget::JumpQuotaApp(item.id.clone(), item.epoch)));
                 }
             }
@@ -1605,7 +1880,7 @@ mod tests {
         surface.canvas().clear(Color::BLACK);
         for (i, (kind, source, title, body)) in [
             (ActivityKind::QqNotice, "qq", "设计讨论组", "下午一起核对通知样式。"),
-            (ActivityKind::WeChatAttention, "wechat", "微信有新提醒", "点击打开微信查看"),
+            (ActivityKind::WeChatAttention, "wechat", "微信有新提醒", "有新消息待查看"),
         ].into_iter().enumerate() {
             let messages: Vec<_> = ["1", "2"].into_iter().map(|id| crate::messenger::preview_message(
                 id, source, title, body, 1_800_000_000_000, (source == "qq").then_some("group"))).collect();
@@ -1624,7 +1899,8 @@ mod tests {
             view.render_message_card(surface.canvas(), Rect::from_xywh(0.0, y + 60.0, pose.w, pose.h), &messages, true);
             let target = if source == "wechat" { ClickTarget::OpenActivitySource }
                 else { ClickTarget::OpenQqConversation("1".into()) };
-            assert_eq!(view.hit_test_buttons(100.0, y + 98.0), Some(target));
+            assert_eq!(view.hit_test_buttons(100.0, y + 98.0), Some(target.clone()));
+            assert_eq!(view.hit_test_buttons(2.0, y + 98.0), Some(target));
         }
         if let Some(path) = std::env::var_os("CIALLO_MESSAGE_PREVIEW") {
             let data = surface.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, 100).unwrap();

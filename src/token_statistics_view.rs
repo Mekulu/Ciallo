@@ -120,7 +120,7 @@ pub struct TokenStatisticsView {
     position: Option<Point>,
     hovered: Option<Target>,
     pressed: Option<Target>,
-    hits: Vec<(Rect, Target)>,
+    hits: Vec<(Rect, Target, Option<skia_safe::Path>)>,
     tips: Vec<(Rect, String)>,
     viewport: Rect,
     scrollbars: crate::ui::PanelScrollbars<usize>,
@@ -219,7 +219,9 @@ impl TokenStatisticsView {
             self.hovered = None;
             return Handled;
         }
-        let hit = |this: &Self, x, y| this.hits.iter().rev().find(|(r, _)| inside(*r, (x, y))).map(|(_, target)| target.clone());
+        let hit = |this: &Self, x, y| this.hits.iter().rev().find(|(r, _, path)| {
+            inside(*r, (x, y)) && path.as_ref().is_none_or(|p| p.contains(Point::new(x, y)))
+        }).map(|(_, target, _)| target.clone());
         match event {
             InputEvent::MouseMove(x, y) => {
                 let previous = self.position.replace(Point::new(*x, *y));
@@ -355,7 +357,7 @@ impl TokenStatisticsView {
         self.scrollbars.0.end_frame();
         let from_pointer = self.position.and_then(|p| self.tips.iter().rev().find(|(r, _)| inside(*r, (p.x, p.y))));
         let from_focus = self.heat_focus.and_then(|index| {
-            let rect = self.hits.iter().find(|(_, target)| *target == Target::Heat(index))?.0;
+            let rect = self.hits.iter().find(|(_, target, _)| *target == Target::Heat(index))?.0;
             self.tips.iter().find(|(r, _)| *r == rect)
         });
         if let Some((anchor, tooltip)) = from_pointer.or(from_focus) {
@@ -370,7 +372,14 @@ impl TokenStatisticsView {
     }
 
     fn register(&mut self, rect: Rect, target: Target, viewport: Rect) {
-        if let Some(hit) = intersect(rect, viewport) { self.hits.push((hit, target)); }
+        if let Some(hit) = intersect(rect, viewport) { self.hits.push((hit, target, None)); }
+    }
+
+    fn register_round(&mut self, rect: Rect, radius: f32, target: Target, viewport: Rect) {
+        // 滚动时只裁掉不可见的部分，不在裁口处生成新的圆角。
+        if let Some(hit) = intersect(rect, viewport) {
+            self.hits.push((hit, target, Some(crate::graphics::shape::outline(rect, radius))));
+        }
     }
 
     fn tip(&mut self, rect: Rect, content: String, viewport: Rect) {
@@ -490,13 +499,13 @@ impl TokenStatisticsView {
         let period_hov = self.position.and_then(|p| inside(period_r, (p.x, p.y)).then(|| (((p.x - period_r.left) / (period_r.width() / 3.0)) as usize).min(2)));
         let (p_choice, p_bounds) = (self.period.choice, (self.period.slider.left.value, self.period.slider.right.value));
         for (i, rect) in self.draw_stats_segments(canvas, assets, "stats.period", period_r, body, &["今日", "7天", "本月"], p_choice, p_bounds, period_hov).into_iter().enumerate() {
-            self.hits.push((rect, Target::Period(i)));
+            self.register(rect, Target::Period(i), rect);
         }
         let dim_r = Rect::from_xywh(body.right - 155.0, controls_y, 155.0, 28.0);
         let dim_hov = self.position.and_then(|p| inside(dim_r, (p.x, p.y)).then(|| (((p.x - dim_r.left) / (dim_r.width() / 3.0)) as usize).min(2)));
         let (d_choice, d_bounds) = (self.dimension.choice, (self.dimension.slider.left.value, self.dimension.slider.right.value));
         for (i, rect) in self.draw_stats_segments(canvas, assets, "stats.dimension", dim_r, body, &["模型", "工具", "项目"], d_choice, d_bounds, dim_hov).into_iter().enumerate() {
-            self.hits.push((rect, Target::Dimension(i)));
+            self.register(rect, Target::Dimension(i), rect);
         }
         let viewport = Rect::new(body.left, controls_y + 41.0, body.right, body.bottom);
         self.viewport = viewport;
@@ -829,18 +838,27 @@ impl TokenStatisticsView {
         let rows = list(&data["allSessions"]);
         let header = Rect::from_xywh(rect.left, rect.top, rect.width(), 35.0);
         let progress = self.history_disclosure.progress();
-        theme::draw_surface(canvas, header, 12.0, if self.hovered == Some(Target::History) { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard });
-        disclosure_arrow(canvas, assets, Rect::from_xywh(header.left + 6.0, header.top + 6.0, 22.0, 22.0), progress);
-        text(canvas, assets, "历史会话", header.left + 31.0, header.top + 8.0, 72.0, design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
-        let count_rect = Rect::from_xywh(header.left + 101.0, header.top + 8.0, 65.0, 19.0);
-        theme::draw_surface(canvas, count_rect, 9.5, SurfaceRole::ControlWell);
-        center(canvas, assets, &format!("共 {} 条", rows.len()), count_rect, 11.0, theme::text(TextRole::Secondary));
+        let radius = header.height() * 0.5;
+        if self.hovered == Some(Target::History) {
+            theme::draw_surface(canvas, header, radius, SurfaceRole::HoverSurface);
+        }
+        disclosure_arrow(canvas, assets, Rect::from_xywh(header.left + radius - 11.0, header.center_y() - 11.0, 22.0, 22.0), progress);
+        let title = design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary));
+        let detail = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
+        let title_x = header.left + 31.0;
+        let title_w = assets.fonts.measure_width("历史会话", &title).ceil() + 2.0;
+        assets.fonts.draw_text_centered_y(canvas, "历史会话", title_x, header.center_y(), title_w, &title);
+        let count = format!("共 {} 条", rows.len());
+        let count_x = title_x + title_w + 7.0;
+        let count_w = assets.fonts.measure_width(&count, &detail).ceil() + 2.0;
+        assets.fonts.draw_text_centered_y(canvas, &count, count_x, header.center_y(), count_w, &detail);
         if let Some(row) = rows.first().filter(|row| n(row, "last") > 0) {
             let last = format!("最近 {}", crate::token_prefs::time_label(n(row, "last")));
-            text(canvas, assets, &last, count_rect.right + 5.0, header.top + 10.0, header.right - count_rect.right - 18.0,
-                design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right));
+            let start = count_x + count_w + 8.0;
+            assets.fonts.draw_text_centered_y(canvas, &last, start, header.center_y(), (header.right - radius - start).max(1.0),
+                &detail.align(TextAlign::Right));
         }
-        self.register(header, Target::History, viewport);
+        self.register_round(header, radius, Target::History, viewport);
         if progress <= 0.0 { return header.bottom; }
         let start = header.bottom + 8.0;
         let guess = if self.history_content_height > 0.0 { self.history_content_height } else { viewport.height() };
@@ -848,7 +866,7 @@ impl TokenStatisticsView {
         if progress < 1.0 { visible.bottom = visible.bottom.min(start + guess * progress); }
         visible.top = visible.top.max(header.bottom);
         canvas.save();
-        canvas.clip_rect(Rect::new(visible.left - 10.0, visible.top, visible.right + 10.0, visible.bottom + if progress >= 1.0 {8.0} else {0.0}), ClipOp::Intersect, false);
+        canvas.clip_rect(Rect::new(visible.left - 10.0, visible.top, visible.right + 10.0, visible.bottom), ClipOp::Intersect, false);
         let content = Rect::from_xywh(rect.left, start, rect.width(), rect.height());
         let bottom = self.history_rows(canvas, assets, content, data, visible);
         canvas.restore();
@@ -862,7 +880,7 @@ impl TokenStatisticsView {
         let search_w = (rect.width() * 0.285).max(132.0);
         let search = Rect::from_xywh(rect.left, rect.top, search_w, 29.0);
         self.search_rect = intersect(search, viewport);
-        theme::draw_surface(canvas, search, 12.0, SurfaceRole::GroupCard);
+        theme::draw_surface(canvas, search, search.height() * 0.5, SurfaceRole::GroupCard);
         let label = if self.query.is_empty() && self.composition.is_empty() && !self.search_focused {
             "搜索项目或会话…".into()
         } else {
@@ -870,7 +888,7 @@ impl TokenStatisticsView {
         };
         text(canvas, assets, &label, search.left + 10.0, search.top + 6.0, search.width() - 20.0,
             design_ctx.text(TextScale::Caption, TextInk::Color(if self.search_focused || !self.query.is_empty() { theme::text(TextRole::Primary) } else { theme::text(TextRole::Secondary) })));
-        self.register(search, Target::Search, viewport);
+        self.register_round(search, search.height() * 0.5, Target::Search, viewport);
 
         let mut ids = vec![""];
         for row in rows {
@@ -905,7 +923,7 @@ impl TokenStatisticsView {
             };
             if let Some(pose) = pose {
                 let hovered = self.hovered.clone();
-                render_liquid_tabs(canvas, &pose, Some((filter, 14.0)), |c, i, hit, focus| {
+                render_liquid_tabs(canvas, &pose, Some((filter, filter.height() * 0.5)), |c, i, hit, focus| {
                     let is_hov = !pose.moving && hovered == Some(Target::Filter(ids[i].into()));
                     let base = if is_hov { theme::text(TextRole::Primary) } else { theme::text(TextRole::Secondary) };
                     let col = lerp_color(base, theme::text(TextRole::Primary), focus);
@@ -915,9 +933,9 @@ impl TokenStatisticsView {
                     self.register(hit, Target::Filter(ids[i].into()), viewport);
                 }
             } else {
-                theme::draw_surface(canvas, filter, 14.0, SurfaceRole::GroupCard);
+                theme::draw_surface(canvas, filter, filter.height() * 0.5, SurfaceRole::GroupCard);
                 for (i, hit) in slot_rects.into_iter().enumerate() {
-                    if i == select { theme::draw_surface(canvas, hit, 12.0, SurfaceRole::ActivePill); }
+                    if i == select { theme::draw_surface(canvas, hit, hit.height() * 0.5, SurfaceRole::ActivePill); }
                     center(canvas, assets, names[i], hit, 11.0, if i == select { theme::text(TextRole::Primary) } else { theme::text(TextRole::Secondary) });
                     self.register(hit, Target::Filter(ids[i].into()), viewport);
                 }
@@ -979,7 +997,7 @@ impl TokenStatisticsView {
                     let arrow = Rect::from_xywh(handle.right - 17.0, y + 6.0, 14.0, 22.0);
                     disclosure_arrow(canvas, assets, arrow, disclosure);
                 }
-                self.register(handle, mark, viewport);
+                self.register_round(handle, handle.height() * 0.5, mark, viewport);
                 self.tip(Rect::from_xywh(handle.left + 29.0, y + 1.0, name_w, 31.0), title.to_owned(), viewport);
             }
             y += 36.0;
@@ -1012,11 +1030,11 @@ impl TokenStatisticsView {
                         let button = Rect::from_xywh(interior.center_x() - 49.0, y + rounds_height(displayed), 98.0, 24.0);
                         theme::draw_surface(canvas, button, 12.0, SurfaceRole::GroupCard);
                         center(canvas, assets, "显示更多", button, 12.0, theme::text(TextRole::Secondary));
-                        more_hit = intersect(button, visible);
+                        more_hit = Some(button);
                     }
                     canvas.restore();
                     for (r, t) in tips { self.tip(r, t, visible); }
-                    if let Some(button) = more_hit { self.register(button, Target::MoreRounds(id.into()), visible); }
+                    if let Some(button) = more_hit { self.register_round(button, button.height() * 0.5, Target::MoreRounds(id.into()), visible); }
                 }
                 y += interior.height();
             }
@@ -1036,14 +1054,14 @@ impl TokenStatisticsView {
                     center(c, assets, "显示更多会话", r, 12.0, if hov { theme::text(TextRole::Primary) } else { theme::text(TextRole::Secondary) });
                 },
             );
-            self.register(button, Target::MoreSessions, viewport);
+            self.register_round(button, button.height() * 0.5, Target::MoreSessions, viewport);
             y += 38.0;
         }
         y
     }
 
     pub(crate) fn preview_hit(&self, kind: &str) -> Option<Rect> {
-        self.hits.iter().find_map(|(rect, target)| {
+        self.hits.iter().find_map(|(rect, target, _)| {
             let matches = match kind {
                 "rank" => matches!(target, Target::Rank(_)),
                 "kline" => matches!(target, Target::Trend(1)),
@@ -1141,14 +1159,12 @@ pub(crate) fn draw_rounds(
         for tool in tools.iter().take(3).filter_map(Value::as_str) {
             let width = (assets.fonts.measure_width(tool, &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary))) + 12.0).min(max_tool_w);
             let chip = Rect::from_xywh(x, footer_y, width, 18.0);
-            theme::draw_surface(canvas, chip, 6.0, SurfaceRole::ControlWell);
             center(canvas, assets, tool, chip, 11.0, theme::text(TextRole::Secondary));
             tooltip(chip, tool.to_owned());
             x += width + 5.0;
         }
         if tools.len() > 3 {
             let chip = Rect::from_xywh(x, footer_y, 28.0, 18.0);
-            theme::draw_surface(canvas, chip, 6.0, SurfaceRole::ControlWell);
             center(canvas, assets, &format!("+{}", tools.len() - 3), chip, 10.5, theme::text(TextRole::Secondary));
             tooltip(chip, tools.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"));
         }

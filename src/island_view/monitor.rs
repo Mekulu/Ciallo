@@ -336,11 +336,19 @@ impl IslandView {
     ) {
         let design_ctx = StyleContext::current();
         if self.hovered == Some(ClickTarget::OverviewMonitorRow) {
-            theme::draw_surface(canvas, rect, 14.0, SurfaceRole::NestedCard);
+            theme::draw_surface(canvas, rect, 14.0, SurfaceRole::HoverSurface);
         }
         let fonts = &self.assets.fonts;
-        let x = rect.left + 38.0;
-        let available = rect.width() - 176.0;
+        let x = rect.left + OVERVIEW_TEXT_INSET;
+        let reading = design_ctx
+            .text(TextScale::ProminentReading, TextInk::Role(TextRole::Primary))
+            .align(TextAlign::Right);
+        // Reserve the whole percentage even when the CPU is idle, so the
+        // history and subtitle stay put as the value gains a digit.
+        let reading_w = (fonts.measure_width("100%", &reading).ceil() + 2.0).max(42.0);
+        let reading_left = rect.right - 26.0 - reading_w;
+        let spark = Rect::from_xywh(reading_left - 55.0, rect.center_y() - 9.0, 48.0, 18.0);
+        let available = (spark.left - x - 15.0).max(0.0);
         let cpu_accent = theme::status_icon(theme::fill_accent(AccentRole::Cyan));
         draw_plugin_icon(
             canvas,
@@ -390,17 +398,14 @@ impl IslandView {
             available,
             &design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary)),
         );
-        let spark = Rect::from_xywh(rect.right - 123.0, rect.center_y() - 9.0, 48.0, 18.0);
         draw_history(canvas, spark, &mon.cpu_history, 100.0, cpu_accent, true, 1.35);
         fonts.draw_text_centered_y(
             canvas,
             &format!("{}%", mon.cpu_pct),
-            rect.right - 68.0,
+            reading_left,
             rect.center_y(),
-            42.0,
-            &design_ctx
-                .text(TextScale::ProminentReading, TextInk::Role(TextRole::Primary))
-                .align(TextAlign::Right),
+            reading_w,
+            &reading,
         );
         if interactive {
             self.register_btn(rect, 14.0, ClickTarget::OverviewMonitorRow);
@@ -579,11 +584,12 @@ impl IslandView {
         interactive: bool,
     ) {
         let design_ctx = StyleContext::current();
-        theme::draw_surface(canvas, rect, 16.0, SurfaceRole::GroupCard);
-
+        let radius = 16.0;
+        theme::draw_surface(canvas, rect, radius, SurfaceRole::GroupCard);
         let pad = 8.0;
         let ix = rect.left + pad;
         let iw = rect.width() - pad * 2.0;
+        let tile_radius = crate::assets::tokens::concentric_radius(radius, pad, iw, IO_ROW_H);
         let mut y = rect.top + pad;
         let mut drew_tile = false;
 
@@ -599,7 +605,7 @@ impl IslandView {
             let selected = layout.chart && active == MonitorChannel::Cpu;
             let target = ClickTarget::MonitorChannel(MonitorChannel::Cpu);
             let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
-            draw_spine_tile_bg(canvas, tile, 12.0, selected, hovered);
+            draw_spine_tile_bg(canvas, tile, tile_radius, selected, hovered);
 
             let cpu_col = load_accent_color(AccentRole::Cyan, Some(mon.cpu_pct));
             draw_cockpit_ring(
@@ -713,10 +719,7 @@ impl IslandView {
             draw_core_equalizer(canvas, eq_rect, &binned, AccentRole::Cyan);
 
             if interactive && layout.chart {
-                let mut hit = tile;
-                if hit.intersect(viewport) {
-                    self.register_btn(hit, 12.0, target);
-                }
+                self.register_btn_in(tile, tile_radius, target, viewport);
             }
             y += CPU_TILE_H;
             drew_tile = true;
@@ -732,7 +735,7 @@ impl IslandView {
             let selected = layout.chart && active == MonitorChannel::Gpu;
             let target = ClickTarget::MonitorChannel(MonitorChannel::Gpu);
             let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
-            draw_spine_tile_bg(canvas, tile, 12.0, selected, hovered);
+            draw_spine_tile_bg(canvas, tile, tile_radius, selected, hovered);
 
             let gpu_col = load_accent_color(AccentRole::Purple, hw.gpu_pct);
             draw_cockpit_ring(
@@ -818,10 +821,7 @@ impl IslandView {
             draw_slim_bar(canvas, bar, vram_pct, gpu_col);
 
             if interactive && layout.chart {
-                let mut hit = tile;
-                if hit.intersect(viewport) {
-                    self.register_btn(hit, 12.0, target);
-                }
+                self.register_btn_in(tile, tile_radius, target, viewport);
             }
             y += GPU_TILE_H;
             drew_tile = true;
@@ -837,7 +837,7 @@ impl IslandView {
             let selected = layout.chart && active == MonitorChannel::Memory;
             let target = ClickTarget::MonitorChannel(MonitorChannel::Memory);
             let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
-            draw_spine_tile_bg(canvas, tile, 12.0, selected, hovered);
+            draw_spine_tile_bg(canvas, tile, tile_radius, selected, hovered);
 
             let mem_col = load_accent_color(AccentRole::Blue, Some(mon.mem_pct));
             draw_cockpit_ring(
@@ -897,10 +897,7 @@ impl IslandView {
             draw_slim_bar(canvas, bar, mon.mem_pct, mem_col);
 
             if interactive && layout.chart {
-                let mut hit = tile;
-                if hit.intersect(viewport) {
-                    self.register_btn(hit, 12.0, target);
-                }
+                self.register_btn_in(tile, tile_radius, target, viewport);
             }
             y += MEM_TILE_H;
             drew_tile = true;
@@ -917,7 +914,7 @@ impl IslandView {
                 let selected = layout.chart && active == MonitorChannel::Disk;
                 let target = ClickTarget::MonitorChannel(MonitorChannel::Disk);
                 let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
-                draw_spine_tile_bg(canvas, row, 9.0, selected, hovered);
+                draw_spine_tile_bg(canvas, row, tile_radius, selected, hovered);
 
                 let cy = row.center_y();
                 let pink = theme::status_icon(theme::fill_accent(AccentRole::Pink));
@@ -961,10 +958,7 @@ impl IslandView {
                         .align(TextAlign::Right),
                 );
                 if interactive && layout.chart {
-                    let mut hit = row;
-                    if hit.intersect(viewport) {
-                        self.register_btn(hit, 9.0, target);
-                    }
+                    self.register_btn_in(row, tile_radius, target, viewport);
                 }
                 y += IO_ROW_H + 2.0;
             }
@@ -974,7 +968,7 @@ impl IslandView {
                 let selected = layout.chart && active == MonitorChannel::Network;
                 let target = ClickTarget::MonitorChannel(MonitorChannel::Network);
                 let hovered = layout.chart && self.hovered.as_ref() == Some(&target);
-                draw_spine_tile_bg(canvas, row, 9.0, selected, hovered);
+                draw_spine_tile_bg(canvas, row, tile_radius, selected, hovered);
 
                 let cy = row.center_y();
                 let cyan = theme::status_icon(theme::fill_accent(AccentRole::Cyan));
@@ -1040,10 +1034,7 @@ impl IslandView {
                 );
 
                 if interactive && layout.chart {
-                    let mut hit = row;
-                    if hit.intersect(viewport) {
-                        self.register_btn(hit, 9.0, target);
-                    }
+                    self.register_btn_in(row, tile_radius, target, viewport);
                 }
             }
         }
@@ -1150,10 +1141,7 @@ impl IslandView {
         };
         if interactive {
             for (item_r, tab) in seg_rects.into_iter().zip(ProcSort::ALL) {
-                let mut hit = item_r;
-                if hit.intersect(viewport) {
-                    self.register_btn(hit, 11.0, ClickTarget::MonitorProcSort(tab));
-                }
+                self.register_btn_in(item_r, 11.0, ClickTarget::MonitorProcSort(tab), viewport);
             }
         }
 
@@ -1224,7 +1212,7 @@ impl IslandView {
                 .icon_key
                 .as_deref()
                 .and_then(|k| self.resolve_process_icon(k));
-            draw_process_icon(canvas, fonts, icon_rect, cached_img.as_ref(), &proc.name);
+            draw_process_icon(canvas, icon_rect, cached_img.as_ref());
 
             // 右侧列宽固定对齐：[副维小读数 38px] [gap 6] [比例条 46px] [gap 6] [主读数 48px] [pad 8]
             let val_w = 48.0;
@@ -1317,10 +1305,7 @@ impl IslandView {
             );
 
             if interactive {
-                let mut hit = row;
-                if hit.intersect(viewport) {
-                    self.register_btn(hit, 9.0, target);
-                }
+                self.register_btn_in(row, 9.0, target, viewport);
             }
         }
     }
@@ -1707,10 +1692,8 @@ fn draw_core_equalizer(canvas: &Canvas, rect: Rect, loads: &[f32], base_role: Ac
 
 fn draw_process_icon(
     canvas: &Canvas,
-    fonts: &FontSystem,
     rect: Rect,
     image: Option<&Image>,
-    name: &str,
 ) {
     if let Some(img) = image {
         canvas.save();
@@ -1728,23 +1711,13 @@ fn draw_process_icon(
         return;
     }
 
-    // 系统内核/无路径进程：绘制材质自适应单字圆角徽标（浅/深字均清晰）
-    let design_ctx = StyleContext::current();
-    theme::draw_surface(canvas, rect, 5.0, SurfaceRole::ControlWell);
-    let initial = name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_ascii_uppercase().to_string())
-        .unwrap_or_else(|| "·".into());
-    fonts.draw_text_centered_y(
+    draw_plugin_icon(
         canvas,
-        &initial,
-        rect.left,
+        PluginIconKind::Monitor,
+        rect.center_x(),
         rect.center_y(),
-        rect.width(),
-        &design_ctx
-            .text(TextScale::Micro, TextInk::Role(TextRole::Secondary))
-            .align(TextAlign::Center),
+        rect.height().min(rect.width()),
+        theme::text(TextRole::Secondary),
     );
 }
 

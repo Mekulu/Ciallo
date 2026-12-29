@@ -59,7 +59,7 @@ pub mod metrics {
     pub const SIDE_ISLAND_H: f32 = 38.0;
     pub const ISLAND_GAP: f32 = 8.0;
     pub const WORKSPACE_W: f32 = 560.0;
-    pub const WORKSPACE_R: f32 = 32.0;
+    pub const WORKSPACE_R: f32 = 34.0;
 
     // 专注/倒计时单行胶囊（356x84, R=42, inset=18 -> 按钮 48px, R_in=24）
     pub const FOCUS_CARD_W: f32 = 356.0;
@@ -67,8 +67,8 @@ pub mod metrics {
     pub const FOCUS_INSET: f32 = 18.0;
     pub const FOCUS_BTN_D: f32 = 48.0;
 
-    // 下载汇总卡（外圆角 36 连续曲率, 内缩 18, 内圆角 18）
-    pub const DOWNLOAD_CARD_W: f32 = 424.0;
+    // 下载汇总卡
+    pub const DOWNLOAD_CARD_W: f32 = 444.0;
     pub const DOWNLOAD_OUTER_R: f32 = 36.0;
     pub const DOWNLOAD_INSET: f32 = 18.0;
 

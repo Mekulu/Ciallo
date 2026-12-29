@@ -150,6 +150,9 @@ impl Pull {
         }
     }
     pub fn step(&mut self, center: [f32; 2], size: [f32; 2], dt: f32) {
+        self.step_with(center, size, dt, None);
+    }
+    pub(super) fn step_with(&mut self, center: [f32; 2], size: [f32; 2], dt: f32, profile: Option<(f32, f32)>) {
         let mut target = [0.0; 2];
         let tau = std::f32::consts::TAU;
         let spring = if let Some(grip) = &mut self.grip {
@@ -186,7 +189,7 @@ impl Pull {
             (tau / 0.5, 0.58)
         };
         for (axis, goal) in self.axes.iter_mut().zip(target) {
-            axis.step(goal, spring, dt);
+            axis.step(goal, profile.unwrap_or(spring), dt);
         }
     }
 }

@@ -218,7 +218,7 @@ impl Controller {
     pub(super) fn island_input(&mut self, event: &InputEvent, island: &DCompWindow, host: &mut impl DualHost) -> bool {
         match *event {
             InputEvent::MouseDown(x, y) => {
-                let Some(avatar) = host.pet_avatar_rect() else { return false; };
+                let Some(avatar) = host.pet_avatar_at(x, y) else { return false; };
                 let dx = x - avatar.center_x();
                 let dy = y - avatar.center_y();
                 if dx * dx + dy * dy > (avatar.width() * 0.5).powi(2) { return false; }

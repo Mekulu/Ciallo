@@ -347,7 +347,8 @@ impl SettingsPanel {
                 let place = WeatherPlace { code: None, name: name.into(), region: String::new(), coords: coords.into() };
                 let active = selected == Some(coords);
                 let target = SettingsAction::SetWeatherPlace(place);
-                self.draw_liquid_btn(canvas, chip, 12.0, ButtonStyle::themed(ButtonRole::Glass), &target, |c, r| {
+                let face = if active { ButtonStyle::themed(ButtonRole::Glass) } else { ButtonStyle::ghost() };
+                self.draw_liquid_btn(canvas, chip, chip.height() * 0.5, face, &target, |c, r| {
                     let tone = if active { TextInk::Accent(AccentRole::Blue) } else { TextInk::Role(TextRole::Primary) };
                     let spec = ctx.text(TextScale::Label, tone).emphasized(active);
                     if active {

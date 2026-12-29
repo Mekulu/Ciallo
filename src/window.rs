@@ -71,6 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CHAR, WM_CLIPBOARDUPDATE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC,
     WM_HOTKEY, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
@@ -1792,6 +1793,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             DISPLAY_CHANGED.store(true, Ordering::Relaxed);
             LRESULT(0)
         }
+        WM_POWERBROADCAST if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+            DISPLAY_CHANGED.store(true, Ordering::Relaxed);
+            LRESULT(1)
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             let scale = (new_dpi as f32 / 96.0).max(1.0);
@@ -1857,6 +1862,7 @@ pub trait DualHost {
     fn pet_config(&self) -> &crate::config::AppConfig;
     fn glass_profiles(&self) -> GlassConfigTable { self.pet_config().glass_config() }
     fn pet_avatar_rect(&self) -> Option<skia_safe::Rect>;
+    fn pet_avatar_at(&self, x: f32, y: f32) -> Option<skia_safe::Rect>;
     fn pet_home_rect(&self) -> skia_safe::Rect;
     fn pet_sheet(&self) -> Option<&crate::pet_sprite::Sheet>;
     fn pet_sync_sheet(&mut self, active: bool);
@@ -2345,7 +2351,8 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
             host.on_tasklet_input(ev);
         }
 
-        gpu.desktop.borrow_mut().finish(island_win.shell_requested || tasklet_win.shell_requested
+        let mut desktop = gpu.desktop.borrow_mut();
+        let frame_events = desktop.finish(island_win.shell_requested || tasklet_win.shell_requested
             || native_profiles.supports_shell_optics(&[GlassRegion::ContextMenu]) && popup.is_open());
         unsafe {
             if island_drawn || tasklet_drawn || pet_drawn || menu_drawn {
@@ -2356,7 +2363,7 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
                     || host.island_hand() || host.tasklet_hand() || host.clear_hold_active() || popup.is_open();
                 let timeout = idle_wait_ms(idle_frames, interactive);
                 idle_frames = if interactive { 0 } else { idle_frames.saturating_add(1) };
-                MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                MsgWaitForMultipleObjectsEx(Some(frame_events), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
     }

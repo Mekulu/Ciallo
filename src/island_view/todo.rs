@@ -851,7 +851,7 @@ impl IslandView {
     }
 
     pub(crate) fn todo_preview_current(&self) -> Option<u64> {
-        (self.compact_widget == Some(CompactWidget::Todo))
+        self.compact.contains(CompactWidget::Todo)
             .then_some(self.todo.compact_id)
             .flatten()
     }
@@ -888,7 +888,21 @@ impl IslandView {
             18.0,
             accent_icon(AccentRole::Mint),
         );
-        let x = rect.left + 38.0;
+        let x = rect.left + OVERVIEW_TEXT_INSET;
+        if interactive {
+            self.register_btn(rect, 14.0, ClickTarget::OverviewTodoRow);
+        }
+        // Keep the outgoing item until its completion animation has finished.
+        let Some(item) = next else {
+            let state = if list.items().is_empty() { "无待办" } else { "全部已完成" };
+            let value = ctx.text(TextScale::Heading, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right);
+            let right = rect.right - 26.0;
+            let width = fonts.measure_width(state, &value).ceil() + 2.0;
+            fonts.draw_text_centered_y(canvas, "待办清单", x, rect.center_y(), (right - width - x - 12.0).max(1.0),
+                &ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)));
+            fonts.draw_text_centered_y(canvas, state, right - width, rect.center_y(), width, &value);
+            return;
+        };
         let width = (rect.right - 148.0 - x).max(1.0);
         fonts.draw_text_centered_y(
             canvas,
@@ -898,23 +912,14 @@ impl IslandView {
             width,
             &ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary)),
         );
-        let subtitle = next.map_or_else(
-            || {
-                if list.items().is_empty() {
-                    "添加第一项待办"
-                } else {
-                    "全部已完成"
-                }
-            },
-            |item| item.text.as_str(),
-        );
+        let subtitle = item.text.as_str();
         let sub_y = rect.top + 37.0;
         let alpha = frame.as_ref().map_or(1.0, |f| f.opacity);
         if alpha < 1.0 {
             canvas.save_layer_alpha_f(None, alpha);
         }
         let mut prefix = 0.0;
-        if let Some(at) = next.and_then(TodoItem::reminder_at) {
+        if let Some(at) = item.reminder_at() {
             let now = data::now_ms();
             let date = data::date_label(at, now, true);
             if !date.is_empty() {
@@ -943,15 +948,12 @@ impl IslandView {
         fonts.draw_text_centered_y(
             canvas,
             &format!("{} 项待办", list.remaining()),
-            rect.right - 105.0,
+            rect.right - 104.0,
             rect.center_y(),
             78.0,
             &ctx.text(TextScale::Reading, TextInk::Role(TextRole::Secondary))
                 .align(TextAlign::Right),
         );
-        if interactive {
-            self.register_btn(rect, 14.0, ClickTarget::OverviewTodoRow);
-        }
         if let Some(target) = quick {
             let area = Rect::from_xywh(rect.right - 141.0, rect.center_y() - 15.0, 30.0, 30.0);
             if alpha < 1.0 { canvas.save_layer_alpha_f(None, alpha); }
@@ -1668,17 +1670,15 @@ impl IslandView {
         let cy = row.center_y();
         let base = row.left + 35.0;
         let editing = exit_mark.is_none() && self.todo.edit.as_ref().is_some_and(|edit| edit.id == id);
+        let radius = 11.0;
         if hover || editing {
-            theme::draw_surface(canvas, row, 11.0, SurfaceRole::HoverSurface);
+            theme::draw_surface(canvas, row, radius, SurfaceRole::HoverSurface);
         }
         let target = ClickTarget::Todo(Action::Title(id));
         if interactive {
-            let mut hit = Rect::new(viewport.left, row.top, viewport.right, row.bottom);
-            if hit.intersect(viewport) {
-                self.register_context_row(hit, target.clone());
-            }
+            self.register_context_row_in(row, radius, target.clone(), viewport);
+            self.register_btn_in(row, radius, target, viewport);
         }
-        self.register_visible_row(row, viewport, 0.0, target, interactive);
         let check = Rect::from_xywh(row.left + 2.0, cy - 14.0, 28.0, 28.0);
         self.draw_todo_checkbox(canvas, check, viewport, ClickTarget::Todo(Action::Toggle(id)), item.priority,
             exit_mark.unwrap_or(if item.done { 1.0 } else { 0.0 }), interactive);

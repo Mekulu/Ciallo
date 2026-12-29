@@ -18,6 +18,39 @@ fn with_both_timers(test: impl FnOnce(&mut AppHost)) {
 }
 
 #[test]
+fn focus_card_actions_share_the_capsule_end_center() {
+    let outer = Rect::from_xywh(15.5, 2.0, 356.0, 84.0);
+    for finished in [false, true] {
+        let (primary, end) = focus_actions(outer, finished);
+        assert_eq!(primary.right - primary.height() / 2.0, outer.right - outer.height() / 2.0);
+        assert_eq!(primary.top - outer.top, outer.right - primary.right);
+        assert_eq!(end.center_y(), outer.center_y());
+        assert_eq!(primary.center_y(), outer.center_y());
+        assert_eq!(end.width(), end.height());
+        assert!(end.right < primary.left);
+    }
+}
+
+#[test]
+fn overview_fits_actual_rows_with_or_without_a_timer() {
+    with_both_timers(|app| {
+        let width = app.store.main_island_width_dip();
+        for enabled in [false, true, false] {
+            for key in ["pomodoro", "countdown"] {
+                app.store.cfg.plugins.get_mut(key).unwrap().on = enabled;
+            }
+            for music in [false, true] {
+                app.live.music.active = music;
+                app.island.sync_timer_geometry(&app.store, &app.live, width);
+                let rows = app.island.overview_rows(&app.store, music);
+                let list_height: f32 = rows.into_iter().map(|row| row.height()).sum();
+                assert_eq!(app.island.workspace_height(), (124.0 + list_height).min(ISLAND_CANVAS_H - 12.0));
+            }
+        }
+    });
+}
+
+#[test]
 fn wheel_drafts_start_each_timer_independently() {
     with_both_timers(|app| {
         let width = app.store.main_island_width_dip();

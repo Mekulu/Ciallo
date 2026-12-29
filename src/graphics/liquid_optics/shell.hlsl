@@ -108,7 +108,7 @@ cbuffer Lens : register(b0) {
     float4 uLiquidGlassInner;   // Inner frame filter variance and weight.
     float4 uLiquidGlassDepth;   // Inner shadow, width in pixels, seam.
     float4 uLiquidGlassLens;    // Dome, spectral softness, caustic, corner reach.
-    float4 uLiquidGlassEdge;    // Grazing reflection.
+    float4 uLiquidGlassEdge;    // x: grazing reflection, y: uNearData holds an animated island pair.
 };
 
 #define uSize uSizeData.xy
@@ -281,15 +281,16 @@ float4 shellStatsPixel(float4 pos : SV_Position) : SV_Target {
     };
     float3 avgRgb = 0.0;
     float detail = 0.0;
+    float coverage = 0.0;
     [unroll] for (int i = 0; i < 4; i++) {
         float2 uv = clamp(baseUv + offsets[i] * stepUv, 0.001, 0.999);
-        float3 sharp = uBack.SampleLevel(linearMipClamp, uv, 0.0).rgb;
+        float4 sharp = uBack.SampleLevel(linearMipClamp, uv, 0.0);
         float3 soft = uAround.SampleLevel(linearMipClamp, uv, 0.5).rgb;
         avgRgb += soft;
-        detail += dot(abs(sharp - soft), LUMA_WEIGHTS);
+        coverage += sharp.a;
+        detail += dot(abs(sharp.rgb - soft), LUMA_WEIGHTS);
     }
     avgRgb *= 0.25;
-    detail = saturate(detail * 1.15);
     if (quotaRow) {
         // The lower 16x8 grid feeds foreground selection. BGRA byte order is
         // capsule, clear, regular, raw. Keep the original change detector above it.
@@ -299,11 +300,10 @@ float4 shellStatsPixel(float4 pos : SV_Position) : SV_Target {
         return float4(encodeShellLuminance(panel), encodeShellLuminance(clear),
             encodeShellLuminance(capsule), encodeShellLuminance(avgRgb));
     }
-    return float4(avgRgb, detail);
-}
-
-float4 compositePixel(float4 pos : SV_Position) : SV_Target {
-    return uBack.Load(int3(pos.xy, 0));
+    // Reserve detail 255 for an uninitialized, fully transparent sample.
+    // Opaque black is ordinary desktop content and must stay valid.
+    bool empty = coverage == 0.0 && detail == 0.0 && all(avgRgb == 0.0);
+    return float4(avgRgb, empty ? 1.0 : min(detail * 1.15, 254.0 / 255.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +554,38 @@ float3 liquidglassFilteredSampleLinear(float2 uv, float sigma) {
     return colorLin;
 }
 
+// (signed distance, outward unit gradient) of the same horizontal capsules as LiquidFlow.
+float3 islandCap(float2 p, float4 cap) {
+    float2 d = p - float2(clamp(p.x, cap.x, cap.y), cap.z);
+    float len = length(d);
+    return float3(len - cap.w, d / max(len, 1e-4));
+}
+
+float3 islandSurface(float2 position) {
+    float4 frame = uNearData[0];
+    float2 p = (position - frame.xy) * float2(frame.z, 1.0) / frame.w;
+    float4 l = uNearData[1], r = uNearData[2], neck = uNearData[3];
+    float3 a = islandCap(p, l);
+    float3 b = islandCap(p, r);
+    float radius = min(l.w, r.w);
+    float2 offset = p - float2(neck.x, 0.5 * r.z);
+    float2 range = float2(17.0, 0.54 * radius);
+    float2 t = saturate((abs(offset) - float2(8.0, 0.45 * radius)) / range);
+    float2 w = 1.0 - t * t * (3.0 - 2.0 * t);
+    float k = neck.y * w.x * w.y;
+    float2 dk = -6.0 * t * (1.0 - t) * sign(offset) / range * neck.y * w.yx;
+    float h = saturate(0.5 + 0.5 * (a.x - b.x) / max(k, 1e-4));
+    float sd = lerp(a.x, b.x, h) - k * h * (1.0 - h);
+    float2 g = lerp(a.yz, b.yz, h) - dk * h * (1.0 - h);
+    // Fade the horizontal deflection through the saddle. A vanishing slope cannot
+    // provide a direction and must never flip between two full-strength normals.
+    float s2 = dot(g, g);
+    float flatten = saturate(1.0 - s2);
+    float2 normal = g * rsqrt(max(1e-6, s2 + 0.32 * flatten * flatten));
+    float depth = -sd * frame.w / clamp(sqrt(s2), 0.42, 1.35);
+    return float3(depth, normal * float2(frame.z, 1.0));
+}
+
 float3 liquidglass(float2 position, float2 px, float2 local, float depthPx,
                   float2 fieldNormal, float childCoverage, float innerCoverage) {
     float dip = max(uCssPx * uUnit, 1e-4);
@@ -564,6 +596,28 @@ float3 liquidglass(float2 position, float2 px, float2 local, float depthPx,
     float bendExponent = 1.1 + curve;
     float2 fromCenter = local - float2(uBodyX, 0.0);
     float2 u = fromCenter / max(uHalf, 1e-4);
+    float counterLight = 0.0;
+    float pinch = 0.0;
+    [branch] if (uLiquidGlassEdge.y > 0.5) {
+        // Anchor magnification and highlight position to each lobe *before* detachment.
+        float4 frame = uNearData[0], a = uNearData[1], b = uNearData[2], neck = uNearData[3];
+        float2 p = (position - frame.xy) * float2(frame.z, 1.0) / frame.w;
+        float reach = clamp(neck.y * 0.60, 1.0, 8.0);
+        float blend = smoothstep(neck.x - reach, neck.x + reach, p.x) * neck.z;
+        float2 centerA = float2(0.5 * (a.x + a.y), a.z);
+        float2 centerB = float2(0.5 * (b.x + b.y), b.z);
+        float2 halfA = float2(0.5 * (a.y - a.x) + a.w, a.w);
+        float2 halfB = float2(0.5 * (b.y - b.x) + b.w, b.w);
+        float2 signAxis = float2(frame.z, 1.0);
+        fromCenter = (p - lerp(centerA, centerB, blend)) * signAxis * (frame.w / uUnit);
+        u = lerp((p - centerA) / halfA, (p - centerB) / halfB, blend) * signAxis;
+        local = float2(uBodyX, 0.0) + u * uHalf;
+        // The two facing surfaces return some light to one another as the neck rolls apart.
+        float nx = (p.x - neck.x) / 14.0;
+        float facing = saturate(dot(fieldNormal, fieldNormal));
+        counterLight = neck.w * exp(-nx * nx) * facing;
+        pinch = neck.w * (1.0 - smoothstep(0.08, 0.94, facing)) * exp(-2.0 * nx * nx);
+    }
     // Ease the face magnification across its full area before adding the rim bend.
     float invCenter = rcp(1.0 + uLiquidGlassOptics.x);
     float2 squared = u * u;
@@ -580,13 +634,13 @@ float3 liquidglass(float2 position, float2 px, float2 local, float depthPx,
     [branch] if (edge > 0.0 && uLiquidGlassBevel.z > 0.0) {
         // UI Lab samples along the SDF normal. A steep bend can fold the backdrop at the rim.
         shoulder = 1.0 - smoothstep(0.0, 1.0, across);
-        bend = pow(saturate(shoulder), bendExponent);
+        bend = pow(saturate(shoulder), bendExponent) * (1.0 - 0.72 * pinch);
         bent -= normal * (uLiquidGlassBevel.z * bend);
     }
     float spectralPx = 0.0;
     [branch] if (uLiquidGlassBevel.w > 0.0 && depthPx < uLiquidGlassBevel.y) {
         float spectralEdge = 1.0 - smoothstep(0.0, uLiquidGlassBevel.y, depthPx);
-        spectralPx = uLiquidGlassBevel.w * pow(saturate(spectralEdge), bendExponent);
+        spectralPx = uLiquidGlassBevel.w * pow(saturate(spectralEdge), bendExponent) * (1.0 - 0.72 * pinch);
     }
 
     float2 uv = backdropUvFromPx(bent);
@@ -594,6 +648,8 @@ float3 liquidglass(float2 position, float2 px, float2 local, float depthPx,
     float regular = smoothstep(48.0, 110.0, shortDip);
     float sigma = dip * saturate(uShellEffects.x) * lerp(9.0, 17.0, regular) * (1.0 - 0.20 * edge * edge);
     sigma = max(sigma, uLiquidGlassLens.y * max(1.25 * dip * shoulder, 0.67 * spectralPx));
+    // Only the collapsing strip can compress several backdrop pixels into one sample.
+    sigma = max(sigma, min(1.6 * dip, (bend * uLiquidGlassBevel.z + spectralPx) * 0.32) * pinch);
     float variance = (sigma / LIQUIDGLASS_FROST_SIGMA) * (sigma / LIQUIDGLASS_FROST_SIGMA);
     float3 glassLin = liquidglassFilteredSampleLinear(uv, sigma);
     [branch] if (spectralPx > 0.0) {
@@ -721,6 +777,7 @@ float3 liquidglass(float2 position, float2 px, float2 local, float depthPx,
             float3 returnTint = lerp(float3(1.0, 1.0, 1.0), envHue, 0.42);
             float keyEnergy = reflection * facet * (0.035 + 1.45 * primary + 0.26 * pointer);
             float returnEnergy = (0.22 * reflection * facet + 0.58 * uLiquidGlassRim.w * returnFacet) * secondary;
+            returnEnergy += counterLight * reflection * (0.29 * facet + 0.09 * returnFacet) * (1.0 - primary);
             glassLin = addOpticalLight(glassLin, keyTint * keyEnergy + returnTint * returnEnergy);
         }
     }
@@ -758,6 +815,11 @@ float4 shellGlassPixel(float4 position : SV_Position) : SV_Target {
         float slopeSq = dot(pathSlope, pathSlope);
         float2 normal = contour && slopeSq > 1e-5 ? -pathSlope * rsqrt(max(slopeSq, 1e-5)) : field.yz;
         float depth = contour ? pathDepth : field.x * uUnit;
+        [branch] if (uLiquidGlassEdge.y > 0.5) {
+            float3 island = islandSurface(position.xy);
+            depth = island.x;
+            normal = island.yz;
+        }
         float3 glass = liquidglass(position.xy, px, local, max(0.0, depth), normal, glassMask.x, glassMask.y);
         return shellOutput(glass, position.xy, clipAlpha);
     }

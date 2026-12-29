@@ -291,24 +291,6 @@ fn handle_conn(
             let agent = parse_agent_query(raw_url);
             let mut event = event;
             if agent == "opencode" { normalize_opencode(&mut event); }
-            if agent == "agy"
-                && event["hook_event_name"] == "PreToolUse"
-                && event["toolCall"]["name"] == "ask_question"
-            {
-                event["tool_name"] = json!("ask_question");
-                event["tool_input"] = event["toolCall"]["args"].clone();
-                if !event["toolCall"]["id"].is_null() {
-                    event["tool_use_id"] = event["toolCall"]["id"].clone();
-                }
-                if event["session_id"].is_null() && !event["conversationId"].is_null() {
-                    event["session_id"] = event["conversationId"].clone();
-                }
-                if event["cwd"].as_str().is_none_or(|s| s.trim().is_empty()) {
-                    if let Some(ws) = crate::antigravity::workspace_path(&event["workspacePaths"]) {
-                        event["cwd"] = json!(ws.to_string_lossy());
-                    }
-                }
-            }
             if let Some(name) = event["toolName"].as_str().filter(|_| event["tool_name"].is_null()).map(str::to_owned) {
                 event["tool_name"] = Value::String(name);
             }
@@ -330,12 +312,18 @@ fn handle_conn(
                 send_json(&mut stream, 200, "OK", &json!({}));
                 return;
             }
-            let is_permission = (event["hook_event_name"] == "PermissionRequest"
+            // Older installed forwarders wait for an explicit decision. The
+            // question belongs to Antigravity, never to an approval channel.
+            if agent == "agy" && crate::antigravity::question_hook(&event) {
+                hub.ingest_hook(agent, &event, chain);
+                send_json(&mut stream, 200, "OK", &json!({"decision":"allow"}));
+                return;
+            }
+            let is_permission = event["hook_event_name"] == "PermissionRequest"
                 && (!event["tool_name"].as_str().is_some_and(crate::agent_hub::question_tool)
                     || crate::agent_hub::direct_questions(agent, &event))
                 && agent != "reasonix"
-                && !(agent == "dsh" && event.get("answerable") != Some(&Value::Bool(true))))
-                || (agent == "agy" && crate::agent_hub::direct_questions(agent, &event));
+                && !(agent == "dsh" && event.get("answerable") != Some(&Value::Bool(true)));
 
             if is_permission {
                 let fallback = if agent == "agy" {

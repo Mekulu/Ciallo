@@ -55,7 +55,7 @@ pub enum ActivityKind {
 
 impl ActivityKind {
     pub(crate) fn compact_notice(self) -> bool {
-        matches!(self, Self::QqNotice | Self::WeChatAttention | Self::MailNotice)
+        matches!(self, Self::QqNotice | Self::WeChatAttention | Self::MailNotice | Self::QuotaLow | Self::QuotaReset)
     }
 
     pub(crate) fn is_todo(self) -> bool {

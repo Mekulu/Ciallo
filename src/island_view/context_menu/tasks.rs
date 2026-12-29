@@ -105,7 +105,7 @@ pub(super) fn overview_rows(store: &ConfigStore) -> Vec<MenuRow> {
 pub(super) fn capsule_rows(view: &IslandView, store: &ConfigStore) -> Vec<MenuRow> {
     if !store.plugin_on(crate::todo::ID)
         || view.compact_notice.is_some()
-        || view.compact_widget != Some(CompactWidget::Todo)
+        || !view.compact.contains(CompactWidget::Todo)
         || store.cfg.todo.compact_style != TodoCompactStyle::Title
     {
         return Vec::new();

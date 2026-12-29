@@ -7,6 +7,16 @@ use std::time::SystemTime;
 
 const DATABASE: &str = "conversation_summaries.db";
 
+// Match the same exact names as the PreToolUse matcher in agent_install.
+pub(crate) fn question_tool(name: &str) -> bool {
+    matches!(name, "ask_question" | "ask" | "question")
+}
+
+pub(crate) fn question_hook(event: &Value) -> bool {
+    event["hook_event_name"].as_str().or_else(|| event["hookEventName"].as_str()) == Some("PreToolUse")
+        && event["toolCall"]["name"].as_str().or_else(|| event["tool_name"].as_str()).is_some_and(question_tool)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandStep {
     pub index: u64,

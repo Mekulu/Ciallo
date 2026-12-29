@@ -852,6 +852,105 @@ fn labels_leave_the_clear_glass_mask_unchanged() {
 }
 
 #[test]
+fn liquidglass_follows_scrolling_text_then_returns_to_idle() -> io::Result<()> {
+    let size = [480, 192];
+    let mut gpu = Fixture::new(size);
+    gpu.frame.set_options(clear_optics());
+    let wall = text_wallpaper(size, 1.0)?;
+    let mut shift = |rows: usize| {
+        let mut pixels = wall.clone();
+        pixels.rotate_left(rows * size[0] as usize * 4);
+        gpu.update_wallpaper(&pixels);
+        read_back(&gpu.device, &gpu.context, &gpu.frame.stats);
+        gpu.frame.poll_stats(&gpu.context);
+        gpu.frame.last_capture_time = Some(Instant::now());
+        gpu.frame.preferred_refresh(false)
+    };
+    for y in [0, 4, 8, 12, 16, 20] {
+        assert_eq!(shift(y), Duration::ZERO, "a fresh capture must not wait for a 33 ms timer");
+    }
+    shift(20);
+    assert_eq!(shift(20), IDLE_REFRESH);
+    assert_eq!(shift(24), Duration::ZERO);
+    gpu.frame.backdrop_changed_recently = false;
+    gpu.frame.last_capture_time = Some(Instant::now() - IDLE_REFRESH * 3);
+    assert_eq!(gpu.frame.preferred_refresh(false), IDLE_REFRESH);
+    assert_eq!(gpu.frame.preferred_refresh(true), Duration::ZERO);
+    Ok(())
+}
+
+#[test]
+fn liquidglass_reuses_only_identical_child_masks_across_foreground_updates() {
+    let mut gpu = Fixture::new([W, H]);
+    let wall = texture_wall();
+    let mut render = |ink, x, alpha, cut, inner| {
+        let image = render_panel(&mut gpu, &wall, false, |canvas| {
+            canvas.draw_rect(Rect::from_xywh(80.0, 80.0, 20.0, 20.0), Paint::default().set_color(ink));
+            canvas.translate((x, 0.0));
+            let _clip = liquidglass::clip_rect(canvas, Rect::new(0.0, 0.0, cut, 360.0), ClipOp::Intersect, true);
+            let path = crate::graphics::shape::outline(GROUP, 16.0);
+            if inner { liquidglass::record_inner_face(canvas, &path, alpha); }
+            else { liquidglass::record_face(canvas, &path, alpha); }
+        });
+        let mask = read_back(&gpu.device, &gpu.context, &gpu.frame.mask);
+        (gpu.frame.mask_surface.generation_id(), image, mask)
+    };
+    let (first, a, original) = render(Color::RED, 0.0, 1.0, 390.0, false);
+    let (second, b, same) = render(Color::BLUE, 0.0, 1.0, 390.0, false);
+    assert_ne!(pixel(&a, 90, 90), pixel(&b, 90, 90));
+    assert!(original == same);
+    assert_eq!(first, second, "changing only foreground ink rasterized the same mask twice");
+    assert_eq!(pixel(&same, 100, 160)[1], 255);
+    let (_, _, moved) = render(Color::BLUE, 64.0, 1.0, 390.0, false);
+    assert_eq!(pixel(&moved, 100, 160)[1], 0);
+    assert_eq!(pixel(&moved, 300, 160)[1], 255);
+    let (_, _, clipped) = render(Color::BLUE, 64.0, 1.0, 180.0, false);
+    assert_eq!(pixel(&clipped, 300, 160)[1], 0);
+    let (_, _, faded) = render(Color::BLUE, 64.0, 0.5, 180.0, false);
+    assert!((127..=128).contains(&pixel(&faded, 180, 160)[1]));
+    let (_, _, swapped) = render(Color::BLUE, 64.0, 0.5, 180.0, true);
+    assert_eq!(pixel(&swapped, 180, 160)[1], 0);
+    assert!((127..=128).contains(&pixel(&swapped, 180, 160)[0]));
+}
+
+#[test]
+fn liquidglass_compact_foreground_preserves_ink_without_shading_the_empty_window() {
+    let [w, h] = [333, 79];
+    let mut gpu = Fixture::new([w, h]);
+    gpu.frame.scope = &GlassRegion::ISLAND;
+    let mut query = None;
+    unsafe {
+        gpu.device.CreateQuery(&D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_PIPELINE_STATISTICS, MiscFlags: 0,
+        }, Some(&mut query)).unwrap();
+    }
+    let query = query.unwrap();
+    let mut pixels = vec![0; (w * h * 4) as usize];
+    for pos in [Some((132, 18)), Some((332, 78)), None] {
+        pixels.fill(0);
+        if let Some((x, y)) = pos {
+            let offset = ((y * w + x) * 4) as usize;
+            pixels[offset..offset + 4].copy_from_slice(&[9, 4, 13, 16]);
+        }
+        gpu.frame.upload_foreground(&gpu.context, &pixels, w * 4, vec![]).unwrap();
+        unsafe {
+            gpu.context.ClearRenderTargetView(gpu.target.rtv.as_ref().unwrap(), &[1.0; 4]);
+            gpu.context.Begin(&query);
+        }
+        gpu.draw_frame(1.0);
+        unsafe { gpu.context.End(&query); }
+        assert!(read_back(&gpu.device, &gpu.context, &gpu.target) == pixels);
+        let mut stats = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
+        unsafe {
+            gpu.context.GetData(&query, Some(std::ptr::from_mut(&mut stats).cast()),
+                std::mem::size_of_val(&stats) as u32, 0).unwrap();
+        }
+        assert!(stats.PSInvocations < u64::from(w * h) / 2,
+            "compact ink invoked the pixel shader {} times", stats.PSInvocations);
+    }
+}
+
+#[test]
 fn idle_liquidglass_buttons_use_the_shared_mask_until_interaction() {
     let mut fixture = Fixture::new([W, H]);
     let wall = texture_wall();

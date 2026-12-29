@@ -264,10 +264,6 @@ impl WeatherSky {
         Self { shell, stops, glow, glow_alpha, card: None }
     }
 
-    fn on_card(self) -> Self {
-        Self { card: Some(theme::surface_style(SurfaceRole::NestedCard).fill), ..self }
-    }
-
     fn glow_center(self) -> (f32, f32) { (self.shell.right - 92.0, self.shell.top + 82.0) }
 
     fn overlay(self, point: (f32, f32)) -> Color {
@@ -678,22 +674,19 @@ impl IslandView {
         let hero = Rect::from_xywh(body.left, body.top + 36.0, body.width(), 86.0);
         self.draw_weather_hero(canvas, hero, weather, sky);
 
-        // design-allow: material the revised forecast grid belongs to the Liquid Glass design
-        let liquidglass = detail().material == crate::config::ShellMaterial::LiquidGlass;
-        // 2. 逐小时通透玻璃条
+        // 两组预报直接落在同一层天色上，文字采样和实际背景保持一致。
         let hourly = Rect::from_xywh(body.left, hero.bottom + 12.0, body.width(), 106.0);
         if !weather.hourly.is_empty() {
-            self.draw_weather_hours(canvas, hourly, weather, sky.on_card(), liquidglass);
+            self.draw_weather_hours(canvas, hourly, weather, sky);
         }
 
-        // 3. 未来 5 日极净玻璃列表
         let daily_top = if weather.hourly.is_empty() {
             hero.bottom + 12.0
         } else {
             hourly.bottom + 10.0
         };
         let daily = Rect::new(body.left, daily_top, body.right, body.bottom);
-        self.draw_weather_days(canvas, daily, weather, sky.on_card(), liquidglass);
+        self.draw_weather_days(canvas, daily, weather, sky);
         anchor
     }
 
@@ -1156,8 +1149,8 @@ impl IslandView {
         }
     }
 
-    fn draw_weather_hours(&self, canvas: &Canvas, rect: Rect, weather: &WeatherState, sky: WeatherSky, liquidglass: bool) {
-        theme::draw_surface(canvas, rect, 18.0, SurfaceRole::NestedCard);
+    fn draw_weather_hours(&self, canvas: &Canvas, rect: Rect, weather: &WeatherState, sky: WeatherSky) {
+        forecast_divider(canvas, rect);
         let fonts = &self.assets.fonts;
         let inner = rect.with_inset((10.0, 0.0));
         let hours = &weather.hourly[..weather.hourly.len().min(7)];
@@ -1166,13 +1159,11 @@ impl IslandView {
         let temps: Vec<f32> = hours.iter().map(|hour| hour.temp_c).collect();
 
         // 温度曲线精准对齐各列中心，且只画纯净利落的线条与节点（无奇怪渐变光帘）
-        let curve_top = rect.top + if liquidglass { 60.0 } else { 25.0 };
-        let curve_h = if liquidglass { 13.0 } else { 18.0 };
         let chart = Rect::from_xywh(
             inner.left + width * 0.5,
-            curve_top,
+            rect.top + 60.0,
             width * temps.len().saturating_sub(1) as f32,
-            curve_h,
+            13.0,
         );
         let warm = matches!(weather.weather_code, 0..=2) && weather.is_day;
         paint_temperature_curve(canvas, chart, &temps, true, warm, Some(sky));
@@ -1195,47 +1186,25 @@ impl IslandView {
 
             // 小图标（19px，纯净无灰雾光晕）
             WeatherIcon::new(hour.weather_code, hour.is_day, None)
-                .draw(canvas, (cx, rect.top + if liquidglass { 34.0 } else { 64.0 }), 19.0, 0.0, false);
+                .draw(canvas, (cx, rect.top + 34.0), 19.0, 0.0, false);
 
-            // 底部时间 + 降水概率
-            let label_y = rect.top + 88.0;
             let time_role = if i == 0 { TextRole::Primary } else { TextRole::Tertiary };
-            let label_spec = sky.text((cx, label_y), TextScale::SmallReading, TextInk::Role(time_role));
-            if liquidglass {
-                let time = rect.top + 13.0;
-                let spec = sky.text((cx, time), TextScale::SmallReading, TextInk::Role(time_role)).align(TextAlign::Center);
-                fonts.draw_text_centered_y(canvas, &hour.hour_label, x, time, width, &spec);
-                if hour.precip_prob >= 20 {
-                    let y = rect.top + 92.0;
-                    let spec = sky.text((cx, y), TextScale::Label, TextInk::Accent(AccentRole::Cyan)).align(TextAlign::Center);
-                    fonts.draw_text_centered_y(canvas, &format!("{}%", hour.precip_prob), x, y, width, &spec);
-                }
-            } else if hour.precip_prob >= 20 {
-                let prob = format!("{}%", hour.precip_prob);
-                let prob_spec = sky.text((cx + 12.0, label_y), TextScale::SmallReading, TextInk::Accent(AccentRole::Cyan));
-                let lw = fonts.measure_width(&hour.hour_label, &label_spec).ceil();
-                let pw = fonts.measure_width(&prob, &prob_spec).ceil();
-                let start_x = cx - (lw + 3.0 + pw) * 0.5;
-                fonts.draw_text_centered_y(canvas, &hour.hour_label, start_x, label_y, lw + 2.0, &label_spec);
-                fonts.draw_text_centered_y(canvas, &prob, start_x + lw + 3.0, label_y + 0.5, pw + 2.0, &prob_spec);
-            } else {
-                fonts.draw_text_centered_y(
-                    canvas,
-                    &hour.hour_label,
-                    x,
-                    label_y,
-                    width,
-                    &label_spec.align(TextAlign::Center),
-                );
+            let time = rect.top + 13.0;
+            let spec = sky.text((cx, time), TextScale::SmallReading, TextInk::Role(time_role)).align(TextAlign::Center);
+            fonts.draw_text_centered_y(canvas, &hour.hour_label, x, time, width, &spec);
+            if hour.precip_prob >= 20 {
+                let y = rect.top + 92.0;
+                let spec = sky.text((cx, y), TextScale::Label, TextInk::Accent(AccentRole::Cyan)).align(TextAlign::Center);
+                fonts.draw_text_centered_y(canvas, &format!("{}%", hour.precip_prob), x, y, width, &spec);
             }
         }
     }
 
-    fn draw_weather_days(&self, canvas: &Canvas, rect: Rect, weather: &WeatherState, sky: WeatherSky, liquidglass: bool) {
+    fn draw_weather_days(&self, canvas: &Canvas, rect: Rect, weather: &WeatherState, sky: WeatherSky) {
         if weather.daily.is_empty() {
             return;
         }
-        theme::draw_surface(canvas, rect, 18.0, SurfaceRole::NestedCard);
+        forecast_divider(canvas, rect);
         let fonts = &self.assets.fonts;
         let left = rect.left + 14.0;
         let right = rect.right - 14.0;
@@ -1245,7 +1214,7 @@ impl IslandView {
         let pad_y = 6.0;
         let count = weather.daily.len().max(1);
         let row_h = ((rect.height() - pad_y * 2.0) / count as f32).clamp(24.0, 32.0);
-        let track_start = left + if liquidglass { ((right - left) * 0.43).clamp(195.0, 226.0) } else { 190.0 };
+        let track_start = left + ((right - left) * 0.43).clamp(195.0, 226.0);
 
         for (i, day) in weather.daily.iter().enumerate() {
             let top = rect.top + pad_y + i as f32 * row_h;
@@ -1272,10 +1241,8 @@ impl IslandView {
             let desc = wmo_code_zh(day.weather_code);
             let desc_spec = sky.text((left + 90.0, y), TextScale::Caption, TextInk::Role(TextRole::Tertiary));
             let desc_x = left + 76.0;
-            let desc_limit = if liquidglass {
-                let precip = if day.precip_prob >= 20 { 43.0 } else { 0.0 };
-                (track_start - 54.0 - desc_x - precip).max(24.0)
-            } else { 48.0 };
+            let precip = if day.precip_prob >= 20 { 43.0 } else { 0.0 };
+            let desc_limit = (track_start - 54.0 - desc_x - precip).max(24.0);
             let dw = fonts.measure_width(desc, &desc_spec).ceil().min(desc_limit);
             fonts.draw_text_centered_y(canvas, desc, desc_x, y, dw + 2.0, &desc_spec);
             if day.precip_prob >= 20 {
@@ -1351,6 +1318,13 @@ impl IslandView {
     }
 }
 
+fn forecast_divider(canvas: &Canvas, section: Rect) {
+    let mut line = Paint::default();
+    line.set_color(theme::divider());
+    let y = section.top - 5.0;
+    canvas.draw_line((section.left + 12.0, y), (section.right - 12.0, y), &line);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,7 +1335,6 @@ mod tests {
         use crate::config::{LiquidGlassStyle, LiquidShellOptions};
         use crate::graphics::{liquid_shell::liquidglass_tests::Fixture, surface};
         let shell = Rect::from_wh(560.0, 420.0);
-        let card = Rect::from_xywh(18.0, 150.0, 524.0, 100.0);
         let points = [(90, 94), (450, 40), (120, 195)];
         let mut fixture = Fixture::new([560, 420]);
         let mut ctx = UiCtx::for_host(ShellMaterial::LiquidGlass, Region::WorkspacePanel).in_slot(PluginSlot::DetailCard);
@@ -1379,17 +1352,15 @@ mod tests {
                     fixture.render(&wallpaper, 1.0, options, |canvas| ctx.scope(|| {
                         surface::draw_panel_shell(canvas, &outline(shell, 34.0), 0.0, 0.0, ctx.material);
                         draw_full_bleed_sky(canvas, sky, icon, art);
-                        theme::draw_surface(canvas, card, 18.0, SurfaceRole::NestedCard);
                     }))
                 });
                 ctx.scope(|| {
-                    for (index, (x, y)) in points.into_iter().enumerate() {
-                        let layer = if index == 2 { sky.on_card() } else { sky };
+                    for (x, y) in points {
                         let i = (y * 560 + x) * 4;
                         assert!(bright[i+1].saturating_sub(dark[i+1]) >= 110,
                             "weather overlay lost desktop detail at {x},{y}");
                         for role in [TextRole::Primary, TextRole::Secondary, TextRole::Tertiary] {
-                            let ink = layer.text((x as f32, y as f32), TextScale::Body, TextInk::Role(role)).color;
+                            let ink = sky.text((x as f32, y as f32), TextScale::Body, TextInk::Role(role)).color;
                             assert_eq!(ink, ctx.text_color(role));
                         }
                     }
@@ -1423,15 +1394,26 @@ mod tests {
         app.live.weather.weather_code = 3;
         app.live.weather.is_day = true;
         app.island.reduced_motion = true;
+        let body = Rect::from_xywh(24.0, 20.0, 532.0, 420.0);
+        let mut surface = skia_safe::surfaces::raster_n32_premul((1160, 920)).unwrap();
+        surface.canvas().scale((2.0, 2.0));
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+            app.store.cfg.set_shell_material(material);
+            app.island.buttons.clear();
+            UiCtx::for_host(material, Region::WorkspacePanel).scope(|| {
+                app.island.render_overview_weather(surface.canvas(), body, &app.store, &app.live, true);
+            });
+            for target in [ClickTarget::OverviewBack, ClickTarget::WeatherTogglePicker, ClickTarget::WeatherRefresh, ClickTarget::WeatherSettings] {
+                assert!(app.island.buttons.iter().any(|b| b.target == target), "{material:?} missing {target:?}");
+            }
+            assert!(app.island.buttons.iter().any(|b| matches!(b.target, ClickTarget::WeatherToggleFavorite(_))));
+        }
         app.island.weather_picker.toggle();
         app.island.weather_picker.tick(0.5, true);
         assert!(app.island.weather_picker.open);
         assert_eq!(app.island.weather_picker.progress, 1.0);
 
-        let mut surface = skia_safe::surfaces::raster_n32_premul((1160, 920)).unwrap();
-        surface.canvas().scale((2.0, 2.0));
         surface.canvas().clear(colors::rgb(18, 24, 34));
-        let body = Rect::from_xywh(24.0, 20.0, 532.0, 420.0);
         let ctx = UiCtx::for_host(ShellMaterial::LiquidGlass, Region::WorkspacePanel);
         ctx.scope(|| {
             app.island.buttons.clear();

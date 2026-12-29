@@ -65,6 +65,8 @@ use windows_numerics::{Vector2, Vector3};
 /// 背景层使用与前景相同的轮廓，坐标为主窗口局部物理像素。
 #[derive(Clone, PartialEq)]
 pub struct BackdropRegion {
+    /// Device transform and DIP capsule data for the active Liquid Glass side transition.
+    pub(super) island_field: Option<[[f32; 4]; 4]>,
     pub(super) path: Path,
     pub(super) rect: Rect,
     pub opacity: f32,
@@ -85,6 +87,10 @@ pub(super) struct RoundedBackdrop {
 }
 
 impl BackdropRegion {
+    pub(super) fn needs_contour_depth(&self) -> bool {
+        self.island_field.is_none() && self.rounded.is_none() && self.shell_profile.uses_contour()
+    }
+
     fn brush_slot(&self) -> usize {
         if self.sample.is_some() { GlassRegion::ALL.len() } else { self.region as usize }
     }
@@ -127,9 +133,14 @@ impl ShellProfile {
 }
 
 thread_local! {
+    static ISLAND_FIELD: Cell<Option<crate::motion::IslandField>> = const { Cell::new(None) };
     static FRAME_STATE: RefCell<Option<Vec<BackdropRegion>>> = const { RefCell::new(None) };
     static SHELL_PROFILE: Cell<ShellProfile> = const { Cell::new(ShellProfile::Auto) };
     static OPACITY: Cell<f32> = const { Cell::new(1.0) };
+}
+
+pub(crate) fn with_island_field<R>(field: Option<crate::motion::IslandField>, draw: impl FnOnce() -> R) -> R {
+    super::surface::scoped(&ISLAND_FIELD, field, draw)
 }
 
 pub fn collect<R>(draw: impl FnOnce() -> R) -> (R, Vec<BackdropRegion>) {
@@ -198,11 +209,12 @@ fn push_path(canvas: &skia_safe::Canvas, path: &Path, material: ShellMaterial, s
         }
         let mut shell_profile = SHELL_PROFILE.get();
         let mut optical_shape = None;
+        let mut island_field = None;
         if studio && material == ShellMaterial::LiquidGlass {
+            let scale = matrix.scale_x();
+            let uniform = scale > 0.0 && (scale - matrix.scale_y()).abs() < 0.001
+                && matrix.skew_x() == 0.0 && matrix.skew_y() == 0.0 && !matrix.has_perspective();
             if let Some((bounds, radius)) = rounded {
-                let scale = matrix.scale_x();
-                let uniform = scale > 0.0 && (scale - matrix.scale_y()).abs() < 0.001
-                    && matrix.skew_x() == 0.0 && matrix.skew_y() == 0.0 && !matrix.has_perspective();
                 if uniform {
                     let radius = radius.clamp(0.0, bounds.width().min(bounds.height()) * 0.5);
                     let corner = super::shape::optical_corner(bounds, radius).map(|mut corner| {
@@ -213,6 +225,12 @@ fn push_path(canvas: &skia_safe::Canvas, path: &Path, material: ShellMaterial, s
                 } else {
                     shell_profile = ShellProfile::Contour.device_notice(shell_profile.supports_bare_readouts());
                 }
+            } else if uniform && matches!(shell_profile, ShellProfile::Contour | ShellProfile::DeviceContour) {
+                island_field = ISLAND_FIELD.get().map(|field| {
+                    let [x, y] = field.origin;
+                    let p = matrix.map_rect(Rect::from_xywh(x, y, 1.0, 1.0)).0;
+                    [[p.left, p.top, field.dir, scale], field.main, field.side, field.neck]
+                });
             }
         }
         let layer = match (studio, material) {
@@ -225,13 +243,13 @@ fn push_path(canvas: &skia_safe::Canvas, path: &Path, material: ShellMaterial, s
         let sample = super::surface::glass_sample();
         if layer == Layer::Liquid {
             let edge = liquid_edge(&path, 5.0 * matrix.scale_x().abs());
-            regions.push(BackdropRegion { path, rect, opacity, shell_profile, region, material, sample, rounded: optical_shape, layer });
+            regions.push(BackdropRegion { path, rect, opacity, shell_profile, region, material, sample, rounded: optical_shape, island_field, layer });
             if let Some(path) = edge {
                 regions.push(BackdropRegion { rect: *path.bounds(), path, opacity: opacity * 0.82,
-                    shell_profile, region, material, sample, rounded: None, layer: Layer::LiquidEdge });
+                    shell_profile, region, material, sample, rounded: None, island_field: None, layer: Layer::LiquidEdge });
             }
         } else {
-            regions.push(BackdropRegion { path, rect, opacity, shell_profile, region, material, sample, rounded: optical_shape, layer });
+            regions.push(BackdropRegion { path, rect, opacity, shell_profile, region, material, sample, rounded: optical_shape, island_field, layer });
         }
     });
 }
@@ -1066,7 +1084,7 @@ mod tests {
         let rect = Rect::from_xywh(10.0, 20.0, 40.0, 40.0);
         let path = crate::graphics::shape::outline(rect, 20.0);
         let region = BackdropRegion { path, rect, opacity: 1.0, shell_profile: ShellProfile::Auto,
-            region: GlassRegion::MainCapsule, material: ShellMaterial::DarkGlass, sample: None, rounded: None, layer: Layer::Dark };
+            region: GlassRegion::MainCapsule, material: ShellMaterial::DarkGlass, sample: None, rounded: None, island_field: None, layer: Layer::Dark };
         let clip = runtime.clip_path(&region).expect("conic path");
         let geometry = runtime.compositor.CreatePathGeometryWithPath(&clip).unwrap();
         runtime.compositor.CreateGeometricClipWithGeometry(&geometry).unwrap();
@@ -1083,6 +1101,41 @@ mod tests {
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].rect, Rect::from_xywh(13.0, 11.0, 45.0, 30.0));
         assert!((regions[0].opacity - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn side_island_optical_field_maps_both_lobes_and_does_not_leak() {
+        let home = Rect::from_xywh(96.0, 10.0, 180.0, 38.0);
+        let seat = Rect::from_xywh(14.0, 10.0, 74.0, 38.0);
+        let mut motion = crate::motion::LiquidFlow::idle_separated(false);
+        motion.trigger(false, false);
+        motion.step(0.51, false);
+        let pair = motion.glass_geometry(home, seat);
+        let side = pair.drop_path.as_ref().unwrap();
+        let mut raster = skia_safe::surfaces::raster_n32_premul((640, 160)).unwrap();
+        let canvas = raster.canvas();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            canvas.save();
+            canvas.translate((8.0, 4.0));
+            canvas.scale((scale, scale));
+            let (_, regions) = collect(|| with_shell_profile(ShellProfile::Contour, || {
+                with_island_field(pair.field, || {
+                    push_studio_material(canvas, &pair.path, ShellMaterial::LiquidGlass);
+                    push_studio_material(canvas, side, ShellMaterial::LiquidGlass);
+                    push_studio_material(canvas, side, ShellMaterial::DarkGlass);
+                    canvas.scale((1.0, 0.9));
+                    push_studio_material(canvas, side, ShellMaterial::LiquidGlass);
+                });
+                canvas.restore();
+                push_studio_material(canvas, &pair.path, ShellMaterial::LiquidGlass);
+            }));
+            assert_eq!(regions.len(), 5);
+            let field = regions[0].island_field.unwrap();
+            assert_eq!(field[0], [8.0 + home.left * scale, 4.0 + home.center_y() * scale, -1.0, scale]);
+            assert_eq!(regions[1].island_field, Some(field));
+            assert!(regions[..2].iter().all(|r| !r.needs_contour_depth()));
+            assert!(regions[2..].iter().all(BackdropRegion::needs_contour_depth));
+        }
     }
 
     #[test]

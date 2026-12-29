@@ -1,4 +1,5 @@
 use super::{lerp, smoothstep};
+use crate::assets::liquid_motion as kinetics;
 use skia_safe::{Path, PathBuilder, Rect};
 
 /// A single reversible pose for the button faces, their ink and the eventual hit targets.
@@ -15,22 +16,21 @@ pub(crate) struct ButtonSplit {
 impl ButtonSplit {
     pub fn sample(start: Rect, span: f32, gap: f32, phase: f32) -> Self {
         // UI Lab's Select pulse precedes separation. Only the gap overshoots at the end.
-        let pulse = smoothstep(0.0, 0.15, phase) * (1.0 - smoothstep(0.15, 0.51, phase));
-        let open = smoothstep(0.10, 0.72, phase);
-        let part = smoothstep(0.60, 0.83, phase);
-        let rebound = part * (1.0 - smoothstep(0.83, 1.0, phase));
-        let gap = gap * part + 3.0 * rebound;
+        let pulse = kinetics::split_pulse(phase);
+        let open = smoothstep(0.14, 0.76, phase);
+        let part = smoothstep(0.60, 0.84, phase);
+        let rebound = part * (1.0 - smoothstep(0.84, 1.0, phase));
+        let gap = gap * part + 2.0 * rebound;
+        let [old_ink, new_ink, secondary] = kinetics::split_ink(phase, open);
         let width = lerp(start.width(), span, open) + pulse * 6.0 + rebound * 3.0;
         let height = start.height() + pulse * 3.0;
         let bounds = Rect::from_xywh(start.center_x() - width * 0.5, start.center_y() - height * 0.5, width, height);
         let left = Rect::new(bounds.left, bounds.top, bounds.center_x() - gap * 0.5, bounds.bottom);
         let right = Rect::new(bounds.center_x() + gap * 0.5, bounds.top, bounds.right, bounds.bottom);
-        let joined = (phase < 0.60).then(|| joined_capsule(bounds, smoothstep(0.17, 0.60, phase)));
+        let joined = (phase < 0.60).then(|| joined_capsule(bounds, smoothstep(0.14, 0.60, phase)));
         Self {
             bounds, left, right, joined,
-            old_ink: 1.0 - smoothstep(0.02, 0.29, phase),
-            new_ink: smoothstep(0.33, 0.75, phase),
-            secondary: smoothstep(0.60, 0.91, phase),
+            old_ink, new_ink, secondary,
         }
     }
 }

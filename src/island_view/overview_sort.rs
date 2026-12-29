@@ -102,6 +102,12 @@ impl Drag {
 
     fn active(&self) -> bool { self.elapsed >= HOLD && !self.released }
 
+    // Drag coordinates start at the first sortable widget. The activity
+    // row above it shares the scroll offset but can never be displaced.
+    fn follow_widgets(&mut self, scroll: f32, max_scroll: f32, viewport: Rect) {
+        self.follow(scroll - OVERVIEW_ACTIVITY_HEIGHT, max_scroll - OVERVIEW_ACTIVITY_HEIGHT, viewport);
+    }
+
     fn follow(&mut self, scroll: f32, max_scroll: f32, viewport: Rect) {
         // Preserve the grab point even when the top row is partially scrolled offscreen.
         let initial = self.start.1 - self.grab - viewport.top;
@@ -141,7 +147,7 @@ impl Drag {
 
 impl IslandView {
     pub(super) fn overview_list_height(store: &ConfigStore, music: bool) -> f32 {
-        ALL.into_iter().filter(|row| row.visible(store, music)).map(Row::height).sum()
+        OVERVIEW_ACTIVITY_HEIGHT + ALL.into_iter().filter(|row| row.visible(store, music)).map(Row::height).sum::<f32>()
     }
 
     pub(super) fn overview_rows(&self, store: &ConfigStore, music: bool) -> Vec<Row> {
@@ -159,7 +165,8 @@ impl IslandView {
         if rows.len() < 2 { return; }
         let Some(row) = rows.iter().copied().find(|row| &row.target() == hit) else { return };
         self.mouse_pos = Some((x, y));
-        self.overview_drag = Some(Drag::new(row, rows, (x, y), self.overview_viewport.top - self.overview_scroll));
+        let origin = self.overview_viewport.top + OVERVIEW_ACTIVITY_HEIGHT - self.overview_scroll;
+        self.overview_drag = Some(Drag::new(row, rows, (x, y), origin));
     }
 
     pub(super) fn overview_input(&mut self, event: &InputEvent, store: &mut ConfigStore) -> bool {
@@ -169,7 +176,7 @@ impl IslandView {
             InputEvent::MouseMove(x, y) if d.active() => {
                 self.mouse_pos = Some((x, y));
                 d.pointer_y = y;
-                d.follow(self.overview_scroll, self.overview_scroll_max, self.overview_viewport);
+                d.follow_widgets(self.overview_scroll, self.overview_scroll_max, self.overview_viewport);
                 return true;
             }
             InputEvent::MouseMove(x, y) => {
@@ -178,7 +185,7 @@ impl IslandView {
             InputEvent::MouseUp(x, y) if d.active() => {
                 self.mouse_pos = Some((x, y));
                 d.pointer_y = y;
-                d.follow(self.overview_scroll, self.overview_scroll_max, self.overview_viewport);
+                d.follow_widgets(self.overview_scroll, self.overview_scroll_max, self.overview_viewport);
                 if d.order != d.original {
                     store.cfg.overview_order = merged(&store.cfg.overview_order, &d.order);
                     store.save();
@@ -228,7 +235,7 @@ impl IslandView {
             if (d.pointer_y - d.start.1).abs() > 3.0 {
                 self.overview_scroll = (self.overview_scroll + velocity * 340.0 * dt).clamp(0.0, self.overview_scroll_max);
             }
-            d.follow(self.overview_scroll, self.overview_scroll_max, view);
+            d.follow_widgets(self.overview_scroll, self.overview_scroll_max, view);
         }
         if !d.step(dt, reduced) && d.released {
             self.overview_drag = None;
@@ -248,7 +255,7 @@ impl IslandView {
         if interactive { self.overview_viewport = view; }
         let drag = self.overview_drag.as_ref().filter(|d| d.elapsed >= HOLD);
         let order = drag.map_or(rows, |d| d.order.as_slice());
-        let origin = view.top - self.overview_scroll;
+        let origin = view.top + OVERVIEW_ACTIVITY_HEIGHT - self.overview_scroll;
         let mut top = origin;
         let mut frames = Vec::with_capacity(order.len());
         let mut floating = None;
@@ -257,11 +264,13 @@ impl IslandView {
             let slot = Rect::from_xywh(view.left, top, view.width(), row.height());
             let mut rect = slot;
             let held = drag.is_some_and(|d| d.row == row);
-            let clear = !held && self.hovered.as_ref() != Some(&row.target());
+            let quick_todo = row == Todo
+                && matches!(self.hovered, Some(ClickTarget::Todo(todo::Action::CompleteOverview(_))));
+            let clear = !held && !quick_todo && self.hovered.as_ref() != Some(&row.target());
             if let Some(d) = drag {
                 rect.offset((0.0, origin + d.y[row as usize].x - top));
             }
-            let mut frame = Frame { row, rect, lift: 0.0, divider: clear && previous_clear && (top != origin || row != Music) };
+            let mut frame = Frame { row, rect, lift: 0.0, divider: clear && previous_clear && rect.top > view.top };
             if let Some(d) = drag.filter(|_| held) {
                 let lift = d.lift.x.clamp(0.0, 1.0);
                 let accent = UiCtx::current().accent_pair(AccentRole::Blue);

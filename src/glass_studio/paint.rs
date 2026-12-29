@@ -2,13 +2,14 @@ use super::{
     components::Stage,
     geometry::Box2,
     metrics::Meter,
-    motion::sat,
+    motion::{mix, sat, smooth},
     scene::{Pose, Scene, Target, BACKGROUNDS, OPTICS, RATE_LABELS, TABS, TUNERS},
 };
 use crate::controls::slide_visual::{draw_track, mark, spinner};
 use skia_safe::{
-    paint::Style, Canvas, ClipOp, Color, Font, FontMgr, FontStyle, Paint, Path, Point,
-    Typeface,
+    gradient::{self, Colors, Gradient},
+    paint::Style, Canvas, Color, Color4f, Font, FontMgr, FontStyle, Paint, PaintCap, PaintJoin,
+    PathBuilder, Point, TileMode, Typeface,
 };
 
 pub struct Art {
@@ -226,35 +227,29 @@ impl Art {
     }
 
     fn action_label(&self, c: &Canvas, text: &str, at: [f32; 2], age: f32, ink: Color) {
-        if age >= 0.49 {
-            self.label(c, text, at, 15.0, ink, true, true);
-            return;
+        let t = smooth(0.0, 0.115, age);
+        let pos = [at[0], at[1] + 3.2 * (1.0 - t)];
+        self.label(c, text, pos, 15.0, alpha(ink, 0.48 + 0.52 * t), true, true);
+    }
+
+    fn check(c: &Canvas, p: [f32; 2], age: f32, ink: Color) {
+        let t = smooth(0.0, 0.185, age);
+        let k = 1.0 + 0.12 * (std::f32::consts::PI * t).sin();
+        let mut stroke = paint(ink);
+        stroke.set_style(Style::Stroke)
+            .set_stroke_width(2.15 * k)
+            .set_stroke_cap(PaintCap::Round)
+            .set_stroke_join(PaintJoin::Round);
+        let point = |x: f32, y: f32| (p[0] + x * k, p[1] + y * k);
+        let mut path = PathBuilder::new();
+        path.move_to(point(-6.1, 0.6));
+        let a = sat(t / 0.34);
+        path.line_to(point(mix(-6.1, -1.1, a), mix(0.6, 5.4, a)));
+        if t > 0.34 {
+            let b = sat((t - 0.34) / 0.66);
+            path.line_to(point(mix(-1.1, 5.6, b), mix(5.4, -5.6, b)));
         }
-        let font = Font::new(&self.bold, 15.0);
-        let metric = font.metrics().1;
-        let mut x = at[0] - font.measure_str(text, None).0 * 0.5;
-        for (i, ch) in text.chars().enumerate() {
-            let t = sat((age - i as f32 * 0.01) / 0.4);
-            let eased = 1.0 - (1.0 - t).powf(2.6);
-            let mut letter = paint(alpha(ink, eased));
-            let blur = 5.0 * (1.0 - eased);
-            if blur > 0.15 {
-                letter.set_mask_filter(skia_safe::MaskFilter::blur(
-                    skia_safe::BlurStyle::Normal,
-                    blur,
-                    true,
-                ));
-            }
-            let mut buf = [0; 4];
-            let label: &str = ch.encode_utf8(&mut buf);
-            c.draw_str(
-                label,
-                (x, at[1] - (metric.ascent + metric.descent) * 0.5),
-                &font,
-                &letter,
-            );
-            x += font.measure_str(label, None).0;
-        }
+        c.draw_path(&path.detach(), &stroke);
     }
 
     pub fn card_shadow(&self, c: &Canvas, s: &Scene) {
@@ -285,9 +280,6 @@ impl Art {
             20.0,
             alpha(p.ink, if s.dark() { 0.10 } else { 0.07 }),
         );
-        for (i, r) in l.tabs.iter().enumerate() {
-            self.label(c, TABS[i], r.center(), 13.0, p.subdued, true, true);
-        }
         rounded(c, l.slider, l.slider.h / 2.0, rail);
         let level = (l.slider.w * sat(s.slider.position.x)).max(l.slider.h);
         rounded(
@@ -300,21 +292,32 @@ impl Art {
             blue,
         );
         rounded(c, l.switch, l.switch.h / 2.0, rail);
-        rounded(
-            c,
-            l.switch,
-            l.switch.h / 2.0,
-            alpha(blue, s.switch.position.x),
+        // Keep the tint ramp under the moving glass thumb.
+        let t = sat(s.switch.position.x);
+        let cx = l.switch.x + l.switch.w * (-0.35 + t * 1.7);
+        let ramp = l.switch.w * 0.35;
+        let colors = [1.0, 0.96, 0.53, 0.035, 0.0].map(|v| Color4f::from(alpha(blue, v)));
+        let gradient = Gradient::new(
+            Colors::new_evenly_spaced(&colors, TileMode::Clamp, None),
+            gradient::Interpolation::default(),
         );
+        let mut tint = paint(blue);
+        tint.set_shader(gradient::shaders::linear_gradient(
+            (Point::new(cx - ramp, 0.0), Point::new(cx + ramp, 0.0)),
+            &gradient,
+            None,
+        ));
+        c.draw_round_rect(l.switch.rect(), l.switch.h * 0.5, l.switch.h * 0.5, &tint);
 
         let b = l.slide;
+        let hint = 1.0 - smooth(0.005, 0.257, s.slide.x.x / (b.w - b.h));
         draw_track(c, &s.slide, b, alpha(p.ink, 0.12), blue, |c, filled, coverage| {
             self.label(
                 c,
                 "Slide to confirm",
                 [b.center()[0] + 14.0, b.center()[1]],
                 15.0,
-                alpha(if filled { Color::WHITE } else { p.subdued }, coverage),
+                alpha(if filled { Color::WHITE } else { p.subdued }, coverage * hint),
                 true,
                 true,
             );
@@ -327,14 +330,33 @@ impl Art {
         }
     }
 
-    pub fn tabs_front(&self, c: &Canvas, s: &Scene) {
-        let color = if s.dark() {
-            Color::WHITE
-        } else {
-            rgb(0x172437)
-        };
-        for (i, r) in s.layout.tabs.iter().enumerate() {
-            self.label(c, TABS[i], r.center(), 13.0, color, true, true);
+    // Keep glyphs on the foreground layer. Refracting a second set of
+    // labels underneath the moving lens creates double edges.
+    fn tab_labels(&self, c: &Canvas, s: &Scene, pose: &Pose) {
+        let tabs = s.layout.tabs;
+        let p = Palette::new(s.dark());
+        let moving = s.tabs.moving(&tabs);
+        let bounds = if moving { pose.tabs.bounds } else { tabs[s.tabs.selected] };
+        let base = if moving { 1.0 - smooth(0.0, 0.50, pose.tabs.press) } else { 1.0 };
+        let fill = if s.dark() { rgb(0x414b5b) } else { Color::WHITE };
+        rounded(c, bounds, bounds.h * 0.5, alpha(fill, base));
+        for (i, rect) in tabs.iter().enumerate() {
+            let ink = if moving {
+                let distance = (rect.center()[0] - pose.tabs.origin[0]).abs() / rect.w;
+                let t = 1.0 - smooth(0.18, 0.75, distance);
+                let shade = |a: u8, b: u8| mix(a as f32, b as f32, t) as u8;
+                let (a, b) = if s.dark() {
+                    (rgb(0xb1c2da), Color::WHITE)
+                } else {
+                    (p.subdued, p.ink)
+                };
+                Color::from_rgb(shade(a.r(), b.r()), shade(a.g(), b.g()), shade(a.b(), b.b()))
+            } else if i == s.tabs.selected {
+                p.ink
+            } else {
+                p.subdued
+            };
+            self.label(c, TABS[i], rect.center(), 13.0, ink, true, true);
         }
     }
 
@@ -409,7 +431,7 @@ impl Art {
         caption(l.specimen.x, 143.0, "OPTICAL SAMPLE");
 
         for (i, lens) in pose.buttons.iter().enumerate() {
-            let ink = if i == 1 { rgb(0x092f3c) } else { p.ink };
+            let ink = if i == 1 { rgb(0xe8ffff) } else { p.ink };
             self.label(
                 c,
                 if i == 0 { "Clear" } else { "Tint" },
@@ -423,17 +445,10 @@ impl Art {
         let a = pose.action;
         let at = s.action.label_center(a, l.action);
         self.action_label(c, s.action.label(), at, s.action.label_age(), p.ink);
-        if s.action.state == Stage::Pending {
-            spinner(c, pose.action_icon, s.action.timer, 1.0, p.ink);
-        } else {
-            mark(
-                c,
-                pose.action_icon,
-                (s.action.state == Stage::Success) as u8 as f32,
-                p.ink,
-                1.0,
-                1.0,
-            );
+        match s.action.state {
+            Stage::Idle => mark(c, pose.action_icon, 0.0, p.ink, 1.0, 1.0),
+            Stage::Pending => spinner(c, pose.action_icon, s.action.timer, 1.0, p.ink),
+            Stage::Success => Self::check(c, pose.action_icon, s.action.timer, p.ink),
         }
         caption(
             27.0,
@@ -469,28 +484,7 @@ impl Art {
             true,
             false,
         );
-        if !s.tabs.moving(&l.tabs) {
-            let selected = l.tabs[s.tabs.selected];
-            rounded(
-                c,
-                selected,
-                selected.h * 0.5,
-                if s.dark() {
-                    rgb(0x414b5b)
-                } else {
-                    Color::WHITE
-                },
-            );
-            self.label(
-                c,
-                TABS[s.tabs.selected],
-                selected.center(),
-                13.0,
-                p.ink,
-                true,
-                true,
-            );
-        }
+        self.tab_labels(c, s, pose);
         self.label(
             c,
             "Slider",
@@ -552,7 +546,11 @@ impl Art {
             morph,
             mark_ink,
             1.0,
-            1.0 - sat(s.slide.spinner.x),
+            if s.slide.state == Stage::Pending {
+                1.0 - smooth(0.0, 0.087, s.slide.timer)
+            } else {
+                1.0 - sat(s.slide.spinner.x)
+            },
         );
         if s.slide.spinner.x > 0.01 {
             spinner(c, center, s.slide.timer, sat(s.slide.spinner.x), mark_ink);
@@ -568,7 +566,7 @@ impl Art {
                 text,
                 [l.slide.x + 14.0, l.slide.center()[1]],
                 14.0,
-                p.ink,
+                alpha(p.ink, smooth(0.2, 0.82, s.slide.collapse.x)),
                 true,
                 false,
             );

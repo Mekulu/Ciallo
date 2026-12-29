@@ -12,6 +12,46 @@ pub(super) struct Choice<'a> {
     pub marked: bool,
 }
 
+/// A bounded list viewport shared by the subscription and inbox account pickers.
+#[derive(Default)]
+pub(super) struct MenuWindow {
+    first: usize,
+    visible: usize,
+}
+
+impl MenuWindow {
+    pub fn show(&mut self, count: usize, capacity: usize, cursor: &mut usize) -> std::ops::Range<usize> {
+        self.visible = capacity.max(1).min(count);
+        *cursor = (*cursor).min(count.saturating_sub(1));
+        self.first = self.first.min(*cursor).min(count - self.visible)
+            .max((*cursor + 1).saturating_sub(self.visible.max(1)));
+        self.first..self.first + self.visible
+    }
+
+    pub fn scroll(&mut self, count: usize, delta: f32, cursor: &mut usize) {
+        if self.visible == 0 || self.visible >= count { return; }
+        let rows = delta.abs().ceil() as usize;
+        self.first = if delta > 0.0 { self.first.saturating_sub(rows) }
+            else { self.first.saturating_add(rows).min(count - self.visible) };
+        *cursor = (*cursor).clamp(self.first, self.first + self.visible - 1);
+    }
+}
+
+#[test]
+fn long_account_menus_follow_wheel_keyboard_and_resize() {
+    let mut menu = MenuWindow::default();
+    let mut cursor = 0;
+    assert_eq!(menu.show(50, 6, &mut cursor), 0..6);
+    menu.scroll(50, -3.0, &mut cursor);
+    assert_eq!(menu.show(50, 6, &mut cursor), 3..9);
+    cursor = 49;
+    assert_eq!(menu.show(50, 6, &mut cursor), 44..50);
+    assert_eq!(menu.show(50, 4, &mut cursor), 46..50);
+    assert_eq!(menu.show(3, 8, &mut cursor), 0..3);
+    assert_eq!(cursor, 2);
+    assert!(menu.show(0, 8, &mut cursor).is_empty());
+}
+
 pub(super) fn tick(progress: &mut f32, open: bool, dt: f32, reduced: bool) -> bool {
     let old = *progress;
     *progress = if reduced {
@@ -57,8 +97,8 @@ impl SettingsPanel {
         } else {
             (anchor.bottom + 7.0).min(self.viewport_rect.bottom - height).max(self.viewport_rect.top + 2.0)
         };
-        let ease = 1.0 - (1.0 - p).powi(3);
-        let pop = (p * std::f32::consts::PI * 2.0).sin() * (1.0 - p);
+        let ease = crate::controls::motion::smooth(0.0, 0.88, p);
+        let pop = (p * std::f32::consts::PI * 2.0).sin() * (1.0 - p) * 0.83;
         let h = 14.0 + (height - 14.0) * ease;
         let width = anchor.width() * (0.90 + 0.10 * ease + pop * 0.045);
         let rect_top = if flip_up {
@@ -75,7 +115,7 @@ impl SettingsPanel {
         anchor: Rect, p: f32, open: bool, cursor: Option<usize>, items: impl ExactSizeIterator<Item = Choice<'a>>,
     ) {
         if p <= 0.0 || items.len() == 0 { return; }
-        let n = items.len() as f32;
+        let count = items.len();
         let (rect, row_h, radius) = self.select_geometry(anchor, p, items.len());
         let width = rect.width();
         let ctx = UiCtx::current();
@@ -105,7 +145,9 @@ impl SettingsPanel {
         }
         crate::control_widgets::draw_liquid_popover(canvas, rect, radius, p, self.liquid.is_reduced(), |canvas| {
             for (i, Choice { label, note, action, selected, marked }) in items.enumerate() {
-                let arrival = ((p - 0.09 - 0.26 * i as f32 / n) / 0.60).clamp(0.0,1.0);
+                let row_from_end = if rect.center_y() < anchor.center_y() { i } else { count - 1 - i };
+                let incoming = crate::controls::motion::smooth(0.06, 0.98, p);
+                let arrival = crate::assets::liquid_motion::menu_ink(incoming, row_from_end, count, true);
                 if arrival <= 0.0 { continue; }
                 let hot = cursor.map_or_else(|| self.hovered.as_ref() == Some(&action), |idx| i == idx);
                 let row = Rect::from_xywh(rect.left + 6.0, rect.top + 6.0 + row_h * i as f32,
@@ -113,7 +155,8 @@ impl SettingsPanel {
                 if row.top >= rect.bottom { continue; }
                 let text = ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary)).emphasized(selected);
                 let secondary = ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
-                let cy = row.center_y() - (1.0 - arrival) * 4.0;
+                let dy = if rect.center_y() < anchor.center_y() { 4.0 } else { -4.0 };
+                let cy = row.center_y() + (1.0 - arrival) * dy;
                 if hot || selected {
                     let role = if self.pressed.as_ref() == Some(&action) || selected {SurfaceRole::ActivePill} else {SurfaceRole::HoverSurface};
                     theme::draw_surface(canvas, row.with_inset((0.0,0.5)), 12.0, role);

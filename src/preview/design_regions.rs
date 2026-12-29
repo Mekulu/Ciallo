@@ -105,6 +105,10 @@ fn timer_plugins_share_state_across_the_workspace_and_side_island() -> io::Resul
     app.store.cfg.tasklet_capsule.set_mode(crate::config::POMODORO_WIDGET, "pin");
     app.store.cfg.tasklet_capsule.set_mode(crate::config::COUNTDOWN_WIDGET, "pin");
     app.store.cfg.tasklet_enabled = true;
+    // This fixture measures the two pinned timers by themselves. An active
+    // desktop turn from the developer's session would reserve the agent lane
+    // and hide pins on a narrow taskbar, even with a private app profile.
+    app.quota.usage = Default::default();
     for (label, room) in [("taskbar-full.png", 450.0), ("taskbar-compact.png", 200.0)] {
         app.tasklet.set_placement(TaskbarPlacement {
             canvas_pos: (0, 0), canvas_size: (460, 60), logical_w: 460.0, logical_h: 60.0,

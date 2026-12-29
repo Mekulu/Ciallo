@@ -457,6 +457,17 @@ pub fn draw_icon_braces(canvas: &Canvas, cx: f32, cy: f32, size: f32, color: Col
     }
 }
 
+/// Shown in the same slot as a pet portrait when no sprite is available.
+pub(crate) fn draw_pet_paw(canvas: &Canvas, cx: f32, cy: f32, ink: Color) {
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true).set_color(ink);
+    for (dx, dy) in [(-9.0, -2.5), (-3.4, -7.0), (3.4, -7.0), (9.0, -2.5)] {
+        canvas.draw_oval(Rect::from_xywh(cx + dx - 2.4, cy + dy - 3.1, 4.8, 6.2), &paint);
+    }
+    canvas.draw_circle((cx, cy + 3.0), 5.6, &paint);
+    for x in [cx - 4.0, cx + 4.0] { canvas.draw_circle((x, cy + 5.6), 4.0, &paint); }
+}
+
 /// 居中大线框文件夹图标（对齐文件暂存空状态）
 pub fn draw_icon_folder_outline(canvas: &Canvas, cx: f32, cy: f32, size: f32, color: Color) {
     let mut p = Paint::default();
@@ -489,26 +500,48 @@ pub fn draw_icon_folder_outline(canvas: &Canvas, cx: f32, cy: f32, size: f32, co
     canvas.draw_path(&pb.detach(), &p);
 }
 
-/// 刷新环形箭头图标
+/// 顺时针刷新。圆弧沿右上方的切线接到箭尖，箭翼、开口与线宽随图标等比缩放。
 pub fn draw_icon_refresh(canvas: &Canvas, cx: f32, cy: f32, size: f32, color: Color) {
+    if size <= 0.0 { return; }
     let mut p = Paint::default();
     p.set_anti_alias(true);
     p.set_style(Style::Stroke);
-    p.set_stroke_width(1.6);
+    p.set_stroke_width(size * 0.108);
     p.set_stroke_cap(Cap::Round);
     p.set_stroke_join(Join::Round);
     p.set_color(color);
 
-    let r = size * 0.38;
+    let r = size * 0.37;
     let oval = Rect::from_xywh(cx - r, cy - r, r * 2.0, r * 2.0);
+    let diagonal = r * std::f32::consts::FRAC_1_SQRT_2;
+    let extension = size * 0.125;
+    let (ax, ay) = (cx + diagonal + extension, cy - diagonal + extension);
+    let wing = size * 0.245;
     let mut pb = PathBuilder::new();
-    pb.add_arc(oval, -45.0, 295.0);
+    pb.add_arc(oval, 15.0, 300.0);
+    pb.line_to((ax, ay));
+    pb.move_to((ax - wing, ay));
+    pb.line_to((ax, ay));
+    pb.line_to((ax, ay - wing));
     canvas.draw_path(&pb.detach(), &p);
+}
 
-    let ax = cx + r * 0.72;
-    let ay = cy - r * 0.72;
-    canvas.draw_line((ax - 3.2, ay - 0.5), (ax + 0.6, ay + 0.4), &p);
-    canvas.draw_line((ax + 0.6, ay - 3.5), (ax + 0.6, ay + 0.4), &p);
+#[test]
+fn refresh_icon_keeps_the_arrowhead_inside_and_the_opening_clear() {
+    for size in [12.0, 13.5, 14.0, 15.0, 20.0] {
+        let mut raster = skia_safe::surfaces::raster_n32_premul((96, 96)).unwrap();
+        raster.canvas().clear(Color::TRANSPARENT).scale((4.0, 4.0));
+        draw_icon_refresh(raster.canvas(), 12.0, 12.0, size, Color::WHITE);
+        let pixels = raster.peek_pixels().unwrap();
+        let r = (size * 2.0) as i32;
+        let ink = |x, y| pixels.get_color((x, y)).a();
+        for x in 48 - r..48 + r {
+            assert_eq!(ink(x, 47 - r), 0, "{size} DIP arrowhead protrudes");
+        }
+        let wing = 48 + (size * 4.0 * 0.38) as i32;
+        assert!(ink(wing, 48 - r / 2) > 128, "{size} DIP arrowhead missing");
+        assert_eq!(ink(wing, 48), 0, "{size} DIP arc touches its arrowhead");
+    }
 }
 
 /// 垃圾桶清空图标

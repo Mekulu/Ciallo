@@ -12,11 +12,6 @@ pub fn forward(client: Client, port: u16, name: Option<&str>) {
         let _ = output.write_all(answer.as_bytes());
         let _ = output.flush();
     }
-    let write_agy_allow = || {
-        let mut output = io::stdout().lock();
-        let _ = output.write_all(br#"{"decision":"allow"}"#);
-        let _ = output.flush();
-    };
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut body = Vec::new();
@@ -24,29 +19,26 @@ pub fn forward(client: Client, port: u16, name: Option<&str>) {
             let _ = sender.send(body);
         }
     });
-    let Ok(body) = receiver.recv_timeout(Duration::from_secs(2)) else {
-        if agy_pre_tool { write_agy_allow(); }
-        return;
-    };
-    let Ok(mut event) = serde_json::from_slice::<Value>(&body) else {
-        if agy_pre_tool { write_agy_allow(); }
-        return;
-    };
-    let Some(fields) = event.as_object_mut() else {
-        if agy_pre_tool { write_agy_allow(); }
-        return;
-    };
+    let mut event = receiver.recv_timeout(Duration::from_secs(2)).ok()
+        .and_then(|body| serde_json::from_slice::<Value>(&body).ok()).unwrap_or(Value::Null);
+    if agy_pre_tool {
+        // PreToolUse runs synchronously, before the client can show its own
+        // question. "allow" defers to normal checks. Never forward an island
+        // answer as a denial, including when connected to an older bridge.
+        if event.is_object() { event["hook_event_name"] = Value::String("PreToolUse".into()); }
+        let question = crate::antigravity::question_hook(&event);
+        let mut output = io::stdout().lock();
+        let _ = output.write_all(if question { br#"{"decision":"allow"}"# } else { b"{}" });
+        let _ = output.flush();
+        if !question { return; }
+    }
+    let Some(fields) = event.as_object_mut() else { return };
     if fields.get("hook_event_name").and_then(Value::as_str).is_none() {
         let name = if client == Client::Reasonix { fields.get("event").and_then(Value::as_str).or(name) } else { name };
         if let Some(name) = name { fields.insert("hook_event_name".into(), serde_json::json!(name)); }
     }
-    if agy_pre_tool && fields.get("toolCall").and_then(|t| t["name"].as_str()) != Some("ask_question") {
-        write_agy_allow();
-        return;
-    }
-    let is_prompt = agy_pre_tool
-        || (matches!(client, Client::Claude | Client::Codex | Client::Zcode)
-            && fields.get("hook_event_name").and_then(Value::as_str) == Some("PermissionRequest"));
+    let is_prompt = matches!(client, Client::Claude | Client::Codex | Client::Zcode)
+        && fields.get("hook_event_name").and_then(Value::as_str) == Some("PermissionRequest");
     let mut chain = jump_native::chain_of_pid(std::process::id());
     if !chain.is_empty() {
         chain.remove(0);
@@ -55,14 +47,10 @@ pub fn forward(client: Client, port: u16, name: Option<&str>) {
     if client == Client::Agy && !agy_pre_tool {
         crate::antigravity::complete_hook_from_transcript(&mut event);
     }
-    match send(client, port, &event, is_prompt) {
-        Ok(Some(body)) => {
-            let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(body.as_bytes());
-            let _ = stdout.flush();
-        }
-        _ if agy_pre_tool => write_agy_allow(),
-        _ => {}
+    if let Ok(Some(body)) = send(client, port, &event, is_prompt) {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(body.as_bytes());
+        let _ = stdout.flush();
     }
 }
 
@@ -78,6 +66,9 @@ fn send(client: Client, port: u16, event: &Value, is_prompt: bool) -> io::Result
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(), body
     )?;
+    if client == Client::Agy && !is_prompt && crate::antigravity::question_hook(event) {
+        return Ok(None);
+    }
     let mut reply = BufReader::new(stream);
     let mut header = String::new();
     reply.read_line(&mut header)?;
@@ -411,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_pre_tool_ask_question_replies_directly_via_hook() {
+    fn antigravity_pre_tool_keeps_the_native_question_and_clears_only_its_own_notice() {
         let hub = AgentHub::new(0);
         hub.set_approval_visible(true);
         let server = local_server::start(0, hub.clone(), DownloadStore::new(), HardwareSensors::start(None));
@@ -428,21 +419,98 @@ mod tests {
                 }
             }
         });
-        let worker = std::thread::spawn(move || send(Client::Agy, port, &prompt, true));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while hub.pending_id().is_none() {
-            assert!(Instant::now() < deadline, "agy ask_question hook did not arrive");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // An older installed forwarder can still wait for a JSON decision. It
+        // must get it before the user has even seen, let alone answered, the UI.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(send(Client::Agy, port, &prompt, true)).ok());
+        let reply = rx.recv_timeout(Duration::from_secs(3))
+            .expect("PreToolUse held the native question open").unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), json!({"decision":"allow"}));
         let ask = hub.summary().top_ask.unwrap();
-        assert!(ask.question && ask.direct && !ask.can_decide);
-        assert_eq!(ask.questions.len(), 1);
-        let mut ans = crate::agent_hub::Answer::default();
-        ans.selected.insert(0);
-        assert!(hub.submit_questions(ask.ask_id, &[ans]));
-        let reply_str = worker.join().unwrap().unwrap().unwrap();
-        let reply: Value = serde_json::from_str(&reply_str).unwrap();
-        assert_eq!(reply["decision"], "deny");
-        assert!(reply["reason"].as_str().unwrap().contains("很好"));
+        assert!(ask.question && !ask.direct && !ask.can_decide);
+        assert_eq!(ask.project, "Ciallo");
+        assert_eq!(ask.questions[0].options[0].0, "很好");
+        assert!(!hub.resolve_ask(ask.ask_id, "deny"));
+        assert!(!hub.skip_questions(ask.ask_id));
+        let post = |id: &str, name: &str| {
+            send(Client::Agy, port, &json!({"conversationId":"agy-hook-q1",
+                "hookEventName":"PostToolUse","toolCall":{"id":id,"name":name}}), false).unwrap();
+        };
+        post("other", "run_command");
+        assert_eq!(hub.pending_id(), Some(ask.ask_id));
+        assert_eq!(hub.summary().waiting_count, 1);
+        assert_eq!(hub.summary().running_count, 0);
+        post("call-q1", "ask_question");
+        assert!(hub.pending_id().is_none());
+        assert_eq!(hub.summary().waiting_count, 0);
+    }
+
+    #[test]
+    fn antigravity_completed_question_is_not_replayed_by_a_late_transcript() {
+        let hub = AgentHub::new(0);
+        hub.set_approval_visible(true);
+        let at = crate::agent_hub::now_ms();
+        let call = json!({"id":"q","name":"ask_question","args":{"question":"确认？"}});
+        for event in ["PreToolUse", "PostToolUse"] {
+            hub.ingest_hook("agy", &json!({"conversationId":"agy-late","hookEventName":event,"toolCall":call}), None);
+        }
+        let mut ledger = crate::token_usage::Ledger::default();
+        let path = std::path::Path::new("brain/agy-late/.system_generated/logs/transcript.jsonl");
+        ledger.start(at - 1000, "2026-12-26");
+        ledger.line("agy", path, &json!({"type":"PLANNER_RESPONSE","time":at,"tool_calls":[call]}).to_string());
+        let list = ledger.desktop_questions(at);
+        assert_eq!(list.len(), 1);
+        hub.observe_questions(&list);
+        assert!(hub.pending_id().is_none());
+    }
+
+    #[test]
+    fn antigravity_cancelled_turn_rejects_only_stale_transcript_questions() {
+        for reason in ["USER_CANCELLED", "ERROR", "SUCCESS"] {
+            let hub = AgentHub::new(0);
+            hub.set_approval_visible(true);
+            let at = crate::agent_hub::now_ms();
+            let call = json!({"id":"q","name":"ask_question","args":{"question":"继续吗？"}});
+            hub.ingest_hook("agy", &json!({"conversationId":"cancelled","hookEventName":"PreToolUse","toolCall":call}), None);
+            assert!(hub.pending_id().is_some());
+            hub.ingest_hook("agy", &json!({"conversationId":"cancelled","hookEventName":"Stop","terminationReason":reason}), None);
+            assert!(hub.pending_id().is_none());
+            let mut ledger = crate::token_usage::Ledger::default();
+            ledger.start(at - 1000, "2026-12-26");
+            let path = std::path::Path::new("brain/cancelled/.system_generated/logs/transcript.jsonl");
+            ledger.line("agy", path, &json!({"type":"PLANNER_RESPONSE","time":at,"tool_calls":[call]}).to_string());
+            let mut list = ledger.desktop_questions(at);
+            assert_eq!(list.len(), 1);
+            hub.observe_questions(&list);
+            assert!(hub.pending_id().is_none(), "{reason} replayed the cancelled question");
+            list[0].at = crate::agent_hub::now_ms() + 1000;
+            hub.observe_questions(&list);
+            assert!(hub.pending_id().is_some(), "allow a later question in the same conversation");
+        }
+    }
+
+    #[test]
+    fn antigravity_question_aliases_are_not_approvals_and_hidden_asks_do_not_wait() {
+        let hub = AgentHub::new(0);
+        let server = local_server::start(0, hub.clone(), DownloadStore::new(), HardwareSensors::start(None));
+        let pre = |name: &str| {
+            let event = json!({"conversationId":"agy-alias","hookEventName":"PreToolUse",
+                "toolCall":{"id":"q","name":name,"args":{"question":"如何继续？"}}});
+            send(Client::Agy, server.port, &event, true).unwrap()
+                .map(|s| serde_json::from_str::<Value>(&s).unwrap())
+        };
+        assert_eq!(pre("ask_question"), Some(json!({"decision":"allow"})));
+        assert!(hub.summary().top_ask.is_none());
+        assert_eq!(hub.summary().waiting_count, 0);
+        hub.set_approval_visible(true);
+        for name in ["ask", "question"] {
+            assert_eq!(pre(name), Some(json!({"decision":"allow"})));
+            let ask = hub.summary().top_ask.unwrap();
+            assert!(ask.question && !ask.direct && !ask.can_decide);
+            assert_eq!(ask.questions[0].text, "如何继续？");
+            assert!(hub.resolve_ask(ask.ask_id, "dismiss"));
+        }
+        assert_eq!(pre("run_command"), None);
+        assert!(hub.summary().top_ask.is_none());
     }
 }

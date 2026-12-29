@@ -35,6 +35,12 @@ struct PrevQuotaWindow {
     low_tier: u8, // 0=normal, 1=low (<=threshold), 2=critical (<=5% or exhausted)
 }
 
+struct QuotaForeground {
+    epoch: u64,
+    matched_window: Option<isize>,
+    since: Instant,
+}
+
 /// 真实事件源接入桥接器：
 /// - 蓝牙外设连接 / 开始充电 / 停止充电（严格首帧基线，不回放旧状态）
 /// - 系统电源接通 / 断开与严重低电量（≤5% 提醒，≤1% 升级，不弹大卡）
@@ -56,7 +62,7 @@ pub struct ActivitySourcesBridge {
     timers: [TimerActivity; 2],
     transfers: transfers::Transfers,
     prev_quota_windows: HashMap<String, PrevQuotaWindow>,
-    quota_reset_fg: HashMap<String, (u64, Option<isize>, Instant)>,
+    quota_foreground: HashMap<String, QuotaForeground>,
 }
 
 #[derive(Default)]
@@ -98,7 +104,7 @@ impl ActivitySourcesBridge {
             timers: Default::default(),
             transfers: Default::default(),
             prev_quota_windows: HashMap::new(),
-            quota_reset_fg: HashMap::new(),
+            quota_foreground: HashMap::new(),
         }
     }
 
@@ -297,7 +303,7 @@ impl ActivitySourcesBridge {
     }
 
     pub fn sync_timer(&mut self, live: &LiveSources, engine: &mut ActivityEngine, cfg: &AppConfig,
-        dt: f32, viewing_id: Option<&str>, visible_pin: Option<bool>) {
+        dt: f32, viewing_id: Option<&str>, visible_pins: [bool; 2]) {
         // Give each finished run its own banner, even when both clocks reach zero together.
         let mut reminder_available = !engine.active_banner.as_ref().is_some_and(|banner|
             matches!(banner.id.as_str(), COUNTDOWN_DONE_ID | POMODORO_DONE_ID));
@@ -336,7 +342,7 @@ impl ActivitySourcesBridge {
             let viewing = viewing_id == Some(id);
             let result_dt = if state.result.remaining.is_none() { 0.0 } else { dt };
             let expired = timer.finished && !state.result.keep(result_dt, viewing);
-            if expired || (!viewing && visible_pin == Some(pomodoro)) {
+            if expired || (!viewing && visible_pins[usize::from(pomodoro)]) {
                 if engine.get(id).is_some() { engine.remove(id); }
                 continue;
             }
@@ -770,7 +776,7 @@ impl ActivitySourcesBridge {
         let plugin_on = cfg.plugins.get("codex-quota").is_some_and(|plugin| plugin.on);
         if !plugin_on {
             self.prev_quota_windows.clear();
-            self.quota_reset_fg.clear();
+            self.quota_foreground.clear();
             let stale: Vec<_> = engine.items.iter()
                 .filter(|item| matches!(item.kind, ActivityKind::QuotaLow | ActivityKind::QuotaReset))
                 .map(|item| item.id.clone()).collect();
@@ -784,14 +790,13 @@ impl ActivitySourcesBridge {
             for id in stale { engine.remove_ended(&id); }
         }
         if !cfg.quota_reset_notify {
-            self.quota_reset_fg.clear();
             let stale: Vec<_> = engine.items.iter()
                 .filter(|item| item.kind == ActivityKind::QuotaReset)
                 .map(|item| item.id.clone()).collect();
             for id in stale { engine.remove_ended(&id); }
         }
         if quota.agents.is_empty() {
-            self.reconcile_quota_reset_foreground(engine, Instant::now(), |agent| hub.foreground_for_agent(agent));
+            self.reconcile_quota_foreground(quota, engine, Instant::now(), |agent| hub.foreground_for_agent(agent));
             return;
         }
 
@@ -892,10 +897,9 @@ impl ActivitySourcesBridge {
                     let (tier, rem, _, reset_text, _) = &low_candidates[0];
                     let labels: Vec<&str> = low_candidates.iter().map(|c| c.2.as_str()).collect();
                     let window_summary = join_quota_labels(&labels);
-                    let pct = (*rem * 100.0).round() as u32;
-                    let exhausted = pct == 0;
+                    let exhausted = *rem <= 0.0;
                     let severe = *tier >= 2;
-                    let summary = if exhausted { "已用尽".into() } else { format!("{pct}%") };
+                    let summary = if exhausted { "已用尽".into() } else { crate::quota_data::remaining_percent(*rem) };
                     let status_word = if exhausted { "额度已用尽" } else if severe { "额度即将用尽" } else { "额度过低" };
                     let details = if !reset_text.is_empty() && reset_text != "等待读取最新额度" {
                         format!("{window_summary} · {reset_text}")
@@ -971,39 +975,42 @@ impl ActivitySourcesBridge {
         }).map(|item| item.id.clone()).collect();
         for id in stale { engine.remove_ended(&id); }
 
-        // 复用 AgentHub 前台窗口监听：用户切回或停留在对应 Agent 应用窗口后自动消除重置通知
-        self.reconcile_quota_reset_foreground(engine, Instant::now(), |agent| hub.foreground_for_agent(agent));
+        self.reconcile_quota_foreground(quota, engine, Instant::now(), |agent| hub.foreground_for_agent(agent));
     }
 
-    fn reconcile_quota_reset_foreground(
+    fn reconcile_quota_foreground(
         &mut self,
+        quota: &QuotaStore,
         engine: &mut ActivityEngine,
         now: Instant,
         mut fg_for_agent: impl FnMut(&str) -> Option<(isize, bool)>,
     ) {
-        let resets: Vec<(String, u64, String)> = engine.items.iter().filter_map(|item| {
-            if item.kind != ActivityKind::QuotaReset { return None; }
-            let NoticePayload::Quota(q) = &item.payload else { return None; };
-            Some((item.id.clone(), item.epoch, q.agent_id.clone()))
-        }).collect();
-        let live: HashSet<&str> = resets.iter().map(|(id, _, _)| id.as_str()).collect();
-        self.quota_reset_fg.retain(|id, _| live.contains(id.as_str()));
-
-        for (id, epoch, agent_id) in resets {
-            let fg = fg_for_agent(&agent_id);
-            let fg_hwnd = fg.map(|(h, _)| h);
-            let matched = fg.is_some_and(|(_, m)| m);
-            let entry = self.quota_reset_fg.entry(id.clone()).or_insert((epoch, fg_hwnd, now));
-            if entry.0 != epoch {
-                *entry = (epoch, fg_hwnd, now);
+        self.quota_foreground.retain(|id, state| engine.get(id).is_some_and(|item| item.epoch == state.epoch));
+        let mut read = Vec::new();
+        for item in &engine.items {
+            if !matches!(item.kind, ActivityKind::QuotaLow | ActivityKind::QuotaReset) { continue; }
+            let NoticePayload::Quota(q) = &item.payload else { continue; };
+            // 进程只能确认应用。多账号时只自动处理当前账号，其他账号仍须逐条查看。
+            let foreground = quota_foreground_account(quota, q).then(|| fg_for_agent(&q.agent_id)).flatten();
+            let Some((handle, matched)) = foreground else {
+                self.quota_foreground.remove(&item.id);
+                continue;
+            };
+            let matched_window = matched.then_some(handle);
+            // 每个新轮次的第一次有效采样只建立基线，已在应用中则留 5 秒阅读。
+            let Some(state) = self.quota_foreground.get_mut(&item.id) else {
+                self.quota_foreground.insert(item.id.clone(), QuotaForeground { epoch: item.epoch, matched_window, since: now });
+                continue;
+            };
+            if matched && (state.matched_window != matched_window || now.saturating_duration_since(state.since).as_secs() >= 5) {
+                read.push(item.id.clone());
             }
-            let switched_to_agent = matched && entry.1 != fg_hwnd;
-            let stayed_in_agent_due = matched && entry.1 == fg_hwnd
-                && now.saturating_duration_since(entry.2).as_secs() >= 5;
-            if switched_to_agent || stayed_in_agent_due {
-                self.quota_reset_fg.remove(&id);
-                engine.remove_ended(&id);
-            }
+            // 离开后即使回到同一 HWND，也算一次新的进入。
+            state.matched_window = matched_window;
+        }
+        for id in read {
+            self.quota_foreground.remove(&id);
+            engine.remove_ended(&id);
         }
     }
 }
@@ -1057,6 +1064,15 @@ fn device_low_tier(pct: u32, charging: Option<bool>, previous: u8) -> u8 {
         (11..=20, _) => 1,
         _ => 0,
     }
+}
+
+fn quota_foreground_account(quota: &QuotaStore, notice: &QuotaNotice) -> bool {
+    let Some(key) = notice.account_key.strip_prefix(notice.agent_id.as_str()) else { return false; };
+    if key == ":local" { return true; }
+    let Some(id) = key.strip_prefix(":tracked:") else { return false; };
+    let Some(agent) = quota.agents.iter().find(|a| a.id == notice.agent_id) else { return false; };
+    let [account] = agent.accounts.as_slice() else { return false; };
+    !account.current && account.switch_id.as_deref().unwrap_or(&account.id) == id
 }
 
 fn quota_low_tier(remaining: f32, threshold: f32, previous: u8) -> u8 {
@@ -1158,15 +1174,15 @@ mod tests {
         let mut engine = ActivityEngine::new();
         let mut bridge = ActivitySourcesBridge::new();
         live.start_countdown(60, "倒计时");
-        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, None);
+        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, [false; 2]);
         let epoch = engine.get("activity:timer").unwrap().epoch;
         live.extend_countdown(live.timer_for(false).unwrap().run, 60);
-        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, None);
+        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, [false; 2]);
         let seat = engine.get("activity:timer").unwrap();
         assert_eq!(seat.epoch, epoch);
         assert_eq!(seat.summary, "02:00");
         live.advance_timers(120.0);
-        bridge.sync_timer(&live, &mut engine, &cfg, 120.0, None, None);
+        bridge.sync_timer(&live, &mut engine, &cfg, 120.0, None, [false; 2]);
         assert_eq!(engine.get(COUNTDOWN_DONE_ID).unwrap().summary, "已计时 2 分钟");
     }
 
@@ -1183,14 +1199,14 @@ mod tests {
             let mut bridge = ActivitySourcesBridge::new();
             live.start_pomodoro(1);
             live.start_countdown(60 + gap as u32, "茶");
-            bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, Some(true));
+            bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, [false, true]);
             assert!(engine.get("activity:pomodoro").is_none());
             assert!(engine.get("activity:timer").is_some());
             let mut shown = Vec::new();
             let mut previous = None;
             for elapsed in std::iter::once(60.0).chain(std::iter::repeat_n(0.5, 32)) {
                 live.advance_timers(elapsed);
-                bridge.sync_timer(&live, &mut engine, &cfg, elapsed, None, Some(true));
+                bridge.sync_timer(&live, &mut engine, &cfg, elapsed, None, [false, true]);
                 engine.tick(elapsed, false, false, false, false);
                 let current = engine.active_banner.as_ref().map(|b| (b.id.clone(), b.epoch));
                 if current != previous {
@@ -1213,22 +1229,22 @@ mod tests {
         let mut bridge = ActivitySourcesBridge::new();
         live.start_countdown(60, "阅读");
         live.start_pomodoro(1);
-        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, None);
+        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, [false; 2]);
         assert!(engine.items.is_empty());
         for id in ["pomodoro", "countdown"] { cfg.plugins.get_mut(id).unwrap().on = true; }
-        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, None);
+        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, None, [false; 2]);
         let run = engine.get("activity:timer").unwrap().epoch;
         assert!(engine.set_hidden("activity:timer", run, true));
         live.advance_timers(60.0);
-        bridge.sync_timer(&live, &mut engine, &cfg, 60.0, Some("activity:timer"), None);
+        bridge.sync_timer(&live, &mut engine, &cfg, 60.0, Some("activity:timer"), [false; 2]);
         let result = engine.get("activity:timer").unwrap();
         assert_eq!((result.epoch, result.run_phase, result.hidden_manual), (run, Some(RunPhase::Complete), false));
         engine.tick(0.0, false, false, false, false);
-        bridge.sync_timer(&live, &mut engine, &cfg, 7.0, Some("activity:timer"), None);
+        bridge.sync_timer(&live, &mut engine, &cfg, 7.0, Some("activity:timer"), [false; 2]);
         assert!(engine.get("activity:pomodoro").is_none());
         assert!(engine.get("activity:timer").is_some());
         cfg.plugins.get_mut("countdown").unwrap().on = false;
-        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, Some("activity:timer"), None);
+        bridge.sync_timer(&live, &mut engine, &cfg, 0.0, Some("activity:timer"), [false; 2]);
         assert!(engine.get("activity:timer").is_none());
         assert!(engine.get(COUNTDOWN_DONE_ID).is_none());
         assert!(engine.active_banner.is_none());
@@ -1699,6 +1715,15 @@ mod tests {
         assert_eq!(crit.accent, ActivityTone::Error.marker());
         assert_eq!(crit.summary, "4%");
 
+        for (value, expected) in [(0.004, "<1%"), (0.0, "已用尽")] {
+            let near_zero = quota_sample("agy", "Antigravity", vec![
+                quota_win(Some("Gemini Models"), "5 小时", Some(value), Some(10_000.0), "10 分钟后重置"),
+                quota_win(Some("Claude and GPT models"), "5 小时", Some(0.85), Some(28_000.0), "4 小时后重置"),
+            ]);
+            bridge.sync_quota(&near_zero, &cfg, &hub, &mut engine);
+            assert_eq!(engine.get(low_id).unwrap().summary, expected);
+        }
+
         // 3. 经过「等待重置」且另一窗口 resets_at 推进，双窗口同时重置合并为单条 QuotaReset，且清除 QuotaLow
         let q_wait = quota_sample("agy", "Antigravity", vec![
             quota_win(Some("Gemini Models"), "5 小时", None, Some(10_000.0), "等待重置"),
@@ -1739,9 +1764,81 @@ mod tests {
     }
 
     #[test]
+    fn quota_low_foreground_read_survives_polling_and_a_new_epoch_gets_its_own_grace_period() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let hub = AgentHub::new(0);
+        let mut cfg = AppConfig::default();
+        cfg.quota_low_notify = true;
+        cfg.quota_low_threshold = 20;
+        cfg.quota_reset_notify = false;
+        let sample = |p| quota_sample("codex", "Codex", vec![quota_win(None, "5 小时", Some(p), None, "")]);
+        let id = "quota:low:codex:tracked:acc-1";
+        bridge.sync_quota(&sample(0.80), &cfg, &hub, &mut engine);
+        let low = sample(0.18);
+        bridge.sync_quota(&low, &cfg, &hub, &mut engine);
+        let original = engine.get(id).unwrap().epoch;
+        let start = Instant::now();
+        let at = |s| start + std::time::Duration::from_secs(s);
+        // 缺失采样不等于用户切换应用。首次看到前台时保留通知，切出又回到同一窗口时消除。
+        bridge.reconcile_quota_foreground(&low, &mut engine, at(0), |_| None);
+        bridge.reconcile_quota_foreground(&low, &mut engine, at(1), |_| Some((10, true)));
+        assert!(engine.get(id).is_some());
+        bridge.reconcile_quota_foreground(&low, &mut engine, at(2), |_| Some((11, false)));
+        bridge.reconcile_quota_foreground(&low, &mut engine, at(3), |_| Some((10, true)));
+        assert!(engine.get(id).is_none());
+        bridge.sync_quota(&low, &cfg, &hub, &mut engine);
+        bridge.sync_quota(&sample(0.17), &cfg, &hub, &mut engine);
+        assert!(engine.get(id).is_none());
+        let critical = sample(0.04);
+        bridge.sync_quota(&critical, &cfg, &hub, &mut engine);
+        assert_ne!(engine.get(id).unwrap().epoch, original);
+        bridge.reconcile_quota_foreground(&critical, &mut engine, at(4), |_| Some((10, true)));
+        let mut newer = engine.get(id).unwrap().clone();
+        newer.epoch = engine.next_epoch_id();
+        engine.upsert(newer);
+        bridge.reconcile_quota_foreground(&critical, &mut engine, at(9), |_| Some((10, true)));
+        bridge.reconcile_quota_foreground(&critical, &mut engine, at(13), |_| Some((10, true)));
+        assert!(engine.get(id).is_some());
+        bridge.reconcile_quota_foreground(&critical, &mut engine, at(14), |_| Some((10, true)));
+        assert!(engine.get(id).is_none());
+    }
+
+    #[test]
+    fn quota_foreground_only_reads_the_matching_app_and_current_account() {
+        let mut bridge = ActivitySourcesBridge::new();
+        let mut engine = ActivityEngine::new();
+        let hub = AgentHub::new(0);
+        let mut cfg = AppConfig::default();
+        cfg.quota_low_notify = true;
+        cfg.quota_low_threshold = 20;
+        let mut quota = QuotaStore::new(None);
+        quota.seed_monitor_preview();
+        quota.agents.retain(|agent| matches!(agent.id.as_str(), "codex" | "claude"));
+        bridge.sync_quota(&quota, &cfg, &hub, &mut engine);
+        for agent in &mut quota.agents {
+            for account in &mut agent.accounts {
+                account.windows[0].remaining = Some(0.10);
+            }
+        }
+        bridge.sync_quota(&quota, &cfg, &hub, &mut engine);
+        let local = "quota:low:codex:local";
+        let tracked = "quota:low:codex:tracked:101";
+        let other = "quota:low:claude:local";
+        for id in [local, tracked, other] { assert!(engine.get(id).is_some(), "{id}"); }
+        let now = Instant::now();
+        bridge.reconcile_quota_foreground(&quota, &mut engine, now, |_| Some((10, false)));
+        bridge.reconcile_quota_foreground(&quota, &mut engine, now, |agent| Some((20, agent == "codex")));
+        assert!(engine.get(local).is_none());
+        assert!(engine.get(tracked).is_some());
+        assert!(engine.get(other).is_some());
+    }
+
+    #[test]
     fn quota_reset_dismisses_when_opening_agent_app_or_after_staying_in_app() {
         let mut bridge = ActivitySourcesBridge::new();
         let mut engine = ActivityEngine::new();
+        let quota = QuotaStore::new(None);
         let make_reset = |engine: &mut ActivityEngine| {
             let mut item = new_notice(
                 engine, "quota:reset:codex:local", ActivityKind::QuotaReset, Priority::P2, Presentation::Pending,
@@ -1763,23 +1860,23 @@ mod tests {
         // 场景 A：原本在其他窗口，切换到 Codex 后立即消除重置通知
         make_reset(&mut engine);
         let t0 = Instant::now();
-        bridge.reconcile_quota_reset_foreground(&mut engine, t0, |_| Some((100, false)));
+        bridge.reconcile_quota_foreground(&quota, &mut engine, t0, |_| Some((100, false)));
         assert!(engine.get("quota:reset:codex:local").is_some());
         // 切到无关窗口不消除
-        bridge.reconcile_quota_reset_foreground(&mut engine, t0 + std::time::Duration::from_secs(1), |_| Some((101, false)));
+        bridge.reconcile_quota_foreground(&quota, &mut engine, t0 + std::time::Duration::from_secs(1), |_| Some((101, false)));
         assert!(engine.get("quota:reset:codex:local").is_some());
         // 切到 Codex 前台立即消除
-        bridge.reconcile_quota_reset_foreground(&mut engine, t0 + std::time::Duration::from_secs(2), |_| Some((200, true)));
+        bridge.reconcile_quota_foreground(&quota, &mut engine, t0 + std::time::Duration::from_secs(2), |_| Some((200, true)));
         assert!(engine.get("quota:reset:codex:local").is_none());
 
         // 场景 B：弹出时人本来就在 Codex 窗口里，先保留 5 秒预览宽限，满 5 秒后自动消除
         make_reset(&mut engine);
         let t1 = Instant::now();
-        bridge.reconcile_quota_reset_foreground(&mut engine, t1, |_| Some((200, true)));
+        bridge.reconcile_quota_foreground(&quota, &mut engine, t1, |_| Some((200, true)));
         assert!(engine.get("quota:reset:codex:local").is_some());
-        bridge.reconcile_quota_reset_foreground(&mut engine, t1 + std::time::Duration::from_secs(4), |_| Some((200, true)));
+        bridge.reconcile_quota_foreground(&quota, &mut engine, t1 + std::time::Duration::from_secs(4), |_| Some((200, true)));
         assert!(engine.get("quota:reset:codex:local").is_some());
-        bridge.reconcile_quota_reset_foreground(&mut engine, t1 + std::time::Duration::from_secs(5), |_| Some((200, true)));
+        bridge.reconcile_quota_foreground(&quota, &mut engine, t1 + std::time::Duration::from_secs(5), |_| Some((200, true)));
         assert!(engine.get("quota:reset:codex:local").is_none());
     }
 }

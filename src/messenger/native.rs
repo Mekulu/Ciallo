@@ -392,10 +392,9 @@ pub fn monitor(stop: Arc<AtomicBool>) {
                         if attempts > 0 && requests.try_send((generation, receipts.clone())).is_ok() { attempts -= 1; }
                         h.sync_qq(receipts.into_iter().map(|(_, message)| message).collect());
                         // The shell hook records even a brief visit to QQ between polls.
-                        if foreground || was_foreground || foreground_revision != h.foreground_revision {
-                            h.clear(Some("qq"));
-                            foreground_revision = h.foreground_revision;
-                        }
+                        let brief_visit = foreground_revision != h.foreground_revision;
+                        h.observe_qq(foreground, was_foreground, brief_visit);
+                        foreground_revision = h.foreground_revision;
                         was_foreground = foreground;
                     }
                     Ok((2, _)) => {

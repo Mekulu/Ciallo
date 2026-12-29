@@ -266,7 +266,12 @@ impl LiquidFlow {
     }
 
     pub fn geometry(&self, main_rect: Rect, seat_rect: Rect) -> LiquidGeometry {
-        build_liquid_geometry(main_rect, seat_rect, self.current, self.split_contour)
+        build_liquid_geometry(main_rect, seat_rect, self.current, self.split_contour, false)
+    }
+
+    /// The Skia contour and glass surface stay on the same track through a reversal.
+    pub(crate) fn glass_geometry(&self, main_rect: Rect, seat_rect: Rect) -> LiquidGeometry {
+        build_liquid_geometry(main_rect, seat_rect, self.current, self.split_contour, true)
     }
 
     pub fn step(&mut self, dt: f32, reduced: bool) -> bool {
@@ -289,7 +294,10 @@ impl LiquidFlow {
 }
 
 pub struct LiquidGeometry {
+    pub(crate) field: Option<IslandField>,
+    /// The main capsule owns the entire contour until the neck separates.
     pub path: Path,
+    pub drop_path: Option<Path>,
     pub drop_rect: Rect,
     pub icon_alpha: f32,
     pub text_alpha: f32,
@@ -297,6 +305,18 @@ pub struct LiquidGeometry {
     pub text_blur: f32,
     pub icon_center_x: f32,
     pub content_left: f32,
+}
+
+/// The sampled outline and the optical field share two segment capsules, in DIP.
+/// Each segment stores [start, end, center_y, radius] in the outward coordinate system.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct IslandField {
+    pub origin: [f32; 2],
+    pub dir: f32,
+    pub main: [f32; 4],
+    pub side: [f32; 4],
+    /// Neck centre, union width, lobe separation and facing-light weight.
+    pub neck: [f32; 4],
 }
 
 pub fn draw_pet_neck(canvas: &Canvas, anchor: Point, tip: Point, radius: f32, amount: f32) {
@@ -358,7 +378,7 @@ fn push_curve(
 }
 
 fn build_liquid_geometry(
-    main_rect: Rect, seat_rect: Rect, pose: LiquidPose, split_contour: bool,
+    main_rect: Rect, seat_rect: Rect, pose: LiquidPose, split_contour: bool, optical: bool,
 ) -> LiquidGeometry {
     let main_cx = (main_rect.left + main_rect.right) * 0.5;
     let seat_cx = (seat_rect.left + seat_rect.right) * 0.5;
@@ -398,9 +418,9 @@ fn build_liquid_geometry(
     let drop_left = if dir > 0.0 { edge_x + near } else { edge_x - near - width };
     let drop_rect = Rect::from_xywh(drop_left, y - drop_r, width, drop_r * 2.0);
 
-    let path = if split_contour && pose.reach > 0.002 && pose.waist > -0.975 {
+    let (path, drop_path, field) = if optical || (split_contour && pose.reach > 0.002 && pose.waist > -0.975) {
         sample_liquid_contour(edge_x, main_y, dir, main_w, main_r,
-            near, near + width, dy, drop_r, seat_rect.height(), gap, pose)
+            near, near + width, dy, drop_r, seat_rect.height(), gap, pose, optical)
     } else {
         let mut contact_shape = [0.0_f32; 10];
         for i in 0..10 {
@@ -470,6 +490,7 @@ fn build_liquid_geometry(
             pb.line_to(map(back, main_r));
             push_semicircle(&mut pb, back, 0.0, main_r, false, false);
             pb.close();
+            (pb.detach(), None, None)
         } else {
             let mut shape = [0.0_f32; 10];
             for i in 0..10 {
@@ -491,6 +512,7 @@ fn build_liquid_geometry(
             pb.line_to(map(back, main_r));
             push_semicircle(&mut pb, back, 0.0, main_r, false, false);
             pb.close();
+            let main = pb.detach();
 
             pb.move_to(map(b, dy - drop_r));
             push_curve(&mut pb, b, dy - drop_r, near, drop_tip_y, &shape, false, edge_x, main_y, dir);
@@ -498,18 +520,20 @@ fn build_liquid_geometry(
             pb.line_to(map(front, dy + drop_r));
             push_semicircle(&mut pb, front, dy, drop_r, false, true);
             pb.close();
+            (main, Some(pb.detach()), None)
         }
-        pb.detach()
     };
 
     let text_alpha = if pose.charging { pose.icon_alpha }
         else { pose.text_alpha.min(smoothstep(0.74, 0.98, width / seat_rect.width())) };
     let content_left = if pose.charging && dir > 0.0 { drop_rect.right - seat_rect.width() } else { drop_rect.left };
     let bulb_icon = if dir > 0.0 { width - 1.25 * drop_r } else { 1.25 * drop_r };
-    let icon_center_x = if pose.charging { content_left + 19.0 }
+    let icon_center_x = if pose.charging { content_left + if optical { 21.0 } else { 19.0 } }
         else { content_left + lerp(19.0, bulb_icon, pose.bulb) };
     LiquidGeometry {
+        field,
         path,
+        drop_path,
         drop_rect,
         icon_alpha: pose.icon_alpha,
         text_alpha,
@@ -523,13 +547,25 @@ fn build_liquid_geometry(
 
 fn sample_liquid_contour(
     edge: f32, cy: f32, dir: f32, main_w: f32, main_r: f32,
-    near: f32, far: f32, dy: f32, drop_r: f32, seat_h: f32, gap: f32, pose: LiquidPose,
-) -> Path {
+    near: f32, far: f32, dy: f32, drop_r: f32, seat_h: f32, gap: f32, pose: LiquidPose, optical: bool,
+) -> (Path, Option<Path>, Option<IslandField>) {
     // 只混合相对的两个圆端，保留岛体的外缘与胶囊比例。
-    let strength = 16.0 * smoothstep(0.10, 0.57, pose.reach)
+    let width = if optical { 9.6 + 11.0 * smoothstep(0.0, 0.8, pose.waist) } else { 16.0 };
+    let strength = width * smoothstep(0.10, 0.57, pose.reach)
         * (1.0 - smoothstep(0.0, 0.94, -pose.waist));
     let relaxed_end = (pose.tip_ratio * seat_h).min(far.max(0.0));
-    let span = if pose.waist > 0.0 {
+    let span = if optical && pose.waist > 0.0 {
+        // Invert the smooth union at the desired neck height to keep the shoulder full.
+        let r = main_r.min(drop_r);
+        let ratio = pose.waist.min(1.0);
+        let k = strength * (1.0 - smoothstep(0.45, 0.99, ratio));
+        2.0 * (((r + 0.25 * k).powi(2) - (ratio * r).powi(2)).max(0.0).sqrt() - r)
+    } else if optical {
+        // Ease the visible air gap, accounting for the residual union of the two caps.
+        let t = (-pose.waist).clamp(0.0, 1.0);
+        let air = gap * (1.0 - (1.0 - t).powi(3) + 1.48 * t * t * (1.0 - t) * (1.0 - t));
+        if air < strength && strength > 0.0 { 0.5 * (strength + air * air / strength) } else { air }
+    } else if pose.waist > 0.0 {
         strength * 0.5 - 1.15 * main_r.min(drop_r) * pose.waist.clamp(0.0, 1.0).powf(2.25)
     } else {
         strength * 0.5 + (-pose.waist) * gap
@@ -537,8 +573,16 @@ fn sample_liquid_contour(
     let facing = smoothstep(0.39, 0.80, pose.reach);
     let side_start = lerp(near, relaxed_end + span, facing).min(far - 2.0 * drop_r);
     let main_end = lerp(relaxed_end, relaxed_end.min(side_start - span), facing);
+    let main_end = if optical { main_end.min(far) } else { main_end };
     let neck_x = (main_end + side_start) * 0.5;
     let main_start = -main_w;
+    let field = optical.then(|| IslandField {
+        origin: [edge, cy], dir,
+        main: [main_start + main_r, (main_end - main_r).max(main_start + main_r), 0.0, main_r],
+        side: [side_start + drop_r, (far - drop_r).max(side_start + drop_r), dy, drop_r],
+        neck: [neck_x, strength, smoothstep(0.20, 0.90, pose.reach),
+            (1.0 - smoothstep(0.12, 0.83, pose.waist.abs())) * smoothstep(0.40, 0.90, pose.reach)],
+    });
     let cap_distance = |x: f32, y: f32, left: f32, right: f32, r: f32| {
         (x - x.clamp(left + r, (right - r).max(left + r))).hypot(y) - r
     };
@@ -557,15 +601,26 @@ fn sample_liquid_contour(
     let start = main_start - 0.5;
     let end = main_end.max(far) + 0.5;
     let columns = ((end - start) / 0.52).ceil() as usize;
-    let mut samples = Vec::with_capacity(columns + 18);
+    let mut samples = Vec::with_capacity(columns + 18 + if optical { 56 } else { 0 });
     for i in 0..=columns {
         samples.push(lerp(start, end, i as f32 / columns as f32));
     }
     for i in -8..=8 {
         samples.push(neck_x + i as f32 * 0.13);
     }
+    if optical {
+        // Uniform x steps are too sparse near a vertical tangent.
+        for i in 1..=14 {
+            let d = (i as f32 * 0.095).powi(2);
+            for x in [main_start + d, far - d, main_end - d, side_start + d] {
+                if x > start && x < end { samples.push(x); }
+            }
+        }
+    }
     samples.sort_by(f32::total_cmp);
 
+    // Sampling always runs from the main capsule outwards, even for a left seat.
+    let mut main = None;
     let mut path = PathBuilder::new();
     let mut contour = Vec::<(f32, f32, f32)>::new();
     let map = |x: f32, y: f32| Point::new(edge + dir * x, cy + y);
@@ -584,6 +639,7 @@ fn sample_liquid_contour(
             let y = center(edge_inner);
             contour.push((edge_inner, y, y));
             if !visible {
+                if main.is_none() && !path.is_empty() { main = Some(path.detach()); }
                 path.move_to(map(contour[0].0, contour[0].1));
                 for &(x, top, _) in &contour[1..] { path.line_to(map(x, top)); }
                 for &(x, _, bottom) in contour.iter().rev() { path.line_to(map(x, bottom)); }
@@ -608,7 +664,10 @@ fn sample_liquid_contour(
         previous = x;
         was_inside = visible;
     }
-    path.detach()
+    match main {
+        Some(main) => (main, Some(path.detach()), field),
+        None => (path.detach(), None, field),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -702,6 +761,61 @@ impl LiquidGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuous_side_optics_keep_one_contact_and_follow_reversals() {
+        let home = Rect::from_xywh(160.0, 24.0, 232.0, 38.0);
+        for (charging, w, h) in [(false, 74.0, 38.0), (true, 87.0, 36.0), (false, 36.0, 36.0)] {
+            for left in [true, false] {
+                let x = if left { home.left - w - 8.0 } else { home.right + 8.0 };
+                let seat = Rect::from_xywh(x, 24.0, w, h);
+                let mut flow = LiquidFlow::idle_separated(charging);
+                for reverse in [false, true] {
+                    flow.trigger(reverse, charging);
+                    let mut detached = reverse;
+                    let mut changes = 0;
+                    for _ in 0..110 {
+                        let geo = flow.glass_geometry(home, seat);
+                        let field = geo.field.unwrap();
+                        assert_eq!(field.dir, if left { -1.0 } else { 1.0 });
+                        assert!(geo.path.bounds().width() >= home.width() - 3.0);
+                        assert!(geo.path.bounds().height() >= home.height() - 3.0);
+                        assert!(field.main.into_iter().chain(field.side).chain(field.neck).all(f32::is_finite));
+                        if geo.drop_path.is_some() != detached {
+                            changes += 1;
+                            detached = !detached;
+                        }
+                        if let Some(side) = geo.drop_path {
+                            let gap = if left { geo.path.bounds().left - side.bounds().right }
+                                else { side.bounds().left - geo.path.bounds().right };
+                            assert!((-0.01..10.0).contains(&gap), "gap={gap}, width={w}");
+                            if !flow.active { assert!((gap - 8.0).abs() < 0.02); }
+                        }
+                        if !flow.active { break; }
+                        flow.step(1.0 / 120.0, false);
+                    }
+                    assert!(!flow.active);
+                    assert_eq!(changes, 1, "width={w}, reverse={reverse}");
+                    assert_eq!(detached, !reverse);
+                }
+                for t in [0.079, 0.30, 0.41, 0.426, 0.48, 0.62] {
+                    let mut flow = LiquidFlow::idle_separated(charging);
+                    flow.trigger(false, charging);
+                    flow.step(t, false);
+                    let before = flow.glass_geometry(home, seat);
+                    flow.trigger(true, charging);
+                    let after = flow.glass_geometry(home, seat);
+                    assert_eq!(before.drop_path.is_some(), after.drop_path.is_some());
+                    assert!((before.path.bounds().width() - after.path.bounds().width()).abs() < 0.005);
+                    flow.step(0.012, false);
+                    flow.trigger(false, charging);
+                    flow.step(0.0, true);
+                    assert!(!flow.active);
+                    assert!(flow.glass_geometry(home, seat).drop_path.is_some());
+                }
+            }
+        }
+    }
 
     #[test]
     fn non_liquid_entrances_use_their_own_track() {

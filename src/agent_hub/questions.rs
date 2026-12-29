@@ -87,12 +87,6 @@ pub(crate) fn parse_questions(input: &Value) -> Vec<Question> {
 }
 
 pub(crate) fn direct_questions(agent: &str, event: &Value) -> bool {
-    if agent == "agy" {
-        if event["hook_event_name"] != "PreToolUse" || event["tool_name"] != "ask_question" {
-            return false;
-        }
-        return !parse_questions(&event["tool_input"]).is_empty();
-    }
     if event["hook_event_name"] != "PermissionRequest" {
         return false;
     }
@@ -174,19 +168,6 @@ fn response(
                 "decision":{"behavior":"allow","updatedInput":input}}}),
             )
         }
-        "agy" => {
-            let lines: Vec<String> = questions
-                .iter()
-                .zip(answers)
-                .enumerate()
-                .map(|(i, (q, a))| format!("Q{}: {} => A{}: {}", i + 1, q.text, i + 1, a.text(q)))
-                .collect();
-            let reason = format!(
-                "用户在 Ciallo 灵动岛直接回复了你的提问（无需再重新调用 ask_question，请直接按以下回答继续）：\n{}",
-                lines.join("\n")
-            );
-            Some(json!({"decision": "deny", "reason": reason}))
-        }
         _ => None,
     }
 }
@@ -236,10 +217,6 @@ impl AgentHub {
         };
         let mut entry = st.asks.remove(i);
         let payload = match entry.view.agent.as_str() {
-            "agy" => Some(json!({
-                "decision": "deny",
-                "reason": "用户在 Ciallo 灵动岛跳过了此问题（无需再次提问，请自行决定或直接继续）。"
-            })),
             "dsh" => Some(json!({"decision": "deny"})),
             "claude" => Some(json!({
                 "hookSpecificOutput": {

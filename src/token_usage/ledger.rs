@@ -318,11 +318,11 @@ impl Ledger {
             match e["type"].as_str() {
                 Some("PLANNER_RESPONSE") => {
                     reader.agy_question = e["tool_calls"].as_array().into_iter().flatten()
-                        .find(|c| c["name"] == "ask_question").map(|c| super::DesktopQuestion {
+                        .find(|c| c["name"].as_str().is_some_and(crate::antigravity::question_tool)).map(|c| super::DesktopQuestion {
                             agent: "agy", session: reader.session_id.clone(), project: reader.project.clone(),
                             questions: crate::agent_hub::parse_questions(&c["args"]),
                             at: stamp(&e), detail: crate::agent_hub::question_detail(&c["args"]),
-                            call: None, asynchronous: false,
+                            call: c["id"].as_str().map(str::to_owned), asynchronous: false,
                         });
                 }
                 Some("USER_INPUT" | "GENERIC" | "ERROR_MESSAGE") => reader.agy_question = None,
@@ -1550,6 +1550,29 @@ mod tests {
         assert_eq!(list[0].detail, "颜色 · 红 / 蓝");
         ledger.line("agy", path, &json!({"type":"GENERIC","time":now+1}).to_string());
         assert!(ledger.desktop_questions(now+1).is_empty());
+    }
+
+    #[test]
+    fn antigravity_ask_and_question_transcripts_merge_with_the_hook() {
+        let mut ledger = Ledger::default();
+        let hub = crate::agent_hub::AgentHub::new(0);
+        hub.set_approval_visible(true);
+        let path = Path::new("brain/abc/.system_generated/logs/transcript.jsonl");
+        let now = crate::agent_hub::now_ms();
+        ledger.start(now - 1000, "2026-12-26");
+        for (i, name) in ["ask", "question", "ask_question"].into_iter().enumerate() {
+            let at = now + 2 * i as u64;
+            let call = json!({"name":name,"id":"q","args":{"question":"颜色","options":["红","蓝"]}});
+            ledger.line("agy", path, &json!({"type":"PLANNER_RESPONSE","time":at,"tool_calls":[call]}).to_string());
+            let list = ledger.desktop_questions(at);
+            assert_eq!(list.len(), 1, "{name}");
+            hub.ingest_hook("agy", &json!({"conversationId":"abc","hookEventName":"PreToolUse","toolCall":call}), None);
+            hub.observe_questions(&list);
+            assert_eq!(hub.live_ids().len(), 1, "{name}");
+            ledger.line("agy", path, &json!({"type":"GENERIC","time":at+1}).to_string());
+            hub.observe_questions(&ledger.desktop_questions(at+1));
+            assert!(hub.live_ids().is_empty());
+        }
     }
 
     #[test]

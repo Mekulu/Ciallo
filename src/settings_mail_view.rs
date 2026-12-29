@@ -70,6 +70,11 @@ pub(super) struct MailPanel {
     draft_dirty_timer: Option<f32>,
     password: String,
     address_menu: bool,
+    address_rect: Option<Rect>,
+    address_window: select_ui::MenuWindow,
+    address_keys: Vec<String>,
+    address_cursor: usize,
+    address_keyboard: bool,
     expanded: Option<String>,
     account: String,
     filter: &'static str,
@@ -232,21 +237,6 @@ fn message(error: &Value) -> String {
     error_guidance(error, "", false)
 }
 
-fn sender_initial(name: &str) -> String {
-    name.trim()
-        .chars()
-        .find(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>'))
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".into())
-}
-
-fn avatar_tint(seed: &str) -> Color {
-    const PALETTE: [AccentRole; 6] = [AccentRole::Blue, AccentRole::Green, AccentRole::Purple,
-        AccentRole::Orange, AccentRole::Pink, AccentRole::Cyan];
-    let hash = seed.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
-    theme::accent(PALETTE[hash % PALETTE.len()])
-}
-
 impl MailPanel {
     pub(super) fn set_inbox_scroll(&mut self, offset: f32) { self.inbox_scroll = offset; }
     fn inbox_id(&self) -> &str { if self.account.is_empty() { "*" } else { &self.account } }
@@ -371,6 +361,15 @@ impl MailPanel {
             self.draft_dirty_timer = Some(0.6);
             self.discard_armed = false;
         }
+    }
+
+    fn select_inbox(&mut self, id: String) {
+        self.account = id;
+        self.address_menu = false;
+        self.count = 50;
+        self.inbox_scroll = 0.0;
+        self.rows = Value::Null;
+        self.invalidate_rows();
     }
 
     fn invalidate_rows(&mut self) {
@@ -567,6 +566,30 @@ impl SettingsPanel {
 
     pub(crate) fn mail_key(&mut self, event: &InputEvent, engine: Option<&MailEngine>) -> bool {
         if self.active_tab != MAIL_TAB { return false; }
+        let m = &mut self.mail;
+        if m.address_menu && m.address_rect.is_some() && m.focus.is_none() {
+            let count = m.address_keys.len();
+            match event {
+                InputEvent::KeyEscape | InputEvent::WindowBlur => {
+                    m.address_menu = false;
+                    return matches!(event, InputEvent::KeyEscape);
+                }
+                InputEvent::KeyArrowUp | InputEvent::KeyArrowDown if count > 0 => {
+                    let step = if matches!(event, InputEvent::KeyArrowUp) { count - 1 } else { 1 };
+                    m.address_cursor = (m.address_cursor + step) % count;
+                    m.address_keyboard = true;
+                    return true;
+                }
+                InputEvent::KeyEnter | InputEvent::KeySpace => {
+                    if m.job.is_none() && m.draft_write.is_none() && engine.is_some() {
+                        if let Some(id) = m.address_keys.get(m.address_cursor).cloned() { m.select_inbox(id); }
+                    }
+                    return true;
+                }
+                InputEvent::MouseMove(..) => m.address_keyboard = false,
+                _ => {}
+            }
+        }
 
         // 写信/表单/提问输入框聚焦时的编辑逻辑
         if let Some(field) = self.mail.focus {
@@ -678,6 +701,12 @@ impl SettingsPanel {
 
     pub(super) fn mail_scroll_inbox(&mut self, delta: f32) -> bool {
         let m = &mut self.mail;
+        if m.address_menu && m.address_rect.zip(m.pointer).is_some_and(|(r, p)| r.contains(p)) {
+            m.address_window.scroll(m.address_keys.len(), delta, &mut m.address_cursor);
+            m.address_keyboard = false;
+            self.hovered = None;
+            return true;
+        }
         let left = m.inbox_hit.zip(m.pointer).is_some_and(|(rect, point)| rect.contains(point));
         if left { m.inbox_scroll = (m.inbox_scroll - delta * 36.0).clamp(0.0, m.inbox_max); }
         left
@@ -856,7 +885,12 @@ impl SettingsPanel {
                 self.mail.preedit.clear();
                 return;
             }
-            Action::AccountMenu => { self.mail.address_menu = !self.mail.address_menu; return; }
+            Action::AccountMenu => {
+                self.mail.address_menu = !self.mail.address_menu;
+                self.mail.address_keyboard = false;
+                self.mail.address_cursor = cfg.mail.iter().position(|a| a.id == self.mail.inbox_id()).map_or(0, |i| i + 1);
+                return;
+            }
             Action::Expand(key) => {
                 self.mail.expanded = (self.mail.expanded.as_ref() != Some(key)).then(|| key.clone());
                 return;
@@ -1042,14 +1076,7 @@ impl SettingsPanel {
                 if key == "model" { selected[&cfg.mail_agent]["effort"] = json!(""); }
                 self.mail.request(Pending::Change, engine.update_settings(json!({"mailAgentConf":selected})));
             }
-            Action::Inbox(id) => {
-                m.account = id;
-                m.address_menu = false;
-                m.count = 50;
-                m.inbox_scroll = 0.0;
-                m.rows = Value::Null;
-                m.invalidate_rows();
-            }
+            Action::Inbox(id) => m.select_inbox(id),
             Action::Sender(id) => { m.draft["account"] = json!(id); m.mark_draft_dirty(); }
             Action::Filter(value) => {
                 let idx = FILTERS.iter().position(|(k, _)| *k == value).unwrap_or(0);
@@ -1482,6 +1509,7 @@ impl SettingsPanel {
         let split = cfg.mail_panes != "one" && w >= 660.0;
         if self.collect_hits {
             self.mail.inbox_hit = None;
+            self.mail.address_rect = None;
             self.mail.visible_rows.clear();
         }
         if split {
@@ -1621,14 +1649,21 @@ impl SettingsPanel {
         let mut list_y = seg_r.bottom + 8.0;
         if self.mail.address_menu {
             let menu_count = cfg.mail.len() + 1;
-            let menu_r = Rect::from_xywh(x, list_y, w, menu_count as f32 * 28.0 + 8.0);
+            let capacity = ((self.viewport_rect.height() - 100.0) / 28.0).floor().max(1.0) as usize;
+            let range = self.mail.address_window.show(menu_count, capacity, &mut self.mail.address_cursor);
+            let menu_r = Rect::from_xywh(x, list_y, w, range.len() as f32 * 28.0 + 8.0);
+            if self.collect_hits {
+                self.mail.address_rect = Some(menu_r);
+                self.mail.address_keys = std::iter::once("*".to_owned()).chain(cfg.mail.iter().map(|a| a.id.clone())).collect();
+            }
             theme::draw_surface(canvas, menu_r, 12.0, SurfaceRole::GroupCard);
             let mut my = list_y + 4.0;
-            for (id, label) in std::iter::once(("*", "全部邮箱")).chain(cfg.mail.iter().map(|a| (a.id.as_str(), a.address.as_str()))) {
+            let options = std::iter::once(("*", "全部邮箱")).chain(cfg.mail.iter().map(|a| (a.id.as_str(), a.address.as_str())));
+            for (i, (id, label)) in options.enumerate().skip(range.start).take(range.len()) {
                 let row_r = Rect::from_xywh(x + 4.0, my, w - 8.0, 26.0);
                 let sel = account == id;
                 let act = SettingsAction::Mail(Action::Inbox(id.into()));
-                let hov = self.hovered.as_ref() == Some(&act);
+                let hov = if self.mail.address_keyboard { self.mail.address_cursor == i } else { self.hovered.as_ref() == Some(&act) };
                 if sel || hov {
                     theme::draw_surface(canvas, row_r, 8.0, if sel { SurfaceRole::ActivePill } else { SurfaceRole::HoverSurface });
                 }
@@ -2486,19 +2521,6 @@ impl SettingsPanel {
             .unwrap_or("未知发件人");
         let from_addr = from_entry.and_then(|v| v["address"].as_str()).unwrap_or("");
 
-        // 圆形发件人头像
-        let av_r = Rect::from_xywh(x + 2.0, y + 1.0, 30.0, 30.0);
-        let av_col = avatar_tint(if from_addr.is_empty() { from_name } else { from_addr });
-        draw_surface(canvas, av_r, 15.0, colors::with_alpha(av_col, 0.22), 0.0);
-        fonts.draw_text_centered_y(
-            canvas,
-            &sender_initial(from_name),
-            av_r.left,
-            av_r.center_y(),
-            av_r.width(),
-            &design_ctx.text(TextScale::Heading, TextInk::Color(av_col)).align(TextAlign::Center),
-        );
-
         // 信头右侧停靠验证码芯片（若有）
         let mut head_right = x + w;
         if let Some(code) = letter["verificationCode"].as_str().filter(|s| !s.is_empty()) {
@@ -2513,23 +2535,26 @@ impl SettingsPanel {
             head_right = otp_r.left - 10.0;
         }
 
-        let meta_x = av_r.right + 10.0;
+        let meta_x = x + 2.0;
         let meta_w = (head_right - meta_x).max(80.0);
         let name_spec = design_ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary));
-        let name_w = fonts.measure_width(from_name, &name_spec).ceil().min(meta_w * 0.55);
+        let show_address = !from_addr.is_empty() && from_addr != from_name;
+        let name_max = if show_address { meta_w * 0.55 } else { meta_w };
+        let name_w = fonts.measure_width(from_name, &name_spec).ceil().min(name_max);
         fonts.draw_text(canvas, from_name, meta_x, y, name_w + 2.0, &name_spec);
 
-        if !from_addr.is_empty() && from_addr != from_name {
+        if show_address {
             let addr_x = meta_x + name_w + 6.0;
             let addr_max = (head_right - addr_x).max(20.0);
             let addr_act = SettingsAction::Mail(Action::CopyText(from_addr.to_owned(), "已复制邮箱地址"));
             let addr_hov = self.hovered.as_ref() == Some(&addr_act);
-            let addr_txt = format!("<{from_addr}>");
-            let addr_spec = design_ctx.text(TextScale::Caption, TextInk::Color(if addr_hov { theme::accent(AccentRole::Blue) } else { theme::text(TextRole::Tertiary) }));
-            let addr_w = fonts.measure_width(&addr_txt, &addr_spec).ceil().min(addr_max);
+            let addr_spec = design_ctx.text(TextScale::Body, if addr_hov {
+                TextInk::Accent(AccentRole::Blue)
+            } else { TextInk::Role(TextRole::Secondary) });
+            let addr_w = fonts.measure_width(from_addr, &addr_spec).ceil().min(addr_max);
             let addr_r = Rect::from_xywh(addr_x - 2.0, y, addr_w + 4.0, 18.0);
-            if addr_hov { theme::draw_surface(canvas, addr_r, 5.0, SurfaceRole::NestedCard); }
-            fonts.draw_text(canvas, &addr_txt, addr_x, y + 1.0, addr_max, &addr_spec);
+            if addr_hov { theme::draw_surface(canvas, addr_r, 5.0, SurfaceRole::HoverSurface); }
+            fonts.draw_text(canvas, from_addr, addr_x, y + 1.0, addr_max, &addr_spec);
             self.push_viewport_btn(addr_r, addr_act);
         }
 
@@ -2550,25 +2575,25 @@ impl SettingsPanel {
         }
         y += 38.0;
 
-        // 附件芯片条（若有）
+        // The reading pane exposes attachment metadata only. Compose and forward keep their own controls.
         if let Some(files) = letter["attachments"].as_array().filter(|a| !a.is_empty()) {
-            let mut ax = x + 2.0;
+            let name_spec = design_ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary));
+            let size_spec = design_ctx.text(TextScale::Label, TextInk::Role(TextRole::Secondary)).align(TextAlign::Right);
+            y += 4.0;
             for file in files {
+                canvas.draw_line((x, y), (x + w, y), &sep);
                 let name = string(&file["name"]);
                 let size = file["size"].as_u64().unwrap_or(0);
-                let txt = if size > 0 { format!("{name} · {}", format_bytes(size)) } else { name.to_owned() };
-                let spec = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
-                let cw = (fonts.measure_width(&txt, &spec).ceil() + 18.0).min(w - 4.0);
-                if ax + cw > x + w && ax > x + 2.0 {
-                    ax = x + 2.0;
-                    y += 26.0;
+                let mut name_w = w - 4.0;
+                if size > 0 {
+                    let text = format_bytes(size);
+                    let size_w = fonts.measure_width(&text, &size_spec).ceil() + 2.0;
+                    fonts.draw_text_centered_y(canvas, &text, x + w - size_w - 2.0, y + 17.0, size_w, &size_spec);
+                    name_w -= size_w + 14.0;
                 }
-                let chip = Rect::from_xywh(ax, y, cw, 22.0);
-                theme::draw_surface(canvas, chip, 11.0, SurfaceRole::NestedCard);
-                fonts.draw_text_centered_y(canvas, &txt, chip.left + 9.0, chip.center_y(), chip.width() - 18.0, &spec);
-                ax += cw + 6.0;
+                fonts.draw_text_centered_y(canvas, &name, x + 2.0, y + 17.0, name_w.max(1.0), &name_spec);
+                y += 34.0;
             }
-            y += 29.0;
         }
 
         canvas.draw_line((x, y), (x + w, y), &sep);

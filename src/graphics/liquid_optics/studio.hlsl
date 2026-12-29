@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Bilal Abdullah Gürşen. MIT. See THIRD_PARTY_NOTICES.md.
 
 float4 compositePixel(float4 pos : SV_Position) : SV_Target {
-    return uBack.Load(int3(pos.xy, 0));
+    float4 ink = uBack.Load(int3(pos.xy, 0));
+    return uTsl.w > 0.0 ? ink * uTsl.w : ink;
 }
 
 float4 backgroundPixel(float4 pos : SV_Position) : SV_Target {
@@ -60,6 +61,14 @@ float4 controlPixel(float4 position : SV_Position) : SV_Target {
     float2 p = px / uUnit;
     float2 local = (p - uCenter) / uTslStretch;
     float dist = roundRect(local, uHalf, uRadius);
+    if (uProfile.z > 0.5) {
+        float aa = max(fwidthExact(dist), 1e-4);
+        float coverage = eased(aa, -aa, dist);
+        float smoked = 1.0 - step(1.5, uProfile.z);
+        float3 fill = lerp(float3(.05,.055,.06), float3(.17,.19,.21), smoked);
+        float3 center = uBack.Load(int3(position.xy, 0)).rgb;
+        return float4(lerp(center, fill + smoked * .18 * center, coverage), 1.);
+    }
 
     float4 base = uBack.Load(int3(position.xy, 0));
     if (base.a <= 0.001) return float4(0, 0, 0, 0);

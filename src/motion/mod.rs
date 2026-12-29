@@ -15,7 +15,7 @@ pub(crate) use content::{draw_with_ink, freeze_page, compact_direction, ContentM
 pub(crate) use context_popover::PopoverFrame;
 pub(crate) use core::{bezier_ease, lerp, smoothstep, Spring, SwitchTween, Tween, EASE_OUT, PUSH_EASE};
 pub(crate) use lane::{completion_ring_frame, lyric_spring, LabelSwap, LaneSlide, LyricRoll};
-pub(crate) use liquid::{draw_pet_neck, LiquidGeometry, LiquidFlow, SideArrival, SideArrivalFrame};
+pub(crate) use liquid::{draw_pet_neck, IslandField, LiquidGeometry, LiquidFlow, SideArrival, SideArrivalFrame};
 pub(crate) use press_hold::PressHold;
 pub(crate) use shell::{ShellIntent, ShellMotion, ShellPose, HOME_ARRIVAL};
 pub(crate) use tabs::{PageExchange, PagePush, TabSlider};

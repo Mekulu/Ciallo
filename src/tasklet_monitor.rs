@@ -19,6 +19,25 @@ const RING_WIDTH: f32 = 48.0;
 const BAR_WIDTH: f32 = 54.0;
 const COMPACT_WIDTH: f32 = 22.0;
 
+/// 在主岛和设置预览中优先保留完整时间，不截断读数或单位。
+pub(crate) fn capsule_reading(
+    fonts: &FontSystem,
+    spec: &crate::assets::fonts::TextSpec,
+    summary: &str,
+    clock: &str,
+    available: f32,
+) -> Option<(String, f32)> {
+    let fit = |label: &str| {
+        let width = fonts.measure_width(label, spec).ceil() + 2.0;
+        (!label.is_empty() && width <= available).then(|| (label.to_owned(), width))
+    };
+    match (summary.is_empty(), clock.is_empty()) {
+        (_, true) => fit(summary),
+        (true, false) => fit(clock),
+        _ => fit(&format!("{summary} · {clock}")).or_else(|| fit(clock)),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Metric { Cpu, Memory, Gpu, Disk }
 
@@ -146,15 +165,22 @@ impl TaskletReadings {
         }
     }
 
-    pub(crate) fn widths(&self) -> ([f32; MONITOR_SLOTS], [f32; MONITOR_SLOTS]) {
+    pub(crate) fn widths(&self, fonts: &FontSystem) -> ([f32; MONITOR_SLOTS], [f32; MONITOR_SLOTS]) {
         let measure = |has_reading, width| if has_reading { width } else { 0.0 };
         let gauge = if self.bars { BAR_WIDTH } else { RING_WIDTH };
+        let spec = StyleContext::current().text(TextScale::Reading, TextInk::Role(TextRole::Primary));
+        let clock = self.clock.as_deref().filter(|s| !s.is_empty())
+            .map_or(0.0, |s| fonts.measure_width(s, &spec).ceil() + 9.0);
+        let temperature = self.temperature.map_or(0.0, |n| {
+            (fonts.measure_width(&format!("{n}°"), &spec).ceil() + 17.0).max(38.0)
+        });
         let full = [
             measure(self.cpu.is_some(), gauge), measure(self.memory.is_some(), gauge), measure(self.gpu.is_some(), gauge),
-            measure(self.temperature.is_some(), 38.0), measure(self.network.is_some(), 54.0),
-            measure(self.disk.is_some(), gauge), measure(self.battery.is_some(), 44.0), measure(self.clock.is_some(), 43.0),
+            temperature, measure(self.network.is_some(), 54.0),
+            measure(self.disk.is_some(), gauge), measure(self.battery.is_some(), 44.0), clock,
         ];
-        let limits = [COMPACT_WIDTH, COMPACT_WIDTH, COMPACT_WIDTH, 38.0, 20.0, COMPACT_WIDTH, 23.0, 43.0];
+        // A narrow pin can drop the reading entirely, never just its unit or minutes.
+        let limits = [COMPACT_WIDTH, COMPACT_WIDTH, COMPACT_WIDTH, temperature, 20.0, COMPACT_WIDTH, 23.0, clock];
         (full, std::array::from_fn(|i| full[i].min(limits[i])))
     }
 
@@ -239,6 +265,22 @@ fn draw_fitted_number(canvas: &Canvas, fonts: &FontSystem, text: &str, x: f32, y
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_capsule_preserves_minutes_and_respects_disabled_readings() {
+        let fonts = FontSystem::load();
+        let spec = StyleContext::current().text(TextScale::SmallReading, TextInk::Role(TextRole::Secondary));
+        let pick = |summary, clock, available| capsule_reading(&fonts, &spec, summary, clock, available);
+        let (label, width) = pick("13°", "15:08", 500.0).unwrap();
+        assert_eq!(label, "13° · 15:08");
+        let (time, time_width) = pick("13°", "15:08", width - 1.0).unwrap();
+        assert_eq!(time, "15:08");
+        assert_eq!(pick("", "15:08", time_width), Some((time, time_width)));
+        assert!(pick("13°", "15:08", time_width - 1.0).is_none());
+        assert_eq!(pick("13°", "", 500.0).unwrap().0, "13°");
+        assert!(pick("", "", 500.0).is_none());
+    }
+
     #[test]
     fn taskbar_network_battery_and_gauge_remain_readable_on_bright_and_dark_glass() {
         use crate::config::ShellMaterial;
@@ -249,8 +291,8 @@ mod tests {
             cpu: Some(96), network: Some(["10K".into(), "1K".into()]),
             battery: Some((12, false)), ..Default::default()
         };
-        let widths = readings.widths().0;
         let fonts = FontSystem::load();
+        let widths = readings.widths(&fonts).0;
         let luminance = |pixel: Color| {
             let linear = |v: u8| {
                 let x = f32::from(v) / 255.0;
@@ -287,19 +329,43 @@ mod tests {
     }
 
     #[test]
+    fn monitor_clock_and_temperature_are_whole_or_hidden_in_all_materials() {
+        use crate::config::ShellMaterial;
+        use crate::design::context::{Region, PluginSlot};
+        let fonts = FontSystem::load();
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+            let mut ctx = StyleContext::current().in_region(Region::TaskbarCapsule).in_slot(PluginSlot::TaskbarWidget);
+            ctx.material = material;
+            ctx.scope(|| {
+                let spec = ctx.text(TextScale::Reading, TextInk::Role(TextRole::Primary));
+                for (degrees, time) in [(8, "00:01"), (-12, "15:08"), (105, "23:59")] {
+                    let readings = TaskletReadings {
+                        temperature: Some(degrees), clock: Some(time.into()), ..Default::default()
+                    };
+                    let (full, compact) = readings.widths(&fonts);
+                    assert_eq!(full, compact);
+                    assert!(compact[7] - 7.0 >= fonts.measure_width(time, &spec).ceil());
+                    assert!(compact[3] - 15.0 >= fonts.measure_width(&format!("{degrees}°"), &spec).ceil());
+                }
+            });
+        }
+    }
+
+    #[test]
     fn monitor_switch_gates_reads_and_ring_preserves_the_compact_gauge() {
+        let fonts = FontSystem::load();
         let mut cfg = AppConfig::default();
         cfg.monitor.disk = true;
         let mut mon = SystemMonitor::new();
         mon.disk_c_total = 100;
         mon.disk_c_free = 20;
         let hw = HardwareSnapshot { gpu_pct: Some(12), ..Default::default() };
-        let (full, compact) = TaskletReadings::read(&cfg, true, &mon, &hw).widths();
+        let (full, compact) = TaskletReadings::read(&cfg, true, &mon, &hw).widths(&fonts);
         for i in [0, 1, 2, 5] { assert_eq!((full[i], compact[i]), (48.0, 22.0)); }
         cfg.monitor.tasklet_style = "bar".into();
-        assert_eq!(TaskletReadings::read(&cfg, true, &mon, &hw).widths().0[0], 54.0);
-        assert_eq!(TaskletReadings::read(&cfg, false, &mon, &hw).widths().0, [0.0; MONITOR_SLOTS]);
+        assert_eq!(TaskletReadings::read(&cfg, true, &mon, &hw).widths(&fonts).0[0], 54.0);
+        assert_eq!(TaskletReadings::read(&cfg, false, &mon, &hw).widths(&fonts).0, [0.0; MONITOR_SLOTS]);
         cfg.plugins.get_mut("monitor").unwrap().on = false;
-        assert_eq!(TaskletReadings::read(&cfg, true, &mon, &hw).widths().0, [0.0; MONITOR_SLOTS]);
+        assert_eq!(TaskletReadings::read(&cfg, true, &mon, &hw).widths(&fonts).0, [0.0; MONITOR_SLOTS]);
     }
 }

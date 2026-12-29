@@ -220,10 +220,7 @@ impl Pipeline {
         let background = studio
             .then(|| make_ps(SOURCE, s!("backgroundPixel")))
             .transpose()?;
-        let composite = Some(make_ps(
-            if shell { SHELL_SOURCE } else { SOURCE },
-            s!("compositePixel"),
-        )?);
+        let composite = (!shell).then(|| make_ps(SOURCE, s!("compositePixel"))).transpose()?;
         let shell_down = shell
             .then(|| make_ps(SHELL_SOURCE, s!("shellBlurDownPixel")))
             .transpose()?;

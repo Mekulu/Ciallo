@@ -2,7 +2,7 @@ use super::{
     components::{Action, Button, Confirm, Slider, Stage, Switch, Tabs},
     geometry::Box2,
     material::{Lens, Shape, Tuning},
-    motion::{mix, sat},
+    motion::{mix, sat, smooth},
 };
 
 pub const BACKGROUNDS: [&str; 4] = ["Motion", "Test chart", "Dark desktop", "White page"];
@@ -195,10 +195,10 @@ impl Scene {
             layout: Layout::new(width, height),
             buttons: Default::default(),
             action: Action::new(),
-            tabs: Tabs::default(),
-            slider: Slider::default(),
-            switch: Switch::default(),
-            slide: Confirm::default(),
+            tabs: Tabs::studio(),
+            slider: Slider::studio(),
+            switch: Switch::studio(),
+            slide: Confirm::studio(),
             tuning: Tuning::default(),
             background: 1,
             time: 0.0,
@@ -252,11 +252,7 @@ impl Scene {
                 self.buttons[i].lens(self.rest_button(i), b, self.pointer, self.light_mix);
             if i == 1 {
                 glass.textured = false;
-                glass.tint = if self.dark() {
-                    [0.11, 0.47, 0.53]
-                } else {
-                    [0.15, 0.68, 0.68]
-                };
+                glass.tint = [0.055, 0.44, 0.54];
             }
             glass
         });
@@ -291,7 +287,7 @@ impl Scene {
             cap.cap = true;
             cap
         });
-        Pose {
+        let mut pose = Pose {
             buttons,
             action,
             action_icon,
@@ -302,7 +298,9 @@ impl Scene {
             slider: self.slider.lens(l.slider, c, self.pointer, self.light_mix),
             switch: self.switch.lens(l.switch, c, self.pointer, self.light_mix),
             slide: self.slide.lens(l.slide, c, self.pointer, self.light_mix),
-        }
+        };
+        super::interaction::shape(self, &mut pose);
+        pose
     }
 
     fn hit(&self, p: [f32; 2]) -> Option<Target> {
@@ -388,14 +386,13 @@ impl Scene {
                     self.buttons[i].pull.moved(p);
                     let delta = [p[0] - cap.start[0], p[1] - cap.start[1]];
                     cap.moving |= delta[0].hypot(delta[1]) > 16.0;
-                    if cap.moving {
-                        let b = self.layout.buttons[i];
-                        self.buttons[i].offset = [
-                            (cap.offset[0] + delta[0])
-                                .clamp(27.0 - b.x, self.layout.card.right() - b.right() - 8.0),
-                            (cap.offset[1] + delta[1]).clamp(157.0 - b.y, 264.0 - b.bottom()),
-                        ];
-                    }
+                    let gate = smooth(0.0, 18.0, delta[0].hypot(delta[1]));
+                    let b = self.layout.buttons[i];
+                    self.buttons[i].offset = [
+                        (cap.offset[0] + delta[0] * gate)
+                            .clamp(27.0 - b.x, self.layout.card.right() - b.right() - 8.0),
+                        (cap.offset[1] + delta[1] * gate).clamp(157.0 - b.y, 264.0 - b.bottom()),
+                    ];
                 }
                 Target::Action => self.action.button.pull.moved(p),
                 Target::Tabs => self.tabs.update(p[0]),
@@ -492,6 +489,9 @@ impl Scene {
         match cap.target {
             Target::Button(i) => {
                 self.buttons[i].release();
+                if cancel || !cap.moving {
+                    self.buttons[i].offset = cap.offset;
+                }
                 if same && !cap.moving {
                     self.buttons[i].pulse(0.16);
                 }
@@ -724,6 +724,10 @@ impl Scene {
         should_render
     }
 
+    pub(super) fn waiting_for_reset(&self) -> bool {
+        !self.paused && self.action.state == Stage::Success
+    }
+
     fn signature(&self, signature: &mut Vec<i32>) {
         let p = self.pose();
         let mut push = |x: f32| signature.push(x.to_bits() as i32);
@@ -758,6 +762,7 @@ impl Scene {
                 push(k);
             }
         }
+        push(self.buttons[0].presence().max(self.buttons[1].presence()));
         push(self.tabs.moving(&self.layout.tabs) as u8 as f32);
         let spin = if self.action.state == Stage::Pending {
             self.action.timer
@@ -793,6 +798,115 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_button_tracks_below_drag_threshold_and_restores_on_cancel() {
+        let mut scene = Scene::new(1140.0, 760.0);
+        for i in 0..2 {
+            let [x, y] = scene.layout.buttons[i].center();
+            let sign = if i == 0 { -1.0 } else { 1.0 };
+            assert!(scene.down([x, y]));
+            let end = [x + 9.0 * sign, y];
+            scene.cursor(end);
+            let dx = scene.buttons[i].offset[0] * sign;
+            assert!(dx > 0.0 && dx < 9.0);
+            scene.up(end, false);
+            assert_eq!(scene.buttons[i].offset, [0.0; 2]);
+            assert!(scene.down([x, y]));
+            scene.cursor([x + 28.0 * sign, y]);
+            assert!(scene.buttons[i].offset[0] * sign > 20.0);
+            scene.lost_capture();
+            assert_eq!(scene.buttons[i].offset, [0.0; 2]);
+        }
+    }
+
+    #[test]
+    fn action_stays_centered_and_resets_on_a_static_background() {
+        let mut scene = Scene::new(1140.0, 760.0);
+        let mut sig = Vec::new();
+        let center = scene.layout.action.center();
+        scene.action.set_widths([78.0, 52.0, 64.0]);
+        assert!(scene.down(center));
+        scene.up(center, false);
+        scene.leave();
+        let mut waited = false;
+        for _ in 0..540 {
+            let drew = scene.advance(1.0 / 120.0, &mut sig);
+            let hit = scene.action.rect(scene.layout.action);
+            assert!((hit.center()[0] - center[0]).abs() < 0.001);
+            assert!((scene.pose().action.origin[0] - hit.center()[0]).abs() < 0.001);
+            if !drew && scene.action.state == Stage::Success {
+                assert!(scene.waiting_for_reset());
+                waited = true;
+            }
+        }
+        assert!(waited);
+        assert_eq!(scene.action.state, Stage::Idle);
+        assert!(!scene.waiting_for_reset());
+        assert!(!scene.active);
+    }
+
+    #[test]
+    fn studio_controls_follow_reversals_without_changing_default_controls() {
+        let mut scene = Scene::new(1140.0, 760.0);
+        let mut sig = Vec::new();
+        let track = scene.layout.slider;
+        let mut standard = Slider::default();
+        standard.grab();
+        scene.slider.grab();
+        for value in [1.0, 0.0, 1.0, 0.0] {
+            standard.follow(value);
+            scene.slider.follow(value);
+            standard.step(1.0 / 120.0, track);
+            scene.advance(1.0 / 120.0, &mut sig);
+            let lens = scene.pose().slider;
+            assert!(lens.origin[0] > track.x && lens.origin[0] < track.right());
+            assert!(lens.bounds.w > 0.0 && lens.bounds.h > 0.0);
+            assert_ne!(scene.slider.position.x, standard.position.x);
+        }
+        scene.slider.release();
+        let switch = scene.layout.switch;
+        for _ in 0..4 {
+            let p = switch.center();
+            assert!(scene.down(p));
+            scene.up(p, false);
+            scene.advance(1.0 / 60.0, &mut sig);
+        }
+        assert!(!scene.switch.on);
+        scene.leave();
+        for _ in 0..480 {
+            scene.advance(1.0 / 120.0, &mut sig);
+        }
+        assert!(!scene.active);
+        assert_eq!(scene.switch.position.x, 0.0);
+        assert_eq!(scene.slider.position.x, 0.0);
+        assert!(!scene.pose().tabs.front);
+    }
+
+    #[test]
+    fn studio_confirmation_can_cancel_commit_and_reset() {
+        let mut scene = Scene::new(1140.0, 760.0);
+        let rail = scene.layout.slide;
+        let start = scene.slide.thumb(rail).center();
+        let end = [start[0] + Confirm::travel(rail), start[1]];
+        let mut sig = Vec::new();
+        for cancel in [true, false] {
+            assert!(scene.down(start));
+            scene.cursor(end);
+            scene.advance(1.0 / 60.0, &mut sig);
+            scene.up(end, cancel);
+            for _ in 0..240 {
+                scene.advance(1.0 / 120.0, &mut sig);
+            }
+            assert_eq!(scene.slide.state, if cancel { Stage::Idle } else { Stage::Success });
+        }
+        scene.slide.reset();
+        for _ in 0..360 {
+            scene.advance(1.0 / 120.0, &mut sig);
+        }
+        assert!(scene.slide.usable());
+        assert_eq!(scene.slide.state, Stage::Idle);
+    }
 
     #[test]
     fn static_scene_stops_requesting_draws_and_presents() {
