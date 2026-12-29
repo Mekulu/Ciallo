@@ -9307,9 +9307,10 @@ mod transition_tests {
         assert_eq!(layout(&app, 0).single(), Some(CompactWidget::Greeting));
         app.live.music.current_lyric = "当前歌词".into();
         app.live.music.compact_hidden = false;
-        let both = layout(&app, 0);
-        assert!(both.fixed(CompactWidget::Music) && both.fixed(CompactWidget::Greeting));
+        assert_eq!(layout(&app, 0).single(), Some(CompactWidget::Music));
         app.store.cfg.capsule.set_mode(WIDGET, "turn");
+        let both = layout(&app, 0);
+        assert!(both.fixed(CompactWidget::Music) && both.last() == Some(CompactWidget::Greeting));
         app.store.cfg.capsule.set_mode(music_key, "turn");
         app.store.cfg.capsule.spin = 5;
         assert_eq!(layout(&app, 0).single(), Some(CompactWidget::Greeting));

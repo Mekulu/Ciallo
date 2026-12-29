@@ -74,6 +74,10 @@ impl Members {
             else if pinned { group.fixed.push(kind); }
             else { group.turn.push(kind); }
         }
+        // A pinned greeting fills an idle island. A rotating greeting keeps its normal turn.
+        if group.fixed.len() > 1 || !group.turn.is_empty() {
+            group.fixed.retain(|widget| *widget != Greeting);
+        }
         group
     }
 
@@ -525,6 +529,29 @@ mod tests {
         app.island.sync_compact_widget(&app.store, &app.quota, &app.live, &app.engine);
         app.island.snap_mode(IslandMode::Archipelago, app.store.main_island_width_dip());
         app.island.reduced_motion = true;
+    }
+
+    #[test]
+    fn pinned_greeting_yields_to_active_turns_and_returns_when_they_are_empty() {
+        let mut app = sample();
+        app.store.cfg.plugins.entry(crate::greeting::ID.into()).or_default().on = true;
+        app.store.cfg.capsule.set_mode(crate::greeting::WIDGET, "pin");
+        app.store.cfg.capsule.set_mode("widget:inbox", "turn");
+        app.store.cfg.capsule.set_mode("widget:tokens", "turn");
+        app.store.cfg.capsule.spin = 5;
+        let layout = |seconds| app.island.compact_layout(&app.store, &app.quota, &app.live, seconds, false);
+        assert_eq!(layout(0).single(), Some(Inbox));
+        assert_eq!(layout(5).single(), Some(Tokens));
+        assert_eq!(layout(10).single(), Some(Inbox));
+
+        app.live.mail_unread = 0;
+        let remaining = Members::live(&app.store.cfg, &app.quota, &app.live, false);
+        assert!(remaining.fixed.is_empty());
+        assert_eq!(remaining.turn, [Tokens]);
+        app.quota.today_all_tokens = 0;
+        let idle = Members::live(&app.store.cfg, &app.quota, &app.live, false);
+        assert_eq!(idle.fixed, [Greeting]);
+        assert!(idle.turn.is_empty());
     }
 
     #[test]
