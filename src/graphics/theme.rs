@@ -154,9 +154,19 @@ pub(crate) fn draw_tooltip_surface(canvas: &Canvas, rect: Rect, radius: f32, fal
         canvas.restore();
     }
 
-    let base = if ctx.liquidglass_dark_ink() { Color::from_rgb(245, 247, 250) } else { Color::from_rgb(28, 30, 35) };
-    let fill = opacity(base, options.opacity.strength());
+    let (base, alpha) = if ctx.material == ShellMaterial::LiquidGlass {
+        let tint = if ctx.liquidglass_dark_ink() { Color::from_rgb(248, 250, 253) } else { Color::from_rgb(235, 242, 250) };
+        (tint, options.opacity.strength() * 0.22)
+    } else if ctx.liquidglass_dark_ink() {
+        (Color::from_rgb(245, 247, 250), options.opacity.strength())
+    } else {
+        (Color::from_rgb(28, 30, 35), options.opacity.strength())
+    };
+    let fill = opacity(base, alpha);
     record_text_face(canvas, rect, fill);
+    if ctx.material == ShellMaterial::LiquidGlass {
+        super::liquidglass::record_face(canvas, &path, ctx.liquidglass.floating_blur(1.0));
+    }
     let sigma = options.blur.strength() * 10.0;
     let mut paint = Paint::default();
     paint.set_anti_alias(true).set_color(fill);

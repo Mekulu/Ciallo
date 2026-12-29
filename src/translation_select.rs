@@ -120,7 +120,7 @@ impl SettingsPanel {
         }
         self.draw_select_menu(canvas, assets, anchor, p, open, cursor,
             items.iter().map(|&(label, note, action)| select_ui::Choice {
-                label, note, action: SettingsAction::Translation(action), selected: value == action, marked: false,
+                label: label.into(), note: note.into(), action: SettingsAction::Translation(action), selected: value == action, marked: false,
             }));
     }
 }

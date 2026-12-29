@@ -270,10 +270,12 @@ impl IslandView {
         let h = 12.0 + 16.0 * lines.len() as f32;
         let x = (x - w * 0.5).clamp(body.left, body.right - w);
         let y = (y - h - 5.0).clamp(body.top, (body.bottom - h).max(body.top));
-        theme::draw_tooltip_surface(canvas, Rect::from_xywh(x, y, w, h), 9.0, SurfaceRole::NestedCard);
-        for (i,label) in lines.iter().enumerate() {
-            fonts.draw_text(canvas, label, x + 10.0, y + 6.0 + i as f32 * 16.0, w - 20.0, &style);
-        }
+        let rect = Rect::from_xywh(x, y, w, h);
+        crate::control_widgets::draw_liquid_tooltip(canvas, rect, 9.0, SurfaceRole::NestedCard, |canvas| {
+            for (i, label) in lines.iter().enumerate() {
+                fonts.draw_text(canvas, label, x + 10.0, y + 6.0 + i as f32 * 16.0, w - 20.0, &style);
+            }
+        });
     }
 
     pub(super) fn render_tab_quota_toolbar(&mut self, canvas: &Canvas, toolbar: Rect, interactive: bool) {

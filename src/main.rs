@@ -193,6 +193,9 @@ impl AppHost {
 
         let mail = MailStore::new(start_http.then(|| mail::MailEngine::start(&store, port)));
         hub.set_listener_ready(server.bound);
+        if start_http && server.bound {
+            agent_connection::repair_stale_hooks(server.port);
+        }
         quota.configure_reader(server.bound.then(|| (store.paths.native_dir.clone(), port)), quota_enabled(&store));
         quota.configure_tokens(&store);
 

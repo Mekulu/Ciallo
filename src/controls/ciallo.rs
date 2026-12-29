@@ -1041,6 +1041,27 @@ pub(crate) fn draw_liquid_popover<F>(
     draw_popover_fallback(canvas, rect, radius, material, draw_body);
 }
 
+/// Renders a floating tooltip using the real GPU liquid glass lens in `LiquidGlass`/`Legacy`
+/// modes (matching dropdown menus and popovers), while preserving `draw_tooltip_surface` for
+/// `Plain`/`DarkGlass` or when tooltip frost is disabled.
+pub(crate) fn draw_liquid_tooltip<F>(
+    canvas: &Canvas,
+    rect: Rect,
+    radius: f32,
+    fallback: SurfaceRole,
+    draw_body: F,
+) where
+    F: FnOnce(&Canvas),
+{
+    let ctx = crate::design::context::UiCtx::current();
+    if ctx.material.is_liquid() && ctx.liquidglass.tooltip.enabled {
+        draw_liquid_popover(canvas, rect, radius, 1.0, false, draw_body);
+        return;
+    }
+    theme::draw_tooltip_surface(canvas, rect, radius, fallback);
+    draw_body(canvas);
+}
+
 fn draw_popover_fallback<F>(
     canvas: &Canvas,
     rect: Rect,

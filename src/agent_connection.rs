@@ -218,6 +218,56 @@ pub fn configure(client: Client, port: u16, disconnect: bool) -> io::Result<()> 
     write_config(&path, before, entries, disconnect)
 }
 
+fn native_hook_exe(hook: &Value) -> Option<PathBuf> {
+    let command = hook["command"].as_str()?.trim();
+    if command.is_empty() { return None; }
+    if hook["args"].as_array().is_some_and(|args| args.iter().any(|arg| arg == HOOK_FLAG)) {
+        return Some(PathBuf::from(command));
+    }
+    let prefix = command.split(HOOK_FLAG).next()?.trim();
+    if prefix.len() == command.len() { return None; }
+    let raw = prefix.strip_prefix('&').map(str::trim).unwrap_or(prefix);
+    let exe = if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner.replace("''", "'")
+    } else if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    (!exe.is_empty()).then(|| PathBuf::from(exe))
+}
+
+fn has_missing_native_exe(value: &Value) -> bool {
+    match value {
+        Value::Array(rows) => rows.iter().any(has_missing_native_exe),
+        Value::Object(rows) => {
+            native_hook_exe(value).is_some_and(|exe| !exe.is_file())
+                || rows.values().any(has_missing_native_exe)
+        }
+        _ => false,
+    }
+}
+
+/// Automatically repairs already-connected native Agent hooks whose recorded
+/// executable path no longer exists on disk (e.g., after renaming or moving
+/// `Ciallo.exe`). Unconnected clients and hooks pointing to another existing
+/// executable are left untouched.
+pub fn repair_stale_hooks(port: u16) {
+    for client in Client::ALL {
+        if !install::is_here(client) || inspect(client, port) != Connection::OtherInstance {
+            continue;
+        }
+        let paths = match client {
+            Client::Claude | Client::Codex => client.settings_path().into_iter().collect(),
+            _ => install::settings_paths(client),
+        };
+        let stale = paths.iter().any(|path| read(path).is_ok_and(|file| has_missing_native_exe(&file)));
+        if stale {
+            let _ = configure(client, port, false);
+        }
+    }
+}
+
 fn write_config(path: &Path, before: Value, entries: Vec<(&str, Value)>, disconnect: bool) -> io::Result<()> {
     let after = updated(before.clone(), entries, disconnect)?;
     if before == after {
@@ -409,5 +459,39 @@ mod tests {
         assert_eq!(hook["command"], r"& 'C:\Pet''s folder\Wakuwaku-Native.exe' --native-agent-hook codex 48123");
         assert_eq!(owned_by(hook), (true, false));
         assert_eq!(entries.iter().find(|(event, _)| *event == "PreToolUse").unwrap().1["hooks"][0]["async"], true);
+    }
+
+    #[test]
+    fn detects_stale_native_hook_executables_without_touching_existing_ones() {
+        let missing = r"Z:\__ciallo_nonexistent_dir__\Ciallo.exe";
+        let agy = json!({
+            "wakuwaku": {
+                "PreInvocation": [{"type": "command", "command": format!("{missing} {HOOK_FLAG} agy 47235 PreInvocation")}],
+                "Stop": [{"type": "command", "command": format!("{missing} {HOOK_FLAG} agy 47235 Stop")}]
+            }
+        });
+        assert!(has_missing_native_exe(&agy));
+
+        let codex = json!({
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": format!("& '{missing}' {HOOK_FLAG} codex 47235")}]}]
+            }
+        });
+        assert!(has_missing_native_exe(&codex));
+
+        let claude = json!({
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": missing, "args": [HOOK_FLAG, "claude", "47235"]}]}]
+            }
+        });
+        assert!(has_missing_native_exe(&claude));
+
+        let existing = env::current_exe().unwrap();
+        let live_agy = json!({
+            "wakuwaku": {
+                "PreInvocation": [{"type": "command", "command": format!("{} {HOOK_FLAG} agy 47235 PreInvocation", existing.display())}]
+            }
+        });
+        assert!(!has_missing_native_exe(&live_agy));
     }
 }

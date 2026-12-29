@@ -913,7 +913,8 @@ impl SettingsPanel {
             .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(2));
         if feedback_ended { self.glass_feedback = None; }
         let select_changed = select_ui::tick(&mut self.glass_target_progress,
-            self.glass_menu == Some(GlassMenu::Targets), dt, reduced);
+            self.glass_menu == Some(GlassMenu::Targets), dt, reduced)
+            | self.tick_token_select(dt, reduced);
         self.liquid.tick(dt) | self.scrollbars.0.tick(dt, reduced) | self.translation.tick(dt, reduced)
             | select_changed | feedback_ended
     }
@@ -1034,7 +1035,7 @@ impl SettingsPanel {
     }
 
     pub(crate) fn scrollbar_input(&mut self, event: &crate::window::InputEvent) -> bool {
-        if self.glass_menu_visible() || self.translation.picking() { return false; }
+        if self.glass_menu_visible() || self.translation.picking() || self.token_picking() { return false; }
         let Some((area, offset)) = self.scrollbars.input(event) else { return false };
         self.mail.pointer = self.scrollbars.0.pointer();
         match area {
@@ -1048,7 +1049,7 @@ impl SettingsPanel {
     }
 
     pub fn on_scroll(&mut self, delta: f32) {
-        if self.glass_menu_visible() || self.translation.picking() { return; }
+        if self.glass_menu_visible() || self.translation.picking() || self.token_picking() { return; }
         if self.active_tab == MAIL_TAB && self.mail_scroll_inbox(delta) { return; }
         let s = if self.in_plugin_detail() { &mut self.plugin_detail_scroll } else { &mut self.scroll_y[self.active_tab] };
         *s = (*s - delta * 36.0).clamp(0.0, self.max_scroll.max(0.0));
@@ -1116,6 +1117,7 @@ impl SettingsPanel {
         }
         if self.pressed.is_none() {
             self.glass_menu = None;
+            self.dismiss_token_menu();
             self.blur_weather_field();
             self.blur_general();
         }
@@ -1175,6 +1177,11 @@ impl SettingsPanel {
         let Some(act) = act else { return (false, false); };
 
         if !matches!(act, SettingsAction::Token(token_view::Action::Field(_))) { self.blur_token_field(); }
+        if !matches!(act, SettingsAction::Token(
+            token_view::Action::ToggleAccountMenu | token_view::Action::SelectAccount(_) | token_view::Action::DismissAccountMenu
+        )) {
+            self.dismiss_token_menu();
+        }
         if !matches!(act, SettingsAction::Mail(mail_view::Action::Field(_))) { self.blur_mail_field(); }
         if !matches!(act, SettingsAction::WeatherSearchField | SettingsAction::SearchWeatherPlace) { self.blur_weather_field(); }
         if !matches!(act, SettingsAction::General(general_view::Action::NetworkField)) {
@@ -2054,7 +2061,7 @@ impl SettingsPanel {
             let scroll = Rect::new(vp.left, vp.top + chrome, vp.right - 2.0, vp.bottom);
             self.scrollbars.draw(canvas, area, scroll, (content_h - chrome).max(0.0), scroll_position, !self.glass_menu_visible());
         } else {
-            self.scrollbars.draw(canvas, area, vp, content_h, scroll_position, !self.translation.picking());
+            self.scrollbars.draw(canvas, area, vp, content_h, scroll_position, !self.translation.picking() && !self.token_picking());
         }
         self.scrollbars.0.end_frame();
     }
@@ -2566,7 +2573,7 @@ impl SettingsPanel {
                     self.draw_select_menu(canvas, assets, anchor, self.glass_target_progress,
                         self.glass_menu == Some(GlassMenu::Targets), self.glass_target_cursor,
                         GLASS_TARGETS.into_iter().map(|(target, label)| select_ui::Choice {
-                            label, note: "", action: SettingsAction::SetGlassTarget(target), selected: target == selected,
+                            label: label.into(), note: "".into(), action: SettingsAction::SetGlassTarget(target), selected: target == selected,
                             marked: target.is_some_and(|region| store.cfg.region_glass_override(region).is_some()),
                         }));
                 }
@@ -2815,22 +2822,25 @@ impl SettingsPanel {
     }
 
     fn draw_glass_menu(&mut self, canvas: &Canvas, assets: &AssetLibrary, card: Rect, config: &AppConfig) {
-        theme::draw_tooltip_surface(canvas, card, 14.0, SurfaceRole::Popup);
-        match self.glass_menu {
-            Some(GlassMenu::Presets) => {
-                let preset = self.selected_glass(config).options.liquidglass_preset;
-                self.draw_liquidglass_preset_menu(canvas, assets, card, preset);
-            }
-            Some(GlassMenu::Options) => {
-                for (i, (label, action)) in [("复制全局参数", SettingsAction::CopyGlobalGlass),
-                    ("恢复跟随全局", SettingsAction::FollowGlobalGlass)].into_iter().enumerate()
-                {
-                    let rect = Rect::from_xywh(card.left + 8.0, card.top + 7.0 + 32.0 * i as f32, card.width() - 16.0, 28.0);
-                    self.glass_header_button(canvas, assets, rect, label, action);
+        let menu = self.glass_menu;
+        let reduced = self.liquid.is_reduced();
+        crate::control_widgets::draw_liquid_popover(canvas, card, 14.0, 1.0, reduced, |canvas| {
+            match menu {
+                Some(GlassMenu::Presets) => {
+                    let preset = self.selected_glass(config).options.liquidglass_preset;
+                    self.draw_liquidglass_preset_menu(canvas, assets, card, preset);
                 }
+                Some(GlassMenu::Options) => {
+                    for (i, (label, action)) in [("复制全局参数", SettingsAction::CopyGlobalGlass),
+                        ("恢复跟随全局", SettingsAction::FollowGlobalGlass)].into_iter().enumerate()
+                    {
+                        let rect = Rect::from_xywh(card.left + 8.0, card.top + 7.0 + 32.0 * i as f32, card.width() - 16.0, 28.0);
+                        self.glass_header_button(canvas, assets, rect, label, action);
+                    }
+                }
+                None | Some(GlassMenu::Targets) => {}
             }
-            None | Some(GlassMenu::Targets) => {}
-        }
+        });
     }
 
     fn glass_header_button(&mut self, canvas: &Canvas, assets: &AssetLibrary, rect: Rect, label: &str, action: SettingsAction) {

@@ -1299,10 +1299,12 @@ pub(crate) fn draw_tooltip(canvas: &Canvas, assets: &AssetLibrary, bounds: Rect,
     let x = (anchor.center_x() - width * 0.5).clamp(bounds.left + 2.0, (bounds.right - width - 2.0).max(bounds.left + 2.0));
     let y = if anchor.top - height - 7.0 >= bounds.top { anchor.top - height - 7.0 }
         else { (anchor.bottom + 7.0).min((bounds.bottom - height - 2.0).max(bounds.top)) };
-    theme::draw_tooltip_surface(canvas, Rect::from_xywh(x, y, width, height), 11.0, SurfaceRole::Popup);
-    for (i, line) in lines.into_iter().enumerate() {
-        text(canvas, assets, line, x + 9.0, y + 6.0 + 16.0 * i as f32, width - 18.0, style.clone());
-    }
+    let rect = Rect::from_xywh(x, y, width, height);
+    crate::control_widgets::draw_liquid_tooltip(canvas, rect, 11.0, SurfaceRole::Popup, |canvas| {
+        for (i, line) in lines.into_iter().enumerate() {
+            text(canvas, assets, line, x + 9.0, y + 6.0 + 16.0 * i as f32, width - 18.0, style.clone());
+        }
+    });
 }
 
 

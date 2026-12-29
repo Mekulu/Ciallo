@@ -29,7 +29,7 @@ pub(crate) fn transcript_session(path: &Path) -> Option<&str> {
 }
 
 pub(crate) fn complete_hook_from_transcript(event: &mut Value) {
-    let start = event["hook_event_name"] == "PreInvocation" && event["invocationNum"] == 0;
+    let start = event["hook_event_name"] == "PreInvocation" && event["invocationNum"].as_u64().unwrap_or(0) == 0;
     let stop = event["hook_event_name"] == "Stop" && event["fullyIdle"] != false;
     if !start && !stop { return; }
     let Some(path) = event["transcriptPath"].as_str() else { return; };

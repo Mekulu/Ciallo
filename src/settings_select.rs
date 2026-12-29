@@ -2,10 +2,11 @@
 use super::*;
 use crate::primitives::draw_icon_check;
 use skia_safe::PathBuilder;
+use std::borrow::Cow;
 
-pub(super) struct Choice {
-    pub label: &'static str,
-    pub note: &'static str,
+pub(super) struct Choice<'a> {
+    pub label: Cow<'a, str>,
+    pub note: Cow<'a, str>,
     pub action: SettingsAction,
     pub selected: bool,
     pub marked: bool,
@@ -70,8 +71,8 @@ impl SettingsPanel {
         (rect, row_h, 18.0_f32.min(rect.height() * 0.5))
     }
 
-    pub(super) fn draw_select_menu(&mut self, canvas: &Canvas, assets: &AssetLibrary,
-        anchor: Rect, p: f32, open: bool, cursor: Option<usize>, items: impl ExactSizeIterator<Item = Choice>,
+    pub(super) fn draw_select_menu<'a>(&mut self, canvas: &Canvas, assets: &AssetLibrary,
+        anchor: Rect, p: f32, open: bool, cursor: Option<usize>, items: impl ExactSizeIterator<Item = Choice<'a>>,
     ) {
         if p <= 0.0 || items.len() == 0 { return; }
         let n = items.len() as f32;
@@ -123,7 +124,7 @@ impl SettingsPanel {
                 let mut text = text;
                 text.color = theme::opacity(text.color,arrival);
                 let right_pad = 34.0 + if marked { 16.0 } else { 0.0 } + if note.is_empty() { 0.0 } else { 56.0 };
-                assets.fonts.draw_text_centered_y(canvas, label, row.left+27.0, cy, (row.width() - right_pad).max(24.0), &text);
+                assets.fonts.draw_text_centered_y(canvas, &label, row.left+27.0, cy, (row.width() - right_pad).max(24.0), &text);
                 if marked {
                     let mut dot = Paint::default();
                     dot.set_anti_alias(true).set_color(theme::opacity(theme::fill_accent(AccentRole::Blue), arrival));
@@ -133,7 +134,7 @@ impl SettingsPanel {
                     let mut caption = secondary.align(TextAlign::Right);
                     caption.color = theme::opacity(caption.color,arrival);
                     let note_right = if marked { row.right - 22.0 } else { row.right - 10.0 };
-                    assets.fonts.draw_text_centered_y(canvas, note, note_right - 54.0, cy, 54.0, &caption);
+                    assets.fonts.draw_text_centered_y(canvas, &note, note_right - 54.0, cy, 54.0, &caption);
                 }
                 if open && row.bottom <= rect.bottom {
                     self.push_viewport_btn(row, action);

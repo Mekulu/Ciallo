@@ -392,6 +392,7 @@ impl AgentHub {
 
         let hook_name = event["hook_event_name"]
             .as_str()
+            .or_else(|| event["hookEventName"].as_str())
             .or_else(|| event["event"].as_str())
             .or_else(|| event["type"].as_str())
             .unwrap_or("");
@@ -400,10 +401,10 @@ impl AgentHub {
             || event["error"].as_bool() == Some(true);
         let term_reason = event["terminationReason"].as_str().unwrap_or("");
         let hook_name = match hook_name {
-            "PreInvocation" if agent == "agy" && event["invocationNum"].as_u64() == Some(0) => "UserPromptSubmit",
+            "PreInvocation" if agent == "agy" && event["invocationNum"].as_u64().unwrap_or(0) == 0 => "UserPromptSubmit",
             "PreInvocation" if agent == "agy" => "Working",
-            "Stop" if agent == "agy" && matches!(term_reason, "USER_CANCELLED" | "CANCELLED" | "ABORTED") => "Rest",
-            "Stop" if agent == "agy" && (has_error || matches!(term_reason, "ERROR" | "FAILED" | "INTERNAL_ERROR" | "TIMEOUT" | "MAX_INVOCATIONS" | "QUOTA_EXCEEDED")) => "Error",
+            "Stop" if agent == "agy" && matches!(term_reason, "USER_CANCELLED" | "USER_CANCELED" | "CANCELLED" | "CANCELED" | "ABORTED") => "Rest",
+            "Stop" if agent == "agy" && (has_error || matches!(term_reason, "ERROR" | "FAILED" | "INTERNAL_ERROR" | "TIMEOUT" | "MAX_INVOCATIONS" | "MAX_FORCED_INVOCATIONS" | "MAX_TOKEN_BUDGET_EXCEEDED" | "QUOTA_EXCEEDED")) => "Error",
             "Stop" if agent == "agy" && event["fullyIdle"] == false => return,
             "PostToolUse" if agent == "agy" && has_error => "PostToolUseFailure",
             "turnStart" => "UserPromptSubmit",
@@ -1631,5 +1632,17 @@ mod approval_tests {
         assert_eq!(sum.running_count, 0);
         assert_eq!(sum.waiting_count, 0);
         assert!(sum.top_ask.is_none());
+
+        // Antigravity protojson 省略默认零值 invocationNum 且取消使用单 L 的 USER_CANCELED
+        hub.ingest_hook("agy", &json!({
+            "conversationId": "agy-protojson", "hookEventName": "PreInvocation"
+        }), None);
+        assert_eq!(hub.summary().running_count, 1);
+        assert_eq!(hub.summary().primary_session_id.as_deref(), Some("agy-protojson"));
+        hub.ingest_hook("agy", &json!({
+            "conversationId": "agy-protojson", "hookEventName": "Stop",
+            "terminationReason": "USER_CANCELED", "fullyIdle": true
+        }), None);
+        assert_eq!(hub.summary().running_count, 0);
     }
 }

@@ -138,10 +138,12 @@ fn draw_tooltip(canvas: &Canvas, assets: &AssetLibrary, body: Rect, tooltip: Too
     let x = (tooltip.point.0 - width / 2.0).clamp(body.left, (body.right - width).max(body.left));
     let y = if tooltip.point.1 + 15.0 + height < body.bottom { tooltip.point.1 + 15.0 }
         else { (tooltip.point.1 - 12.0 - height).max(body.top) };
-    theme::draw_tooltip_surface(canvas, Rect::from_xywh(x, y, width, height), 11.0, SurfaceRole::NestedCard);
-    for (i, line) in tooltip.lines.iter().enumerate() {
-        assets.fonts.draw_text(canvas, line, x + 10.0, y + 7.0 + i as f32 * spacing, width - 20.0, &text);
-    }
+    let rect = Rect::from_xywh(x, y, width, height);
+    crate::control_widgets::draw_liquid_tooltip(canvas, rect, 11.0, SurfaceRole::NestedCard, |canvas| {
+        for (i, line) in tooltip.lines.iter().enumerate() {
+            assets.fonts.draw_text(canvas, line, x + 10.0, y + 7.0 + i as f32 * spacing, width - 20.0, &text);
+        }
+    });
 }
 
 fn uses_local_usage(card: &AccountCard<'_>, quota: &QuotaStore) -> bool {
@@ -179,6 +181,7 @@ fn subscription<'a>(card: &AccountCard<'_>, quota: &'a QuotaStore) -> &'a Value 
 #[derive(Clone, Copy)]
 pub(crate) enum Payback {
     Multiple(f64),
+    AtLeast(f64),
     MissingFee,
     Free,
     MissingPrice,
@@ -189,6 +192,7 @@ impl Payback {
     pub(crate) fn text(self) -> String {
         match self {
             Self::Multiple(n) => format!("{n:.1}×"),
+            Self::AtLeast(n) => format!("≥ {n:.1}×"),
             Self::MissingFee => "未设月费".into(),
             Self::Free => "月费为零".into(),
             Self::MissingPrice => "缺少单价".into(),
@@ -198,7 +202,7 @@ impl Payback {
 
     pub(crate) fn ink(self) -> TextInk {
         match self {
-            Self::Multiple(_) => TextInk::Accent(AccentRole::Mint),
+            Self::Multiple(_) | Self::AtLeast(_) => TextInk::Accent(AccentRole::Mint),
             Self::MissingPrice => TextInk::Accent(AccentRole::Orange),
             _ => TextInk::Role(TextRole::Secondary),
         }
@@ -207,6 +211,7 @@ impl Payback {
     fn hint(self) -> &'static str {
         match self {
             Self::Multiple(_) => "本月估算费用 ÷ 订阅月费",
+            Self::AtLeast(_) => "已定价费用 ÷ 订阅月费（含无公开单价模型，实际回本更高）",
             Self::MissingFee | Self::Free => "设置 → Agent → Token 统计 → 高级用量设置 → 订阅月费",
             Self::MissingPrice => "设置 → Agent → Token 统计 → 高级用量设置 → 模型单价",
             Self::NoData => "暂无可归属到此账号的本月费用",
@@ -214,17 +219,25 @@ impl Payback {
     }
 }
 
+fn unpriced_models(card: &AccountCard<'_>, quota: &QuotaStore) -> Vec<String> {
+    let Some(models) = quota.usage.statistics["rankings"][2]["models"].as_array() else { return Vec::new(); };
+    models.iter().filter_map(|row| {
+        if row["agent"].as_str() != Some(card.id) { return None; }
+        if row["usage"]["unpricedTokens"].as_u64().unwrap_or(0) == 0 { return None; }
+        let name = row["name"].as_str()?.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    }).take(4).collect()
+}
+
 fn ratio(month: &Value, subscription: &Value) -> Payback {
     let Some(fee) = subscription["usd"].as_f64() else { return Payback::MissingFee; };
     if fee <= 0.0 { return Payback::Free; }
-    match month["unpricedTokens"].as_u64() {
-        Some(0) => {}
-        Some(_) => return Payback::MissingPrice,
-        None => return Payback::NoData,
-    }
-    match month["costUsd"].as_f64().map(|cost| cost / fee) {
-        Some(n) if n.is_finite() && n >= 0.0 => Payback::Multiple(n),
-        _ => Payback::NoData,
+    let Some(unpriced) = month["unpricedTokens"].as_u64() else { return Payback::NoData; };
+    match month["costUsd"].as_f64().filter(|cost| cost.is_finite() && *cost >= 0.0) {
+        Some(cost) if unpriced == 0 => Payback::Multiple(cost / fee),
+        Some(cost) if cost > 0.0 => Payback::AtLeast(cost / fee),
+        Some(_) => Payback::MissingPrice,
+        None => Payback::NoData,
     }
 }
 
@@ -287,33 +300,55 @@ pub fn draw_rail(
     let caption = ctx.text(TextScale::Caption, TextInk::Role(TextRole::Secondary));
     let title = ctx.text(TextScale::Heading, TextInk::Role(TextRole::Primary));
     let mut hits = Vec::new();
-    let mut tooltip = None;
     canvas.save();
     canvas.clip_rect(rail, ClipOp::Intersect, false);
     let clip = crate::graphics::liquidglass::clip_rect(canvas, rail, ClipOp::Intersect, false);
+    let row_rect = |i: usize| {
+        let offset = (i / PAGE_SIZE) as f32 - position;
+        Rect::from_xywh(
+            rail.left + offset * (rail.width() + GAP),
+            rail.top + (i % PAGE_SIZE) as f32 * (ACCOUNT_HEIGHT + GAP) - scroll,
+            rail.width(),
+            ACCOUNT_HEIGHT,
+        )
+    };
+    let hovered_index = mouse.and_then(|p| {
+        let pt = skia_safe::Point::from(p);
+        cards.iter().enumerate().find_map(|(i, _)| {
+            let r = row_rect(i);
+            let mut v = r;
+            (v.intersect(rail) && v.contains(pt) && outline(r, 13.0).contains(pt)).then_some(i)
+        })
+    });
+    let mut sep_paint = Paint::default();
+    sep_paint.set_color(theme::divider());
     for (index, card) in cards.iter().enumerate() {
-        let offset = (index / PAGE_SIZE) as f32 - position;
-        let rect = Rect::from_xywh(rail.left + offset * (rail.width() + GAP),
-            rail.top + (index % PAGE_SIZE) as f32 * (ACCOUNT_HEIGHT + GAP) - scroll,
-            rail.width(), ACCOUNT_HEIGHT);
+        let rect = row_rect(index);
         let mut visible = rect;
         if !visible.intersect(rail) { continue; }
-        let path = outline(rect, 13.0);
-        let pointer = mouse.filter(|p| visible.contains(skia_safe::Point::from(*p)) && path.contains(skia_safe::Point::from(*p)));
-        let role = if pointer.is_some() { SurfaceRole::HoverSurface } else { SurfaceRole::GroupCard };
-        theme::draw_surface(canvas, rect, 13.0, role);
-        let ground = QuotaSurface::Panel.over(theme::surface_style(role).fill);
+        let hovered = hovered_index == Some(index);
+        if index % PAGE_SIZE > 0 && !hovered && hovered_index != Some(index - 1) {
+            let div_y = rect.top - GAP * 0.5;
+            if div_y >= rail.top && div_y <= rail.bottom {
+                canvas.draw_line((rect.left + 14.0, div_y), (rect.right - 14.0, div_y), &sep_paint);
+            }
+        }
+        let ground = if hovered {
+            theme::draw_surface(canvas, rect, 13.0, SurfaceRole::HoverSurface);
+            QuotaSurface::Panel.over(theme::surface_style(SurfaceRole::HoverSurface).fill)
+        } else {
+            QuotaSurface::Panel.into()
+        };
         hits.push(AccountHit { rect: visible, action: AccountAction::Open(card.key()) });
         let x = rect.left + 14.0;
         let split = rect.left + rect.width() * 0.40;
         let left_w = split - x - 16.0;
-        let logo = (x + 11.0, rect.top + 20.0);
+        let logo = (x + 9.0, rect.top + 20.0);
         let tint = semantic::tint_pair(ctx, card.tone);
-        draw_surface(canvas, Rect::from_xywh(x, logo.1 - 11.0, 22.0, 22.0), 7.0, tint.bg_tint, 0.0);
         assets.icons.draw_agent(canvas, card.id, logo.0, logo.1, 18.0, theme::quota_icon_at(card.tone, logo, ground));
-        let name_w = (fonts.measure_width(card.name, &title) + 3.0).min(left_w - 29.0);
-        fonts.draw_text_centered_y(canvas, card.name, x + 28.0, logo.1, name_w, &title);
-        let arrow = if pointer.is_some() { TextRole::Primary } else { TextRole::Tertiary };
+        let name_w = (fonts.measure_width(card.name, &title) + 3.0).min(left_w - 26.0);
+        fonts.draw_text_centered_y(canvas, card.name, x + 25.0, logo.1, name_w, &title);
+        let arrow = if hovered { TextRole::Primary } else { TextRole::Tertiary };
         crate::primitives::draw_icon_chevron_right(canvas, rect.right - 15.0, rect.center_y(), 11.0, theme::text(arrow));
         let metrics = Rect::new(split, rect.top + 13.0, rect.right - 32.0, rect.bottom - 13.0);
         if let Some(account) = card.account {
@@ -321,7 +356,7 @@ pub fn draw_rail(
             let month = account_month(card, quota);
             let payback = ratio(month, fee);
             let plan = crate::quota_data::display_plan(&account.plan).replace('_', " ");
-            let plan_x = x + 32.0 + name_w;
+            let plan_x = x + 30.0 + name_w;
             let plan_style = ctx.text(TextScale::SmallReading, TextInk::Color(tint.fg)).align(TextAlign::Center);
             let plan_w = (fonts.measure_width(&plan, &plan_style).ceil() + 14.0).min(x + left_w - plan_x);
             if !plan.is_empty() && plan_w >= 22.0 {
@@ -330,15 +365,6 @@ pub fn draw_rail(
                 let mut style = plan_style;
                 style.color = ink;
                 fonts.draw_text_centered_y(canvas, &plan, plan_x + 4.0, logo.1, plan_w - 8.0, &style);
-                if let Some(point) = pointer.filter(|p| plan_rect.contains(skia_safe::Point::from(*p))) {
-                    tooltip = Some(Tooltip { point, lines: vec![
-                        format!("月费 {}", fee["usd"].as_f64().map(|usd| token::money(usd, 0, 0, &quota.token_display).trim_start_matches("≈ ").to_owned()).unwrap_or_else(|| "—".into())),
-                        format!("续费 {}", fee["renewDay"].as_u64().map(|day| format!("每月 {day} 日")).unwrap_or_else(|| "—".into())),
-                        format!("本月估算 {}", token::value_money(month, &quota.token_display)),
-                        format!("回本倍数 {}", payback.text()),
-                        payback.hint().into(),
-                    ] });
-                }
             }
             fonts.draw_text_centered_y(canvas, &account.label, x, rect.center_y(), left_w, &caption);
             let windows = summary_windows(card);
@@ -373,7 +399,7 @@ pub fn draw_rail(
                 draw_surface(canvas, Rect::from_xywh(x, baseline - 2.5, 5.0, 5.0), 2.5, ctx.accent_color(accent), 0.0);
             }
             fonts.draw_text_centered_y(canvas, &status, status_x, baseline, status_w, &status_style);
-            if let Payback::Multiple(_) = payback {
+            if let Payback::Multiple(_) | Payback::AtLeast(_) = payback {
                 let value = format!("回本 {}", payback.text());
                 let spec = ctx.text(TextScale::Caption, payback.ink()).align(TextAlign::Right);
                 let width = fonts.measure_width(&value, &spec).ceil() + 2.0;
@@ -410,7 +436,6 @@ pub fn draw_rail(
     }
     drop(clip);
     canvas.restore();
-    if let Some(tooltip) = tooltip { draw_tooltip(canvas, assets, rail, tooltip); }
     hits
 }
 
@@ -541,7 +566,7 @@ pub fn render_detail(
     if card.account.is_some() {
         let payback = ratio(month, fee);
         let value = payback.text();
-        let scale = if matches!(payback, Payback::Multiple(_)) { TextScale::Reading } else { TextScale::Caption };
+        let scale = if matches!(payback, Payback::Multiple(_) | Payback::AtLeast(_)) { TextScale::Reading } else { TextScale::Caption };
         let spec = design_ctx.text(scale, payback.ink());
         let label_w = fonts.measure_width("回本倍数", &label_spec).ceil() + 7.0;
         let value_w = fonts.measure_width(&value, &spec).ceil() + 3.0;
@@ -556,7 +581,17 @@ pub fn render_detail(
         fonts.draw_text(canvas, &value, ratio_x + label_w, y, value_w, &spec);
         let hit = Rect::from_xywh(ratio_x, y - 1.0, label_w + value_w, 18.0);
         if let Some(point) = mouse.filter(|p| hit.contains(skia_safe::Point::from(*p))) {
-            tooltip = Some(Tooltip { point, lines: vec![payback.hint().into()] });
+            let mut lines = vec![payback.hint().into()];
+            if matches!(payback, Payback::AtLeast(_) | Payback::MissingPrice) {
+                let missing = unpriced_models(card, quota);
+                if !missing.is_empty() {
+                    lines.push(format!("未定价模型：{}", missing.join("、")));
+                }
+                if matches!(payback, Payback::AtLeast(_)) {
+                    lines.push("可在 设置 → Agent → Token 统计 → 模型单价 手动补充".into());
+                }
+            }
+            tooltip = Some(Tooltip { point, lines });
         }
     }
     if show_estimate || card.account.is_some() { header += 16.0; }
@@ -659,7 +694,8 @@ mod tests {
         assert_eq!(ratio(&json!({"costUsd":0,"unpricedTokens":0}), &fee).text(), "0.0×");
         assert_eq!(ratio(&month, &Value::Null).text(), "未设月费");
         assert_eq!(ratio(&month, &json!({"usd":0})).text(), "月费为零");
-        assert_eq!(ratio(&json!({"costUsd":48.6,"unpricedTokens":1}), &fee).text(), "缺少单价");
+        assert_eq!(ratio(&json!({"costUsd":48.6,"unpricedTokens":1}), &fee).text(), "≥ 2.4×");
+        assert_eq!(ratio(&json!({"costUsd":0.0,"unpricedTokens":100}), &fee).text(), "缺少单价");
         assert_eq!(ratio(&json!({"costUsd":48.6}), &fee).text(), "暂无数据");
         assert_eq!(ratio(&Value::Null, &fee).text(), "暂无数据");
     }
@@ -739,6 +775,20 @@ mod tests {
         assert!(hits.iter().all(|hit| hit.rect.height() >= 50.0));
         let next = draw_rail(surface.canvas(), &assets, rail, &cards, 1.0, 0.0, None, &quota, |_, _, _| {});
         assert!(matches!(&next[0].action, AccountAction::Open(key) if key == "claude:local"));
+
+        // At rest, rows should have no card box frame or agent icon backdrop; hovering paints HoverSurface.
+        let mut rest_surface = skia_safe::surfaces::raster_n32_premul((505, 400)).unwrap();
+        rest_surface.canvas().clear(Color::TRANSPARENT);
+        draw_rail(rest_surface.canvas(), &assets, rail, &cards, 0.0, 0.0, None, &quota, |_, _, _| {});
+        let rest_px = rest_surface.peek_pixels().unwrap();
+        assert_eq!(rest_px.get_color((3, 40)).a(), 0, "resting row should not draw outer box");
+        assert_eq!(rest_px.get_color((23, 9)).a(), 0, "agent icon should not draw a dark backdrop box");
+
+        let mut hover_surface = skia_safe::surfaces::raster_n32_premul((505, 400)).unwrap();
+        hover_surface.canvas().clear(Color::TRANSPARENT);
+        draw_rail(hover_surface.canvas(), &assets, rail, &cards, 0.0, 0.0, Some((100.0, 40.0)), &quota, |_, _, _| {});
+        let hover_px = hover_surface.peek_pixels().unwrap();
+        assert!(hover_px.get_color((3, 40)).a() > 0, "hovered row should draw HoverSurface");
     }
     use crate::config::ShellMaterial;
     use crate::graphics::surface::with_material;
