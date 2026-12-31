@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener, urlopen
 from urllib.parse import quote
 
-from codex_client import QuotaError, account_details, number, oauth_credentials, read_oauth_limits, read_rpc_limits
+from codex_client import QuotaError, account_details, number, oauth_credentials, read_oauth_limits, read_rpc_limits, same_login
 from reader_runtime import RetrySchedule, transient_network
 
 _reader_retry = RetrySchedule(60, 300)
@@ -129,12 +129,12 @@ def read_claude():
     token, plan = credentials
     try:
         usage = request_json("https://api.anthropic.com/api/oauth/usage", token=token,
-                             headers={"anthropic-beta": "oauth-2025-04-20", "User-Agent": "Wakuwaku/0.3.7"})
+                             headers={"anthropic-beta": "oauth-2025-04-20", "User-Agent": "Ciallo"})
         windows = claude_windows(usage)
         if not windows:
             return None
         profile = request_json("https://api.anthropic.com/api/oauth/profile", token=token,
-                               headers={"User-Agent": "Wakuwaku/0.3.7"})
+                               headers={"User-Agent": "Ciallo"})
     except HTTPError as error:
         if error.code in (401, 403):
             return {"status": "authentication"}
@@ -493,6 +493,7 @@ def read_tracked(home):
         if auth:
             row["status"] = "unavailable"
             row["account"], expected = account_details(auth[1], auth[3], auth[2])
+            row["identity"] = expected
             version = hashlib.sha256(auth[0].encode()).digest()
             try:
                 if not _codex_retry.ready(folder, version):
@@ -501,7 +502,7 @@ def read_tracked(home):
                     result = read_oauth_limits(auth, 5, folder)
                 except QuotaError:
                     result = read_rpc_limits(12, None, None, folder)
-                if expected and result["identity"] == expected and oauth_credentials(folder) == auth:
+                if expected and result["identity"] == expected and same_login(auth, oauth_credentials(folder)):
                     row.update(reading("tracked", result["windows"]), account=result["account"], identity=expected)
                 _codex_retry.reset(folder)
             except QuotaError as error:

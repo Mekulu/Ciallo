@@ -139,7 +139,64 @@ fn meter(canvas: &Canvas, rect: Rect, value: Option<f32>, color: Color, track: C
     }
 }
 
+// Only rows actually presented on the detail card count. Store their original
+// identities so a later poll cannot replace what the user has read.
+#[derive(Default)]
+pub(super) struct ViewedNotice {
+    id: String,
+    epoch: u64,
+    source_requested: bool,
+    messages: Vec<Message>,
+    letters: Vec<crate::mail_store::MailEntry>,
+    results: Vec<(String, u64)>,
+}
+
+impl ViewedNotice {
+    fn matches(&self, item: &ActivityItem) -> bool { self.id == item.id && self.epoch == item.epoch }
+
+    fn result(&mut self, row: &AgentReceipt) {
+        if !self.results.iter().any(|(id, epoch)| id == &row.id && *epoch == row.epoch) {
+            self.results.push((row.id.clone(), row.epoch));
+        }
+    }
+}
+
 impl IslandView {
+    pub(super) fn notice_source_requested(&mut self) {
+        // The source handles its own confirmation, including deferred foreground
+        // visits. Closing after a jump must not acknowledge the other rows.
+        if let Some(view) = &mut self.viewed_notice { view.source_requested = true; }
+    }
+
+    pub(crate) fn finish_viewed_notice(&mut self, engine: &mut ActivityEngine,
+        sources: &mut ActivitySourcesBridge, hub: &AgentHub) {
+        if self.mode == IslandMode::Workspace && self.active_tab == 0 && self.overview_sub == OverviewSubView::MailInbox {
+            sources.visit_inbox(engine, |account, uid| self.buttons.iter().any(|b|
+                matches!(&b.target, ClickTarget::MailOpenLetter(a, id) if a == account && *id == uid)
+                    && b.hit.bounds().height() >= 31.0));
+        } else if self.mode == IslandMode::Settings && self.settings.active_tab == MAIL_TAB {
+            sources.visit_inbox(engine, |account, uid| self.settings.inbox_shows(account, uid));
+        }
+        let Some(view) = &self.viewed_notice else { return };
+        if matches!(self.mode, IslandMode::ActivityCard | IslandMode::Drawer)
+            && self.activity_detail().is_some_and(|item| view.matches(item)) { return; }
+        let view = self.viewed_notice.take().unwrap();
+        if view.source_requested { return; }
+        if !view.messages.is_empty() { crate::messenger::consume_viewed(&view.messages); }
+        for (id, epoch) in &view.results { hub.mark_result_seen(id, Some(*epoch)); }
+        if view.id == "mail:unread" { sources.consume_mail(&view.letters); }
+        // Mail Agent messages are one-shot. Other groups are reconciled from
+        // the remaining source rows on this same tick.
+        let Some(item) = engine.get(&view.id).filter(|item| view.matches(item)) else { return };
+        match item.kind {
+            ActivityKind::MailNotice if view.id.starts_with("mail-agent:") && !view.letters.is_empty() =>
+                engine.remove_ended(&view.id),
+            ActivityKind::Network | ActivityKind::DiskLowSpace | ActivityKind::LowBattery | ActivityKind::DeviceLow =>
+                engine.acknowledge_warning(&view.id),
+            _ => {}
+        }
+    }
+
     // A group row's context menu can jump directly, before opening its detail.
     // A stale menu must not jump to a different row or a newer result.
     pub(super) fn receipt_target(&self, item: &ActivityItem, id: &str, epoch: u64) -> bool {
@@ -633,6 +690,13 @@ impl IslandView {
 
     pub(super) fn render_activity_card(&mut self, canvas: &Canvas, rect: Rect, interactive: bool) {
         let Some(item) = self.activity_detail().cloned() else { return; };
+        if interactive && !item.unavailable && matches!(self.mode, IslandMode::ActivityCard | IslandMode::Drawer)
+            && matches!(item.kind, ActivityKind::QqNotice | ActivityKind::WeChatAttention | ActivityKind::MailNotice
+                | ActivityKind::AgentResult | ActivityKind::AgentGroup | ActivityKind::Network
+                | ActivityKind::DiskLowSpace | ActivityKind::LowBattery | ActivityKind::DeviceLow)
+            && self.viewed_notice.as_ref().is_none_or(|view| !view.matches(&item)) {
+            self.viewed_notice = Some(ViewedNotice { id: item.id.clone(), epoch: item.epoch, ..Default::default() });
+        }
         self.notice_scroll_max = 0.0;
         match &item.payload {
             NoticePayload::Device { .. } if item.kind == ActivityKind::DeviceCharging =>
@@ -809,6 +873,13 @@ impl IslandView {
                 let radius = notice_row_radius(row, NOTICE_INSET);
                 if Some(i) == hover { theme::draw_surface(canvas, row, radius, SurfaceRole::HoverSurface); }
                 view.draw_message_row(canvas, row, group, view.detailed_notifications, false);
+                if let Some(read) = view.viewed_notice.as_mut().filter(|_| interactive && visible.contains(row.center())) {
+                    for message in messages.iter().filter(|message| group.contains(message)) {
+                        if !read.messages.iter().any(|old| old.same_receipt(message)) {
+                            read.messages.push(message.clone());
+                        }
+                    }
+                }
                 view.register_visible_row(row, visible, radius, actions[i].clone(), interactive);
             }
         });
@@ -869,6 +940,9 @@ impl IslandView {
             for (i, result) in rows.iter().enumerate() {
                 let row = Rect::from_xywh(inside.left, inside.top + i as f32 * AGENT_ROW - view.notice_scroll, inside.width(), AGENT_ROW);
                 if !row.intersects(visible) { continue; }
+                if let Some(read) = view.viewed_notice.as_mut().filter(|_| interactive && visible.contains(row.center())) {
+                    read.result(result);
+                }
                 let hovered = hover == Some(i);
                 if i > 0 && group_separator_visible(i, hover) {
                     hairline(canvas, row, 60.0, theme::divider());
@@ -931,6 +1005,7 @@ impl IslandView {
     }
 
     fn render_agent_result(&mut self, canvas: &Canvas, rect: Rect, row: &AgentReceipt, interactive: bool) {
+        if let Some(read) = self.viewed_notice.as_mut().filter(|_| interactive) { read.result(row); }
         let design_ctx = StyleContext::current();
         let layout = self.agent_card_layout(row, rect.width());
         let hit = rect.with_inset((AGENT_CARD_EDGE, AGENT_CARD_EDGE));
@@ -1060,6 +1135,9 @@ impl IslandView {
                 let action = ClickTarget::OpenNoticeMail(mail.account_id.clone(), mail.uid);
                 let mut mail_hit = row;
                 if mail_hit.intersect(visible) {
+                    if let Some(read) = view.viewed_notice.as_mut().filter(|_| interactive && visible.contains(row.center())) {
+                        if !read.letters.iter().any(|old| old.same_letter(mail)) { read.letters.push(mail.clone()); }
+                    }
                     if interactive { view.register_context_row(mail_hit, action.clone()); }
                     let title = if detailed && !mail.from_name.trim().is_empty() { mail.from_name.as_str() } else { "新邮件" };
                     let subject = if !detailed { "有新内容待查看" } else if mail.subject.trim().is_empty() { "无主题" } else { &mail.subject };
@@ -1508,9 +1586,62 @@ mod tests {
                     surface.canvas().clear(Color::TRANSPARENT);
                     view.draw_message_avatar(surface.canvas(), 24., 24., wechat, None);
                     let pixels = surface.peek_pixels().unwrap();
-                    for point in [(7, 24), (40, 24)] {
+                    for point in [(7, 24), (40, 24), (34, 14)] {
                         assert_eq!(pixels.get_color(point).a(), 0, "{material:?} icon well at {point:?}");
                     }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn preview_notification_artwork_across_materials() {
+        let Some(path) = std::env::var_os("CIALLO_NOTICE_ICON_PREVIEW") else { return };
+        use crate::graphics::surface::{draw_rounded_panel_shell, with_material};
+        let view = IslandView::new(crate::assets::AssetLibrary::load(), 264.);
+        let mut image = skia_safe::surfaces::raster_n32_premul((1296, 654)).unwrap();
+        let canvas = image.canvas();
+        canvas.clear(Color::from_rgb(98, 115, 142)).scale((3., 3.));
+        for (index, (material, name)) in [(ShellMaterial::Plain, "纯黑"),
+            (ShellMaterial::DarkGlass, "深色玻璃"), (ShellMaterial::LiquidGlass, "液态玻璃")].into_iter().enumerate() {
+            with_material(material, || {
+                let y = 43. + 66. * index as f32;
+                let rect = Rect::from_xywh(12., y - 28., 408., 56.);
+                draw_rounded_panel_shell(canvas, rect, 28., 0.7, 0.085, material);
+                let spec = StyleContext::current().text(TextScale::Label, TextInk::Role(TextRole::Primary));
+                view.assets.fonts.draw_text_centered_y(canvas, name, 34., y, 76., &spec);
+                for (x, kind) in [(126., ActivityKind::QqNotice), (190., ActivityKind::MailNotice),
+                    (254., ActivityKind::WeChatAttention)] {
+                    view.draw_notification_icon(canvas, "", kind, &NoticePayload::None,
+                        "", x, y, 34., theme::accent(AccentRole::Blue));
+                }
+                view.assets.icons.draw_agent(canvas, "zcode", 318., y, 26., crate::quota_data::agent_style("zcode").1);
+                draw_device_badge(canvas, 379., y, 38., "headphones",
+                    BatteryReading { value: Some(0.68), charging: true }, false);
+            });
+        }
+        let png = image.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, 100).unwrap();
+        std::fs::write(path, png.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn notification_icons_have_transparent_negative_space() {
+        use crate::graphics::surface::with_material;
+        let view = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+            with_material(material, || {
+                for (kind, point) in [
+                    (ActivityKind::QqNotice, (13, 13)),
+                    (ActivityKind::MailNotice, (24, 30)),
+                    (ActivityKind::WeChatAttention, (16, 19)),
+                ] {
+                    let mut surface = skia_safe::surfaces::raster_n32_premul((96, 96)).unwrap();
+                    surface.canvas().clear(Color::TRANSPARENT).scale((2.0, 2.0));
+                    view.draw_notification_icon(surface.canvas(), "", kind, &NoticePayload::None,
+                        "", 24., 24., 36., theme::accent(AccentRole::Blue));
+                    let pixels = surface.peek_pixels().unwrap();
+                    assert_eq!(pixels.get_color((point.0 * 2, point.1 * 2)).a(), 0, "{material:?} {kind:?}");
+                    assert!((0..96).any(|x| pixels.get_color((x, 48)).a() > 100), "{kind:?}");
                 }
             });
         }
@@ -1581,6 +1712,59 @@ mod tests {
                     assert_eq!(pixels.get_color(point).a(), 0, "{material:?} static frame at {point:?}");
                 }
             });
+        }
+    }
+
+    #[test]
+    fn opening_the_inbox_retires_only_visible_letters_without_marking_them_read() {
+        let (mut app, mut surface) = crate::island_view::transition_tests::test_host();
+        let letter = |account: &str| crate::mail_store::MailEntry {
+            uid: 1, account_id: account.into(), ..Default::default()
+        };
+        app.mail.entries = std::sync::Arc::new(vec![letter("visible"), letter("other")]);
+        app.mail.arrivals = app.mail.entries.as_ref().clone();
+        app.sources.sync_mail(&mut app.engine, &mut app.mail, &app.store.cfg);
+        app.island.snap_mode(IslandMode::Workspace, 264.);
+        app.island.overview_sub = OverviewSubView::MailInbox;
+        app.island.render_overview_mail_inbox(surface.canvas(), Rect::from_wh(424., 106.), &app.mail, true);
+        app.island.finish_viewed_notice(&mut app.engine, &mut app.sources, &app.hub);
+        app.sources.sync_mail(&mut app.engine, &mut app.mail, &app.store.cfg);
+        let NoticePayload::Mail(pending) = &app.engine.get("mail:unread").unwrap().payload else { panic!() };
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].account_id, "other");
+        assert!(app.mail.entries.iter().all(|mail| !mail.seen));
+    }
+
+    #[test]
+    fn reading_mail_consumes_only_visible_rows_and_preserves_later_arrivals_and_inbox_state() {
+        use crate::mail_store::MailEntry;
+        for (interactive, jump, expected) in [
+            (false, false, vec![3, 2, 1]), (true, false, vec![3, 1]), (true, true, vec![3, 1]),
+        ] {
+            let (mut app, mut surface) = crate::island_view::transition_tests::test_host();
+            let letter = |uid| MailEntry { uid, account_id: "sample".into(), date_ms: uid, ..Default::default() };
+            app.mail.entries = std::sync::Arc::new(vec![letter(2), letter(1)]);
+            app.mail.arrivals = app.mail.entries.as_ref().clone();
+            app.sources.sync_mail(&mut app.engine, &mut app.mail, &app.store.cfg);
+            let item = app.engine.get("mail:unread").unwrap().clone();
+            app.island.drawer_detail = Some(DrawerSelection { item, viewed: false });
+            app.island.snap_mode(IslandMode::Drawer, 264.);
+            let rows = if jump { 2. } else { 1. };
+            app.island.render_activity_card(surface.canvas(),
+                Rect::from_wh(424., 2. * MAIL_INSET + rows * MAIL_ROW), interactive);
+            if jump {
+                app.island.notice_source_requested();
+                assert!(app.island.finish_mail_notice(&mut app.engine, &mut app.sources, "sample", 2));
+            }
+            app.mail.entries = std::sync::Arc::new(vec![letter(3), letter(2), letter(1)]);
+            app.mail.arrivals = vec![letter(3)];
+            app.sources.sync_mail(&mut app.engine, &mut app.mail, &app.store.cfg);
+            app.island.close_drawer_detail(264.);
+            app.island.finish_viewed_notice(&mut app.engine, &mut app.sources, &app.hub);
+            app.sources.sync_mail(&mut app.engine, &mut app.mail, &app.store.cfg);
+            let NoticePayload::Mail(pending) = &app.engine.get("mail:unread").unwrap().payload else { panic!() };
+            assert_eq!(pending.iter().map(|m| m.uid).collect::<Vec<_>>(), expected);
+            assert!(app.mail.entries.iter().all(|mail| !mail.seen));
         }
     }
 

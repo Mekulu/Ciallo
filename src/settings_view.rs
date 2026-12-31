@@ -514,6 +514,7 @@ enum SettingsScroll { Tab(usize), Plugin(&'static str), Inbox }
 
 /// 原生设置面板。
 pub struct SettingsPanel {
+    pub(crate) caret_on: bool,
     pub(crate) countdown_art: crate::ui::CountdownArtwork,
     render_context: UiCtx,
     pub active_tab: usize,
@@ -617,6 +618,7 @@ impl SettingsPanel {
             local_agents_cache: Vec::new(),
             local_agents_checked_at: None,
             collect_hits: true,
+            caret_on: true,
             buttons: Vec::with_capacity(96),
             hovered: None,
             pressed: None,

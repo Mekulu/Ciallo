@@ -1376,7 +1376,7 @@ impl IslandView {
         interactive: bool,
     ) {
         let now = data::now_ms();
-        let caret_on = (self.time_s * 2.0) as u32 % 2 == 0;
+        let caret_on = self.caret_blink.visible();
         self.todo.anchor = None;
         self.draw_todo_header(canvas, body, store.todos.remaining(), interactive);
         let field = Rect::from_xywh(body.left, body.top + 40.0, body.width(), INPUT_H);

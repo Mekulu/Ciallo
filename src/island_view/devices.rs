@@ -55,14 +55,11 @@ pub(super) fn draw_device_badge(canvas: &Canvas, cx: f32, cy: f32, size: f32,
             let badge = if size >= 48.0 { 16.0 } else { 14.0 };
             let (x, y) = (cx + r * 0.64, cy + r * 0.64);
             let role = if reading.charging { AccentRole::Green } else { AccentRole::Red };
-            let style = theme::button_style(ButtonRole::Accent(role));
-            let face = Rect::from_xywh(x - badge * 0.5, y - badge * 0.5, badge, badge);
-            theme::draw_surface(canvas, face.with_outset((1.5, 1.5)), badge * 0.5 + 1.5, SurfaceRole::ControlWell);
-            theme::draw_styled_surface(canvas, face, badge * 0.5, style.surface());
+            let ink = theme::status_icon(theme::accent(role));
             if reading.charging {
-                draw_icon_bolt(canvas, x, y, badge * 0.66, style.foreground);
+                draw_icon_bolt(canvas, x, y, badge * 0.8, ink);
             } else {
-                paint.set_color(style.foreground).set_stroke_width(1.3).set_stroke_cap(skia_safe::paint::Cap::Round);
+                paint.set_color(ink).set_stroke_width(1.8).set_stroke_cap(skia_safe::paint::Cap::Round);
                 canvas.draw_line((x, y - 3.4), (x, y + 0.6), &paint);
                 canvas.draw_circle((x, y + 3.1), 0.75, &paint);
             }
@@ -246,6 +243,19 @@ impl IslandView {
 mod tests {
     use super::*;
     use crate::{config::ShellMaterial, graphics::surface::with_material};
+
+    #[test]
+    fn device_status_glyphs_are_not_on_button_faces() {
+        for charging in [false, true] {
+            let mut surface = skia_safe::surfaces::raster_n32_premul((64, 64)).unwrap();
+            surface.canvas().clear(Color::TRANSPARENT);
+            draw_device_badge(surface.canvas(), 32.0, 32.0, 48.0, "headphones",
+                BatteryReading { value: Some(0.1), charging }, false);
+            let pixels = surface.peek_pixels().unwrap();
+            assert_eq!(pixels.get_color((54, 47)).a(), 0);
+            assert!((43..52).any(|y| pixels.get_color((47, y)).a() > 80));
+        }
+    }
 
     #[test]
     fn device_pictogram_has_no_plate_or_frame_in_any_material() {

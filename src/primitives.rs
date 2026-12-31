@@ -991,31 +991,14 @@ fn draw_notice_icon_stroked(canvas: &Canvas, name: &str, cx: f32, cy: f32, size:
             let mut fill = Paint::default();
             fill.set_anti_alias(true);
             fill.set_color(color);
+            let mut eyes = PathBuilder::new();
+            for dot in [(6.2, 8.8), (11.1, 8.8), (15.3, 14.0), (19.2, 14.0)] {
+                eyes.add_circle(dot, 0.95, None);
+            }
+            canvas.clip_path(&eyes.detach(), ClipOp::Difference, true);
             if let Some(p) = skia_safe::Path::from_svg("M3.7 14 2 17l4-1.2a8 8 0 0 0 4 .4 6.7 6.7 0 0 1 6.8-7.7A8 7 0 0 0 1 10a6 6 0 0 0 2.7 4z M21.5 18.9l1.3 2.4-3.1-1a6.5 5.8 0 1 1 1.8-1.4z") {
                 canvas.draw_path(&p, &fill);
             }
-            fill.set_color(colors::BG);
-            for dot in [(6.2, 8.8), (11.1, 8.8), (15.3, 14.0), (19.2, 14.0)] { canvas.draw_circle(dot, 0.85, &fill); }
-        }
-        "qq" => {
-            let mut fill = Paint::default();
-            fill.set_anti_alias(true).set_color(colors::rgb(245, 175, 70));
-            canvas.draw_oval(Rect::from_xywh(3.0, 17.0, 9.0, 5.5), &fill);
-            canvas.draw_oval(Rect::from_xywh(12.0, 17.0, 9.0, 5.5), &fill);
-            fill.set_color(colors::rgb(24, 28, 35));
-            canvas.draw_oval(Rect::from_xywh(2.5, 8.0, 19.0, 12.5), &fill);
-            canvas.draw_oval(Rect::from_xywh(5.0, 1.0, 14.0, 16.0), &fill);
-            fill.set_color(Color::WHITE);
-            canvas.draw_oval(Rect::from_xywh(6.0, 10.0, 12.0, 11.0), &fill);
-            canvas.draw_oval(Rect::from_xywh(8.1, 4.5, 3.0, 4.4), &fill);
-            canvas.draw_oval(Rect::from_xywh(12.7, 4.5, 3.0, 4.4), &fill);
-            fill.set_color(colors::rgb(24, 28, 35));
-            canvas.draw_circle((10.1, 6.9), 0.7, &fill);
-            canvas.draw_circle((13.8, 6.9), 0.7, &fill);
-            fill.set_color(colors::rgb(245, 175, 70));
-            canvas.draw_oval(Rect::from_xywh(9.0, 8.5, 6.0, 2.5), &fill);
-            fill.set_color(colors::RED);
-            canvas.draw_rect(Rect::from_xywh(5.0, 11.4, 14.0, 2.8), &fill);
         }
         "disk" => path("M5 3h14l3 11v5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5z M2 14h20 M6 17h.1 M10 17h.1"),
         "warning" => path("M12 3 2 20h20z M12 9v4 M12 16h.1"),

@@ -160,7 +160,7 @@ fn message_id(address: &str) -> String {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(now_ms());
     h.write_u32(std::process::id());
-    let domain = split(address).map(|(_, d)| d).unwrap_or_else(|| "wakuwaku.invalid".into());
+    let domain = split(address).map(|(_, d)| d).unwrap_or_else(|| "ciallo.invalid".into());
     format!("{:016x}.{}@{domain}", h.finish(), now_ms())
 }
 

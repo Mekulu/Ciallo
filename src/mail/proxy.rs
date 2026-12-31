@@ -325,7 +325,7 @@ fn waited(e: &io::Error) -> bool {
 // what comes after it is the server's (an IMAP greeting may come with it).
 fn through_http(tcp: &mut TcpStream, host: &str, port: u16) -> Result<(), Said> {
     let to = target(host, port);
-    let ask = format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\nUser-Agent: wakuwaku\r\nProxy-Connection: keep-alive\r\n\r\n");
+    let ask = format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\nUser-Agent: Ciallo\r\nProxy-Connection: keep-alive\r\n\r\n");
     tcp.write_all(ask.as_bytes()).map_err(|e| (Fail::ProxyDown as fn(Hop) -> Fail, e.to_string(), ""))?;
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {

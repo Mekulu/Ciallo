@@ -812,7 +812,7 @@ pub(super) fn export_features(app: &mut AppHost, out: &Path) -> io::Result<()> {
         show_group(app, out, "music-compact.png", 80.0)?;
     }
     let file = out.join("暂存验收.txt");
-    fs::write(&file, "Wakuwaku file shelf")?;
+    fs::write(&file, "Ciallo file shelf")?;
     let absolute = file.canonicalize()?;
     app.island.snap_mode(IslandMode::Archipelago, width);
     app.on_island_input(InputEvent::FilesDropped(vec![absolute.to_string_lossy().into_owned()]));
@@ -1053,7 +1053,7 @@ pub(super) fn export_token_monitor(app: &mut AppHost, out: &Path) -> io::Result<
     let (_, original, _) = app.tasklet.quota_preview_points();
     require(original.is_some(), "second hover reveals account detail")?;
     app.tasklet.set_global_cursor(Some((tabs[1].center_x(), tabs[1].center_y())));
-    for _ in 0..3 { app.tasklet.tick(0.016, &app.store.cfg, &app.quota, false); }
+    for _ in 0..12 { app.tasklet.tick(0.016, &app.store.cfg, &app.quota, false); }
     app.render_tasklet(scratch.canvas(), 1.0);
     require(app.tasklet.quota_preview_points().1 == original, "switching Agent preserves the detail shell")?;
 
@@ -1074,7 +1074,7 @@ pub(super) fn seed_token_statistics(app: &mut AppHost) {
     let (midnight, date) = local_midnight();
     let ids = ["codex", "agy", "claude", "dsh", "omp", "reasonix"];
     let models = ["GPT-5.6 Sol", "Gemini 3.1 Pro", "Claude Opus 4.8", "DeepSeek V4 Pro", "Claude Sonnet", "Reasonix"];
-    let projects = ["Wakuwaku Native", "桌面动画资源库", "本地日志工具", "字体与视觉检查", "媒体控件", "剪贴板索引"];
+    let projects = ["Ciallo", "桌面动画资源库", "本地日志工具", "字体与视觉检查", "媒体控件", "剪贴板索引"];
     let tools = ["Read", "rg", "Apply Patch", "Shell", "Build", "Test"];
     let paths = projects.map(|name| Path::new("preview").join(name).join("sample.jsonl"));
     let mut prices = json!({});
@@ -1759,7 +1759,7 @@ pub(super) fn export_notifications(app: &mut AppHost, out: &Path) -> io::Result<
     require(qq.width() == 36.0 && qq.height() == 36.0, "QQ side uses a 36 DIP circle")?;
     seed_preview(sample_messages());
     let entry = MailEntry { account_id: "preview".into(), account_email: String::new(), uid: 1, validity: 1, seen: false,
-        date_ms: now, date_label: "刚刚".into(), from_name: "Wakuwaku Studio".into(), from_addr: String::new(),
+        date_ms: now, date_label: "刚刚".into(), from_name: "账号安全中心".into(), from_addr: String::new(),
         subject: "你的登录验证码".into(), snippet: "本次验证码为 482916。".into(),
         otp: Some("482916".into()) };
     app.mail.entries = std::sync::Arc::new(vec![entry.clone()]);
@@ -1794,16 +1794,12 @@ pub(super) fn export_notifications(app: &mut AppHost, out: &Path) -> io::Result<
     app.on_island_input(InputEvent::MouseLeave);
     app.on_island_input(InputEvent::KeyEscape);
     group_steps(app, 6);
-    // Closing a detail never acknowledges it. Remove only the preview
-    // fixtures explicitly so the next set of seats can be inspected.
-    let mut pending = crate::messenger::snapshot().items;
+    let pending = crate::messenger::snapshot().items;
     let qq_samples = ["qq-1", "qq-2", "qq-3"];
-    require(app.engine.get("messenger:qq").is_some()
-        && qq_samples.iter().all(|id| pending.iter().any(|row| row.id == *id)),
-        "closing QQ keeps both conversations and all three receipts")?;
-    pending.retain(|row| !qq_samples.contains(&row.id.as_str()));
-    seed_preview(pending);
-    group_steps(app, 6);
+    require(app.engine.get("messenger:qq").is_none()
+        && pending.iter().all(|row| !qq_samples.contains(&row.id.as_str()))
+        && pending.iter().any(|row| row.id == "wx-1"),
+        "reading QQ clears the visible conversations and preserves WeChat")?;
     let receipts: Vec<_> = app.hub.summary().unseen_results.into_iter()
         .filter(|row| matches!(row.id.as_str(), "notice-claude" | "notice-opencode" | "notice-agy"))
         .filter_map(|row| row.result_at.map(|epoch| (row.id, epoch))).collect();
@@ -1813,12 +1809,8 @@ pub(super) fn export_notifications(app: &mut AppHost, out: &Path) -> io::Result<
     app.on_island_input(InputEvent::KeyEscape);
     group_steps(app, 6);
     let unseen = app.hub.summary().unseen_results;
-    require(receipts.iter().all(|(id, epoch)| unseen.iter().any(|row|
-        &row.id == id && row.result_at == Some(*epoch))), "closing a group keeps every Agent receipt")?;
-    for (id, epoch) in receipts {
-        require(app.hub.mark_result_seen(&id, Some(epoch)), "acknowledge only the sample receipt and epoch")?;
-    }
-    group_steps(app, 6);
+    require(!receipts.iter().any(|(id, epoch)| unseen.iter().any(|row|
+        &row.id == id && row.result_at == Some(*epoch))), "closing the visible group clears the three receipts")?;
     show_group(app, out, "06-charge-wechat-mail.png", 100.0)?;
     let mail = app.island.side_rect("mail:unread").ok_or_else(|| io::Error::other("mail seat"))?;
     require(mail.width() == 36.0 && mail.height() == 36.0, "compact mail seat")?;
@@ -1839,19 +1831,15 @@ pub(super) fn export_notifications(app: &mut AppHost, out: &Path) -> io::Result<
     app.on_island_input(InputEvent::MouseLeave);
     app.on_island_input(InputEvent::KeyEscape);
     group_steps(app, 6);
-    require(app.engine.get("mail:unread").is_some(), "closing an OTP does not read its mail")?;
-    app.sources.consume_mail(app.mail.entries.as_slice());
-    group_steps(app, 6);
+    require(app.engine.get("mail:unread").is_none() && !app.mail.entries[0].seen,
+        "closing the card clears its notice without reading mail in the inbox")?;
     open(app, "messenger:wechat")?;
     show_group(app, out, "09-wechat-detail.png", 192.0)?;
     app.on_island_input(InputEvent::KeyEscape);
     group_steps(app, 6);
-    let mut pending = crate::messenger::snapshot().items;
-    require(app.engine.get("messenger:wechat").is_some() && pending.iter().any(|row| row.id == "wx-1"),
-        "closing WeChat keeps the receipt until a confirmed visit")?;
-    pending.retain(|row| row.id != "wx-1");
-    seed_preview(pending);
-    group_steps(app, 6);
+    require(app.engine.get("messenger:wechat").is_none()
+        && !crate::messenger::snapshot().items.iter().any(|row| row.id == "wx-1"),
+        "closing the viewed WeChat notice clears its receipt")?;
 
     let rows = vec![AgentReceipt { id: "preview:one".into(), epoch: now, agent: "codex".into(),
         name: "Codex".into(), project: "群岛通知".into(), status: "已完成".into(), error: None,
@@ -2198,7 +2186,7 @@ pub(super) fn export_mail(app: &mut AppHost, out: &Path) -> io::Result<()> {
             date_label: "11/28 21:40".into(),
             from_name: "Linear".into(),
             from_addr: "notifications@linear.app".into(),
-            subject: "WAK-248 邮件双栏与选字交互评审".into(),
+            subject: "邮件双栏与选字交互评审".into(),
             snippet: "设计师已经同步了 v2 视觉稿，请确认顶部返回按钮与验证码芯片位置。".into(),
             otp: None,
         },

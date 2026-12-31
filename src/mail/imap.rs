@@ -241,7 +241,7 @@ fn caps_of(list: &[Capability]) -> Vec<String> {
 // Who is asking, for servers that want to know (163, 126 and yeah.net will
 // not open a folder before).
 fn our_id() -> Vec<(IString<'static>, NString<'static>)> {
-    [("name", "Wakuwaku"), ("version", env!("CARGO_PKG_VERSION")), ("vendor", "Wakuwaku")]
+    [("name", "Ciallo"), ("version", env!("CARGO_PKG_VERSION")), ("vendor", "Ciallo")]
         .into_iter()
         .filter_map(|(k, v)| Some((IString::try_from(k).ok()?, NString(Some(IString::try_from(v).ok()?)))))
         .collect()

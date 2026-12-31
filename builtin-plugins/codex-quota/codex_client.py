@@ -86,10 +86,16 @@ def window_name(minutes, key):
 def parse_windows(data: dict) -> list[dict]:
     buckets = data.get("rateLimitsByLimitId")
     bucket = buckets.get("codex") if isinstance(buckets, dict) else None
-    if not isinstance(bucket, dict):
-        bucket = data.get("rateLimits")
-    if not isinstance(bucket, dict):
-        raise QuotaError("unavailable")
+    # An empty named bucket can accompany a usable default snapshot.
+    for candidate in (bucket, data.get("rateLimits")):
+        if isinstance(candidate, dict):
+            windows = _bucket_windows(candidate)
+            if any(w["remaining"] is not None for w in windows):
+                return windows
+    raise QuotaError("unavailable")
+
+
+def _bucket_windows(bucket):
     windows = []
     for key in ("primary", "secondary"):
         window = bucket.get(key)
@@ -105,8 +111,6 @@ def parse_windows(data: dict) -> list[dict]:
             "remaining": None if used is None else max(0, min(100, 100 - used)),
             "resetsAt": reset if reset and reset > 0 else None,
         })
-    if not windows:
-        raise QuotaError("unavailable")
     return windows
 
 
@@ -173,6 +177,18 @@ def oauth_credentials(home=None):
     return access, email, workspace, plan
 
 
+def same_login(previous, current):
+    # Codex can renew a token while a quota request is in flight. Only accept
+    # that change if both the unmasked user and workspace are still known.
+    if not previous or not current:
+        return False
+    if previous == current:
+        return True
+    _, email, workspace, _ = previous
+    return bool(email and workspace and email.casefold() == current[1].casefold()
+                and workspace == current[2])
+
+
 def oauth_windows(payload):
     if not isinstance(payload, dict):
         raise QuotaError("unavailable")
@@ -196,7 +212,7 @@ def read_oauth_limits(credentials, timeout, home=None):
     access, email, workspace, plan = credentials
     account, identity = account_details(email, plan, workspace)
     request = Request("https://chatgpt.com/backend-api/wham/usage",
-                      headers={"Accept": "application/json", "User-Agent": "Wakuwaku/0.3.7"})
+                      headers={"Accept": "application/json", "User-Agent": "Ciallo"})
     request.add_unredirected_header("Authorization", f"Bearer {access}")
     if workspace:
         request.add_unredirected_header("ChatGPT-Account-Id", workspace)
@@ -209,7 +225,7 @@ def read_oauth_limits(credentials, timeout, home=None):
         raise QuotaError(code, account, identity) from None
     except (OSError, URLError, ValueError, HTTPException):
         raise QuotaError("network", account, identity) from None
-    if oauth_credentials(home) != credentials:
+    if not same_login(credentials, oauth_credentials(home)):
         raise QuotaError("authentication")
     windows = oauth_windows(payload)
     account["plan"] = str(payload.get("plan_type") or payload.get("planType") or plan)
@@ -226,7 +242,7 @@ def read_limits(timeout: float = 20, cancel: threading.Event | None = None,
     oauth_failure = None
     if credentials:
         _, email, workspace, plan = credentials
-        _, identity = account_details(email, plan, workspace)
+        account, identity = account_details(email, plan, workspace)
     if credentials and (_oauth_retry[0] != identity or start >= _oauth_retry[1]):
         if _oauth_retry[0] != identity:
             _oauth_backoff.reset()
@@ -243,10 +259,13 @@ def read_limits(timeout: float = 20, cancel: threading.Event | None = None,
     try:
         return read_rpc_limits(timeout, cancel, executable)
     except QuotaError as rpc_failure:
-        if (oauth_failure and oauth_failure.code in ("network", "service")
-                and rpc_failure.code in ("connection", "network", "service", "timeout", "not_found")
-                and oauth_credentials() == credentials):
-            raise oauth_failure from None
+        # A failed app-server startup has no account metadata. During HTTP
+        # backoff it must not discard a recent reading for the same login.
+        if (credentials and identity and rpc_failure.identity in (None, identity)
+                and rpc_failure.code in ("connection", "network", "service", "timeout", "not_found", "unavailable")
+                and same_login(credentials, oauth_credentials())):
+            code = oauth_failure.code if oauth_failure else rpc_failure.code
+            raise QuotaError(code, account, identity) from None
         raise
 
 
@@ -327,7 +346,7 @@ def _rpc_session(timeout, cancel, executable, home):
 
     try:
         send({"id": 1, "method": "initialize", "params": {"clientInfo": {
-            "name": "wakuwaku_codex_quota", "title": "Codex quota widget", "version": "1.0.0",
+            "name": "ciallo_codex_quota", "title": "Ciallo Agent 额度", "version": "1.0.0",
         }}})
         result(1)
         send({"method": "initialized", "params": {}})
@@ -396,6 +415,6 @@ def read_rpc_limits(timeout, cancel, executable, home=None):
             if error.code == "authentication":
                 raise
             raise QuotaError(error.code, account, identity) from None
-        if current and oauth_credentials(home) != current:
+        if current and not same_login(current, oauth_credentials(home)):
             raise QuotaError("authentication")
         return {"account": account, "identity": identity, "windows": windows, "source": "rpc"}

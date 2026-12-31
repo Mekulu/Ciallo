@@ -606,10 +606,27 @@ fn parse_codex_quota_snapshot(root: &Value, usage: &UsageSnapshot) -> Option<Vec
 
     let mut grouped: HashMap<String, Vec<AgentAccountQuota>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    let mut push_acc = |provider: &str, mut acc: AgentAccountQuota| {
+    let mut push_acc = |provider: &str, item: &Value, current: bool| {
+        let Some(mut acc) = parse_account_item(item, now, current) else { return };
         if provider != "codex" { acc.switch_id = None; }
         let entry = grouped.entry(provider.to_string()).or_default();
-        if !entry.iter().any(|a| a.id == acc.id) {
+        // Older error snapshots omitted identity. Never merge by masked e-mail alone.
+        let duplicate = entry.iter_mut().find(|a| a.id == acc.id || (provider == "codex" && a.current
+            && (view["identity"].as_str().is_none() || item["identity"].as_str().is_none())
+            && a.usage_key.as_deref().is_some_and(|key| !key.is_empty() && Some(key) == acc.usage_key.as_deref())
+            && a.label.eq_ignore_ascii_case(&acc.label)));
+        if let Some(existing) = duplicate {
+            let usable = |a: &AgentAccountQuota| a.windows.iter().any(|w| w.remaining.is_some() || w.balance.is_some());
+            if provider == "codex" && usable(&acc) && (!usable(existing) || existing.cached && !acc.cached) {
+                // Keep the local account's identity and never offer to switch to itself.
+                if existing.current {
+                    acc.current = true;
+                    acc.switch_id = None;
+                    acc.id.clone_from(&existing.id);
+                }
+                *existing = acc;
+            }
+        } else {
             entry.push(acc);
         }
         if !order.iter().any(|k| k == provider) {
@@ -618,22 +635,16 @@ fn parse_codex_quota_snapshot(root: &Value, usage: &UsageSnapshot) -> Option<Vec
     };
 
     // 1. 主 Codex 账号（view 顶层）
-    if let Some(main_codex) = parse_account_item(view, now, true) {
-        push_acc("codex", main_codex);
-    }
+    push_acc("codex", view, true);
 
     if let Some(aa) = view.get("agentAccounts") {
         if let Some(arr) = aa["codexTracked"].as_array() {
             for item in arr {
-                if let Some(acc) = parse_account_item(item, now, false) {
-                    push_acc("codex", acc);
-                }
+                push_acc("codex", item, false);
             }
         }
         for (provider, item) in aa.as_object().into_iter().flatten() {
-            if let Some(acc) = parse_account_item(item, now, true) {
-                push_acc(provider, acc);
-            }
+            push_acc(provider, item, true);
         }
         if let Some(arr) = aa.get("tracked").or_else(|| aa.get("trackedAccounts")).and_then(|v| v.as_array()) {
             for item in arr {
@@ -641,9 +652,7 @@ fn parse_codex_quota_snapshot(root: &Value, usage: &UsageSnapshot) -> Option<Vec
                     .get("provider")
                     .and_then(|v| v.as_str())
                     .unwrap_or("other");
-                if let Some(acc) = parse_account_item(item, now, false) {
-                    push_acc(provider, acc);
-                }
+                push_acc(provider, item, false);
             }
         }
     }
@@ -750,6 +759,35 @@ mod tests {
         assert_ne!(agents[0].accounts[0].label, agents[0].accounts[1].label);
         assert_eq!(agents[0].accounts[0].windows[0].balance.as_deref(), Some("CNY 0.00"));
         assert_eq!(agents[0].accounts[1].windows[0].balance.as_deref(), Some("CNY 42.50"));
+    }
+
+    #[test]
+    fn codex_failures_merge_by_identity_and_keep_the_best_same_account_reading() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let mut view = json!({"status":"network", "identity":"a",
+            "account":{"label":"t***t@example.test","usageKey":"workspace-a"},
+            "agentAccounts":{"codexTracked":[
+                {"id":"1", "status":"timeout", "account":{"label":"t***t@example.test","usageKey":"workspace-a"}},
+                {"id":"2", "identity":"b", "status":"network", "account":{"label":"t***t@example.test","usageKey":"workspace-b"}}
+            ]}});
+        let parse = |view: &Value| parse_codex_quota_snapshot(&json!({"widget":{"view":view}}),
+            &UsageSnapshot::default()).unwrap().remove(0);
+        let agent = parse(&view);
+        assert_eq!(agent.accounts.len(), 2);
+        assert!(agent.accounts[0].current);
+        assert_eq!(agent.accounts[1].id, "b");
+        assert!(agent.h5.is_none());
+
+        let tracked = &mut view["agentAccounts"]["codexTracked"][0];
+        tracked["identity"] = json!("a");
+        tracked["status"] = json!("live");
+        tracked["sampledAt"] = json!(now);
+        tracked["windows"] = json!([{"minutes":300,"remaining":77}]);
+        let agent = parse(&view);
+        assert_eq!(agent.accounts.len(), 2);
+        assert_eq!(agent.h5, Some(0.77));
+        assert_eq!(agent.accounts[0].windows[0].remaining, Some(0.77));
+        assert!(agent.accounts[0].current && agent.accounts[0].switch_id.is_none());
     }
 
     #[test]

@@ -361,7 +361,6 @@ pub struct TaskletView {
     close_delay_s: f32,
     panel_open: bool,
 
-    hovered_tab_id: Option<String>,
     pending_tab: Option<(String, f32)>,
     selected_agent_id: Option<String>,
 
@@ -459,7 +458,6 @@ impl TaskletView {
             open_delay_s: 0.0,
             close_delay_s: 0.0,
             panel_open: false,
-            hovered_tab_id: None,
             pending_tab: None,
             selected_agent_id: None,
             panel_ink: FocusInkTransition::settled(false),
@@ -505,6 +503,12 @@ impl TaskletView {
 
     pub fn set_global_cursor(&mut self, pos: Option<(f32, f32)>) {
         self.global_cursor = pos;
+    }
+
+    // Above the taskbar the window under a transparent gap can be any desktop app.
+    // Only painted popup shapes can actually take a click there.
+    pub(crate) fn popup_above(&self) -> Option<f32> {
+        (self.panel_open && self.selector_rect.is_some()).then_some(self.quota_rect.top)
     }
 
     pub(crate) fn take_timer_detail(&mut self) -> Option<bool> {
@@ -565,10 +569,8 @@ impl TaskletView {
                     return;
                 }
                 if self.panel_open {
-                    if let Some((id, tab)) = self.tab_rects.iter().find(|(_, rect)| rect.contains(pt)) {
-                        let id = id.clone();
-                        self.move_indicator(*tab);
-                        self.show_detail(id);
+                    if let Some((id, _)) = self.tab_rects.iter().find(|(_, rect)| rect.contains(pt)) {
+                        self.show_detail(id.clone());
                     }
                 } else if !self.quota_rect.is_empty()
                     && self.quota_hit.as_ref().is_some_and(|hit| hit.contains(x, y))
@@ -591,6 +593,10 @@ impl TaskletView {
     }
 
     fn show_detail(&mut self, id: String) {
+        self.pending_tab = None;
+        if let Some((_, tab)) = self.tab_rects.iter().find(|(key, _)| key == &id) {
+            self.move_indicator(*tab);
+        }
         if self.selected_agent_id.as_ref() != Some(&id) { self.scrollbars = Default::default(); }
         if self.selected_agent_id.is_none() {
             self.detail_ink.trigger(true, taskbar_timing(MotionRole::OpenPopup, self.reduced_motion));
@@ -604,7 +610,6 @@ impl TaskletView {
         }
         self.panel_open = false;
         self.scrollbars = Default::default();
-        self.hovered_tab_id = None;
         self.pending_tab = None;
         self.open_delay_s = 0.0;
         self.close_delay_s = 0.0;
@@ -692,7 +697,8 @@ impl TaskletView {
 
         let mut hit_quota = false;
         let mut hit_flyout = false;
-        let mut hit_tab: Option<(Rect, String)> = None;
+        let mut crossing_to_detail = false;
+        let mut hit_tab = None;
 
         let mut hit_agent_lane = false;
         if let Some((cx, cy)) = self.global_cursor {
@@ -716,15 +722,19 @@ impl TaskletView {
                     }
                     for (id, tr) in &self.tab_rects {
                         if tr.contains(pt) {
-                            hit_tab = Some((*tr, id.clone()));
+                            hit_tab = Some(id.clone());
                             break;
                         }
                     }
                 }
                 if let (Some(sr), Some(dr)) = (self.selector_rect, self.detail_rect) {
-                    if dr.contains(pt) || panel_gap(sr, dr).contains(pt) {
+                    if dr.contains(pt) {
                         hit_flyout = true;
                     }
+                    // Allow a turn above the strip, including mirrored and stacked layouts.
+                    // This is hover grace only, never a rectangular native click target.
+                    crossing_to_detail = Rect::new(sr.left.min(dr.left), sr.top.min(dr.top),
+                        sr.right.max(dr.right), sr.bottom.max(dr.bottom)).with_outset((12.0, 24.0)).contains(pt);
                 }
             }
         }
@@ -746,34 +756,26 @@ impl TaskletView {
                 self.close_delay_s = 0.0;
             } else {
                 self.close_delay_s += dt;
-                if self.close_delay_s >= 0.28 {
+                let grace = if crossing_to_detail { 0.85 } else { 0.28 };
+                if self.close_delay_s >= grace {
                     self.close_panel();
                 }
             }
 
-            if let Some((tab, tab_id)) = hit_tab.filter(|_| self.panel_open && !self.dragging_scrollbar()) {
-                if self.hovered_tab_id.as_ref() != Some(&tab_id) {
-                    self.hovered_tab_id = Some(tab_id.clone());
-                    self.move_indicator(tab);
-                    if self.selected_agent_id.as_ref() != Some(&tab_id) {
-                        let wait = if self.selected_agent_id.is_some() { 0.04 } else { 0.08 };
-                        self.pending_tab = Some((tab_id, wait));
-                    } else {
-                        self.pending_tab = None;
-                    }
+            if let Some(id) = hit_tab.filter(|id| self.panel_open
+                && !self.dragging_scrollbar() && self.selected_agent_id.as_ref() != Some(id)) {
+                // The first sample may follow a long idle frame. Count only time spent
+                // on this tab, and commit the indicator and the detail together.
+                let elapsed = self.pending_tab.as_ref().filter(|(prev, _)| prev == &id)
+                    .map_or(0.0, |(_, elapsed)| elapsed + dt);
+                let wait = if self.selected_agent_id.is_some() { 0.14 } else { 0.08 };
+                if elapsed >= wait {
+                    self.show_detail(id);
+                } else {
+                    self.pending_tab = Some((id, elapsed));
                 }
             } else {
-                self.hovered_tab_id = None;
                 self.pending_tab = None;
-            }
-
-            if let Some((id, rem)) = self.pending_tab.clone() {
-                if rem - dt <= 0.0 {
-                    self.show_detail(id);
-                    self.pending_tab = None;
-                } else {
-                    self.pending_tab = Some((id, rem - dt));
-                }
             }
         }
 
@@ -1239,10 +1241,6 @@ impl TaskletView {
             let strip_path = outline(strip_rect, ShellProfile::QUOTA_SELECTOR_RADIUS);
             if self.panel_open {
                 self.hit_shapes.push(HitShape::from_path(&strip_path));
-                self.hit_shapes.push(HitShape::new(
-                    Rect::new(self.quota_rect.left, strip_rect.bottom, self.quota_rect.right, cap_rect.top),
-                    0.0,
-                ));
             }
 
             for (i, item) in quota.agents.iter().enumerate() {
@@ -1253,12 +1251,16 @@ impl TaskletView {
                 self.tab_rects.push((item.id.clone(), Rect::from_xywh(bx, by, tab_w, tab_h)));
             }
 
-            if self.selector_cols != cols {
-                self.selector_cols = cols;
-                let target = self.hovered_tab_id.as_ref().or(self.selected_agent_id.as_ref()).or(self.active_rotating_id.as_ref());
+            {
+                let target = self.selected_agent_id.as_ref().or(self.active_rotating_id.as_ref());
                 let (_, tab) = self.tab_rects.iter().find(|(id, _)| Some(id) == target).unwrap_or(&self.tab_rects[0]);
-                self.indicator_x.snap(tab.left - strip_rect.left);
-                self.indicator_y.snap(tab.top - strip_rect.top);
+                let dx = tab.left - strip_rect.left;
+                let dy = tab.top - strip_rect.top;
+                if self.selector_cols != cols || self.indicator_x.target != dx || self.indicator_y.target != dy {
+                    self.selector_cols = cols;
+                    self.indicator_x.snap(dx);
+                    self.indicator_y.snap(dy);
+                }
             }
 
             let indicator_x = self.indicator_x.value;
@@ -1334,8 +1336,6 @@ impl TaskletView {
                 let path = outline(detail, 26.0);
                 if self.panel_open {
                     self.hit_shapes.push(HitShape::from_path(&path));
-                    let gap = panel_gap(strip_rect, detail);
-                    if !gap.is_empty() { self.hit_shapes.push(HitShape::new(gap, 0.0)); }
                 }
                 let frame = self.detail_ink.expanded_frame();
                 draw_with_ink(canvas, outer(detail), frame, (detail.center_x(), detail.bottom - 18.0), |c| {
@@ -1534,16 +1534,6 @@ fn draw_capsule_avatar(canvas: &Canvas, rect: Rect, image: Option<&skia_safe::Im
     }
 }
 
-fn panel_gap(strip: Rect, detail: Rect) -> Rect {
-    if strip.right <= detail.left {
-        Rect::new(strip.right, strip.top.max(detail.top), detail.left, strip.bottom.min(detail.bottom))
-    } else if detail.right <= strip.left {
-        Rect::new(detail.right, strip.top.max(detail.top), strip.left, strip.bottom.min(detail.bottom))
-    } else {
-        Rect::new(strip.left.max(detail.left), detail.bottom, strip.right.min(detail.right), strip.top)
-    }
-}
-
 #[cfg(test)]
 mod progress_tests {
     use super::{fit_pins, format_token_rate, fresh_rate, RunMotion};
@@ -1629,6 +1619,56 @@ mod progress_tests {
         assert_eq!(app.tasklet.selected_agent_id.as_ref(), Some(&app.quota.agents[3].id));
         assert_eq!(strip.left + app.tasklet.indicator_x.target, tab.left);
         assert_eq!(strip.top + app.tasklet.indicator_y.target, tab.top);
+    }
+
+    #[test]
+    fn quota_flyout_keeps_selection_while_crossing_another_tab() {
+        let mut app = quota_flyout();
+        let tasklet = &mut app.tasklet;
+        tasklet.set_global_cursor(Some((160.0, 100.0)));
+        tasklet.tick(0.016, &app.store.cfg, &app.quota, true);
+        tasklet.set_global_cursor(Some((250.0, 100.0)));
+        tasklet.tick(0.3, &app.store.cfg, &app.quota, true);
+        assert_eq!(tasklet.selected_agent_id.as_deref(), Some("codex"));
+        assert_eq!(tasklet.indicator_x.value, 6.0);
+
+        tasklet.set_global_cursor(Some((160.0, 100.0)));
+        for _ in 0..12 { tasklet.tick(0.016, &app.store.cfg, &app.quota, true); }
+        assert_eq!(tasklet.selected_agent_id.as_deref(), Some("agy"));
+        assert_eq!(tasklet.indicator_x.value, 106.0);
+    }
+
+    fn quota_flyout() -> crate::AppHost {
+        use super::Rect;
+        let mut app = crate::AppHost::new(false);
+        app.quota.seed_monitor_preview();
+        let tasklet = &mut app.tasklet;
+        tasklet.open_selector();
+        tasklet.selector_rect = Some(Rect::from_xywh(10.0, 80.0, 210.0, 104.0));
+        tasklet.tab_rects = vec![
+            ("codex".into(), Rect::from_xywh(16.0, 86.0, 96.0, 92.0)),
+            ("agy".into(), Rect::from_xywh(116.0, 86.0, 96.0, 92.0)),
+        ];
+        tasklet.set_global_cursor(Some((60.0, 100.0)));
+        for _ in 0..12 { tasklet.tick(0.016, &app.store.cfg, &app.quota, true); }
+        tasklet.detail_rect = Some(Rect::from_xywh(230.0, 10.0, 332.0, 174.0));
+        assert_eq!(tasklet.selected_agent_id.as_deref(), Some("codex"));
+        app
+    }
+
+    #[test]
+    fn quota_flyout_allows_a_detour_above_selector_but_still_closes_on_departure() {
+        let mut app = quota_flyout();
+        let tasklet = &mut app.tasklet;
+        for x in [60.0, 80.0, 120.0, 168.0, 208.0, 260.0] {
+            tasklet.set_global_cursor(Some((x, 40.0)));
+            tasklet.tick(0.08, &app.store.cfg, &app.quota, false);
+            assert!(tasklet.panel_open);
+        }
+        assert_eq!(tasklet.selected_agent_id.as_deref(), Some("codex"));
+        tasklet.set_global_cursor(Some((600.0, 10.0)));
+        tasklet.tick(0.3, &app.store.cfg, &app.quota, false);
+        assert!(!tasklet.panel_open);
     }
 
     #[test]

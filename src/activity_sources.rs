@@ -214,6 +214,16 @@ impl ActivitySourcesBridge {
         self.mail_pending.retain(|m| !shown.iter().any(|old| old.same_letter(m)));
     }
 
+    pub(crate) fn visit_inbox(&mut self, engine: &mut ActivityEngine, visible: impl Fn(&str, u64) -> bool) {
+        // Only retire Ciallo reminders. Opening an inbox does not mark IMAP mail read.
+        self.mail_pending.retain(|m| !visible(&m.account_id, m.uid));
+        let finished: Vec<_> = engine.items.iter().filter(|item| item.id.starts_with("mail-agent:")
+            && matches!(&item.payload, NoticePayload::Mail(rows)
+                if rows.first().is_some_and(|m| visible(&m.account_id, m.uid))))
+            .map(|item| item.id.clone()).collect();
+        for id in finished { engine.remove_ended(&id); }
+    }
+
     pub fn sync_todos(&mut self, engine: &mut ActivityEngine, cfg: &AppConfig, list: &TodoList, now_ms: i64) {
         self.sync_due_todos(engine, cfg, list, now_ms);
         let next = list.open().next().filter(|_| cfg.plugin_on(todo::ID)

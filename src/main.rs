@@ -113,7 +113,7 @@ struct AppHost {
     layout: ArchipelagoLayout,
     links: LinkActivityStore,
     sources: ActivitySourcesBridge,
-    _messenger: Option<messenger::Monitor>,
+    messenger: Option<messenger::Monitor>,
     hub: AgentHub,
     original_agent_progress: agent_progress::OriginalProgress,
     downloads: DownloadStore,
@@ -239,7 +239,7 @@ impl AppHost {
             layout,
             links,
             sources,
-            _messenger: messenger,
+            messenger,
             hub,
             original_agent_progress,
             downloads,
@@ -709,7 +709,9 @@ impl DualHost for AppHost {
             !self.store.cfg.dnd && !fullscreen_hidden && (!self.store.cfg.island_hidden || self.island_edge_called),
         );
         self.hub.sync_codex_delegated(&self.quota.usage.codex_delegated);
-        self.hub.tick();
+        if let Some(exe) = self.hub.tick().filter(|_| self.messenger.is_some()) {
+            messenger::foreground(messenger::Foreground::from_exe(&exe));
+        }
         self.hub.observe_desktop_results(&self.quota.usage.desktop_results);
         self.hub.observe_desktop_aborts(&self.quota.usage.desktop_aborts);
         self.hub.observe_questions(&self.quota.usage.desktop_questions);
@@ -730,6 +732,7 @@ impl DualHost for AppHost {
         let has_special_banner = self.links.banner.is_some() || self.mail.active_otp.is_some();
         if let Some(monitor) = &self.transfers { monitor.configure(&self.store.cfg); }
         self.sources.transfer_policy(&self.store.cfg, busy || has_special_banner, suppressed);
+        self.island.finish_viewed_notice(&mut self.engine, &mut self.sources, &self.hub);
         self.sources.sync_agent_and_downloads(&self.hub, &self.quota.usage.receipt_rounds, &self.downloads, &mut self.engine, dt,
             self.island.viewing(IslandMode::DownloadCard));
         self.sources.sync_quota(&self.quota, &self.store.cfg, &self.hub, &mut self.engine);
@@ -883,8 +886,8 @@ impl DualHost for AppHost {
         self.island.hit_shapes()
     }
 
-    fn island_hand(&self) -> bool {
-        self.island.cursor_is_hand()
+    fn island_cursor(&self) -> window::PointerIcon {
+        self.island.pointer_icon()
     }
 
     fn island_dismisses_on_outside_click(&self) -> bool { self.island.dismisses_on_outside_click() }
@@ -901,6 +904,7 @@ impl DualHost for AppHost {
 
     fn wants_pointer_capture(&self) -> bool { self.island.wants_pointer_capture() }
     fn tasklet_pointer_capture(&self) -> bool { self.tasklet.dragging_scrollbar() }
+    fn tasklet_popup_above(&self) -> Option<f32> { self.tasklet.popup_above() }
     fn liquid_control_optics(&self) -> bool {
         self.store.cfg.control_optics(self.reduced_motion) && self.island.optics_stable()
     }

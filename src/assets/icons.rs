@@ -1,7 +1,7 @@
 use super::svg::SvgPaths;
 use crate::assets::tokens::colors;
 use skia_safe::{
-    color_filters, images, BlurStyle, Canvas, ClipOp, Color, Data, FilterMode, Image, MaskFilter,
+    BlurStyle, Canvas, ClipOp, Color, Data, FilterMode, Image, MaskFilter,
     MipmapMode, Paint, Path, Rect, SamplingOptions,
 };
 use std::collections::HashMap;
@@ -17,6 +17,34 @@ pub(crate) fn decode_raster_icon(bytes: &[u8]) -> Option<Image> {
 
 pub(crate) fn icon_sampling() -> SamplingOptions {
     SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
+}
+
+/// Only the launcher plate connected to the outside edge is transparent.
+/// Decode the bundled QQ artwork unchanged for every other use (e.g. favicons).
+fn qq_notification_icon() -> Option<Image> {
+    use skia_safe::{image::CachingHint, images, AlphaType, ColorType, ImageInfo};
+    let source = Image::from_encoded(Data::new_copy(include_bytes!("../../assets/icons/qq.png")))?;
+    let (w, h) = (source.width() as usize, source.height() as usize);
+    let info = ImageInfo::new(source.dimensions(), ColorType::RGBA8888, AlphaType::Premul, None);
+    let mut rgba = vec![0u8; w * h * 4];
+    if !source.read_pixels(&info, &mut rgba, w * 4, (0, 0), CachingHint::Disallow) { return None; }
+    // Flood from the white top edge, leaving the eyes and belly enclosed by
+    // the penguin untouched. Mask before mipmapping to avoid a white halo.
+    let mut pending = vec![w / 2];
+    while let Some(i) = pending.pop() {
+        let pixel = &mut rgba[i * 4..][..4];
+        if pixel[3] == 0 { continue; }
+        let white = pixel[0].min(pixel[1]).min(pixel[2]);
+        // Compare straight colour even at the translucent rounded corners.
+        if u16::from(white) * 255 < 48 * u16::from(pixel[3]) { continue; }
+        pixel.fill(0);
+        if i >= w { pending.push(i - w); }
+        if i + w < w * h { pending.push(i + w); }
+        if i % w != 0 { pending.push(i - 1); }
+        if i % w + 1 < w { pending.push(i + 1); }
+    }
+    let icon = images::raster_from_data(&info, Data::new_copy(&rgba), w * 4)?;
+    Some(icon.with_default_mipmaps().unwrap_or(icon))
 }
 
 /// 官方 `antigravity.svg` 的精确遮罩路径与 11 层高斯模糊光斑（100% 还原 Google Antigravity 蓝为主、顶峰暖黄红晕的官方配色）
@@ -99,8 +127,7 @@ impl AntigravityArt {
 pub struct IconLibrary {
     agents: HashMap<&'static str, SvgPaths>,
     antigravity: AntigravityArt,
-    zcode: Option<Image>,
-    qq: Option<Image>,
+    qq: Image,
     workspace: [SvgPaths; 4],
 }
 
@@ -122,14 +149,11 @@ impl IconLibrary {
             ("openrouter", include_str!("../../assets/icons/openrouter.svg")),
             ("reasonix", include_str!("../../assets/icons/reasonix.svg")),
             ("workbuddy", include_str!("../../assets/icons/workbuddy.svg")),
+            ("zcode", include_str!("../../assets/icons/zcode.svg")),
         ];
         let agents = assets.into_iter().filter_map(|(id, source)| {
             SvgPaths::parse(source, id == "antigravity").map(|svg| (id, svg))
         }).collect();
-        let zcode = images::deferred_from_encoded_data(
-            Data::new_copy(include_bytes!("../../assets/icons/zcode.png")),
-            None,
-        );
         let workspace = [
             include_str!("../../assets/icons/ui/overview.svg"),
             include_str!("../../assets/icons/ui/folder.svg"),
@@ -137,10 +161,9 @@ impl IconLibrary {
             include_str!("../../assets/icons/ui/gauge.svg"),
         ].map(|source| SvgPaths::parse(source, false).expect("bundled workspace icon"));
         Self {
-            qq: decode_raster_icon(include_bytes!("../../assets/icons/qq.png")),
             agents,
+            qq: qq_notification_icon().expect("bundled QQ icon"),
             antigravity: AntigravityArt::load(),
-            zcode,
             workspace,
         }
     }
@@ -161,10 +184,8 @@ impl IconLibrary {
     }
 
     pub fn draw_qq(&self, canvas: &Canvas, cx: f32, cy: f32, size: f32) {
-        if let Some(image) = &self.qq {
-            let rect = Rect::from_xywh(cx - size * 0.5, cy - size * 0.5, size, size);
-            canvas.draw_image_rect_with_sampling_options(image, None, rect, icon_sampling(), &Paint::default());
-        }
+        let rect = Rect::from_xywh(cx - size * 0.5, cy - size * 0.5, size, size);
+        canvas.draw_image_rect_with_sampling_options(&self.qq, None, rect, icon_sampling(), &Paint::default());
     }
 
     pub fn draw_agent(&self, canvas: &Canvas, id: &str, cx: f32, cy: f32, size: f32, tint: Color) {
@@ -183,27 +204,6 @@ impl IconLibrary {
         monochrome: bool,
     ) {
         let key = Self::canonical_id(id);
-        if key == "zcode" {
-            if let Some(image) = &self.zcode {
-                let factor = size / image.width().max(image.height()) as f32;
-                let (w, h) = (image.width() as f32 * factor, image.height() as f32 * factor);
-                let rect = Rect::from_xywh(cx - w * 0.5, cy - h * 0.5, w, h);
-                let mut paint = Paint::default();
-                paint.set_anti_alias(true);
-                if monochrome {
-                    // 灰度去饱和 + 降低亮度以匹配未选中芯片风格
-                    let m: [f32; 20] = [
-                        0.21, 0.42, 0.07, 0.0, 0.0,
-                        0.21, 0.42, 0.07, 0.0, 0.0,
-                        0.21, 0.42, 0.07, 0.0, 0.0,
-                        0.0,  0.0,  0.0,  0.55, 0.0,
-                    ];
-                    paint.set_color_filter(color_filters::matrix_row_major(&m, None));
-                }
-                canvas.draw_image_rect(image, None, rect, &paint);
-                return;
-            }
-        }
         let Some(svg) = self.agents.get(key) else {
             // 兜底极简圆点
             let mut p = Paint::default();
@@ -249,12 +249,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qq_uses_the_bundled_artwork_and_only_masks_the_outer_plate() {
+        let library = IconLibrary::load();
+        let original = decode_raster_icon(include_bytes!("../../assets/icons/qq.png")).unwrap();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((256, 256)).unwrap();
+        surface.canvas().clear(Color::TRANSPARENT);
+        library.draw_qq(surface.canvas(), 128., 128., 256.);
+        let bare = surface.peek_pixels().unwrap();
+        let source = original.peek_pixels().unwrap();
+        for point in [(128, 12), (35, 110), (220, 210), (128, 242)] {
+            assert_eq!(source.get_color(point), Color::WHITE);
+            assert_eq!(bare.get_color(point).a(), 0);
+        }
+        for y in 0..256 {
+            for x in 0..256 {
+                if !(38..219).contains(&x) || !(20..236).contains(&y) {
+                    assert_eq!(bare.get_color((x, y)).a(), 0, "tile edge at {x},{y}");
+                }
+            }
+        }
+        // Winking eye, pupil, beak, scarf, belly and feet.
+        for point in [(145, 59), (145, 66), (115, 67), (125, 96), (100, 162), (131, 171), (87, 226)] {
+            assert_eq!(bare.get_color(point), source.get_color(point), "{point:?}");
+        }
+    }
+
+    #[test]
+    fn zcode_mark_has_no_square_background() {
+        let icons = IconLibrary::load();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((48, 48)).unwrap();
+        surface.canvas().clear(Color::TRANSPARENT);
+        icons.draw_agent(surface.canvas(), "zcode", 24., 24., 40., Color::WHITE);
+        let pixels = surface.peek_pixels().unwrap();
+        assert_eq!(pixels.get_color((8, 24)).a(), 0);
+        assert!(pixels.get_color((24, 24)).a() > 128);
+    }
+
+    #[test]
     fn bundled_agent_and_workspace_icons_load() {
         let icons = IconLibrary::load();
-        assert_eq!(icons.agents.len(), 15);
+        assert_eq!(icons.agents.len(), 16);
         assert_eq!(icons.workspace.len(), 4);
-        assert!(icons.zcode.is_some());
-        assert!(icons.qq.is_some());
+        assert!(icons.agents.contains_key("zcode"));
         for (id, svg) in &icons.agents {
             assert!(svg.bounds_fit_viewbox(), "agent icon `{id}` overflows its viewBox");
         }

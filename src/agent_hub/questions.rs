@@ -288,12 +288,6 @@ impl AgentHub {
         {
             return;
         }
-        if !jump_native::foreground_is_usable(hwnd) {
-            for ask in &mut st.asks {
-                ask.focus = None;
-            }
-            return;
-        }
         Self::match_foreground(st, now, hwnd, exe, pid, title, changed);
     }
 
@@ -308,59 +302,130 @@ impl AgentHub {
     ) {
         let title = title.to_lowercase();
         let mut candidates = Vec::new();
-        for a in &st.asks {
-            if !a.view.question || a.view.direct || !a.presented || a.view.sending {
+        for a in &mut st.asks {
+            if a.opened.is_some_and(|t| now.saturating_duration_since(t).as_secs() >= 3) {
+                a.opened = None;
+            }
+            // A queued ask can already have a side seat while a different
+            // panel is open. Its automatic popup need not have run yet.
+            if !a.view.question || a.view.can_decide || a.view.sending {
                 continue;
             }
-            let s = st.sessions.get(&a.view.session_id);
-            let matches = jump_native::desktop_programs(&a.view.agent)
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(exe))
-                || s.is_some_and(|s| {
-                    s.chain.iter().any(|&(p, start)| {
-                        p == pid && jump_native::process_started(p) == Some(start)
-                    })
-                });
-            if matches {
-                let project = &a.view.project;
-                let score = if !project.is_empty() && title.contains(&project.to_lowercase()) {
-                    2
-                } else if a.opened.is_some() {
-                    1
-                } else {
-                    0
-                };
-                candidates.push((score, a.view.ask_id));
+            let session = st.sessions.get(&a.view.session_id);
+            if session.is_some_and(|s| s.agent != a.view.agent) { continue; }
+            let chain = session.map(|s| s.chain.as_slice()).unwrap_or_default();
+            let owner = chain.iter().any(|&(p, start)| p == pid && jump_native::process_started(p) == Some(start));
+            let named = !a.view.project.is_empty() && title.contains(&a.view.project.to_lowercase());
+            if !owner {
+                // Do not unblock a terminal request on the strength of an
+                // executable name alone, or when a different live window owns it.
+                if a.view.direct && !named { continue; }
+                if !jump_native::desktop_programs(&a.view.agent).iter().any(|p| p.eq_ignore_ascii_case(exe)) { continue; }
+                if let Some(s) = session.filter(|s| !s.chain.is_empty()) {
+                    if !jump_native::foreground_matches_session(pid, exe, &s.chain, &a.view.agent) { continue; }
+                }
             }
+            candidates.push(((a.opened.is_some(), named, owner), a.view.ask_id));
         }
         candidates.sort_unstable_by(|a, b| b.cmp(a));
         let target = candidates
             .first()
             .filter(|a| candidates.get(1).is_none_or(|b| b.0 != a.0))
             .map(|a| a.1);
-        st.asks.retain_mut(|a| {
-            if a.opened
-                .is_some_and(|t| now.saturating_duration_since(t).as_secs() >= 3)
-            {
-                a.opened = None;
-            }
+        let mut confirmed = None;
+        for (pos, a) in st.asks.iter_mut().enumerate() {
             if Some(a.view.ask_id) != target {
                 a.focus = None;
-                return true;
+                continue;
             }
             if changed || (a.opened.is_some() && a.focus.is_none()) {
                 a.focus = Some((hwnd, now));
             }
-            !a.focus.is_some_and(|(h, since)| {
+            if a.focus.is_some_and(|(h, since)| {
                 h == hwnd && now.saturating_duration_since(since).as_millis() >= 400
-            })
-        });
+            }) {
+                a.focus = None;
+                confirmed = Some(pos);
+            }
+        }
+        let Some(pos) = confirmed else { return };
+        let session = st.asks[pos].view.session_id.clone();
+        if st.asks[pos].view.direct {
+            if !Self::yield_to_client(st, pos) { return; }
+        } else {
+            st.asks.remove(pos);
+        }
+        // Desktop history can arrive after the hook and the foreground visit.
+        let cursor = st.question_cursor.entry(session).or_default();
+        *cursor = (*cursor).max(now_ms());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_visit_retires_a_queued_question_and_only_its_own_side_notice() {
+        let hub = AgentHub::new(0);
+        hub.set_approval_visible(true);
+        for (agent, session) in [("codex", "code"), ("agy", "other")] {
+            hub.ingest_hook(agent, &json!({"session_id":session,"hook_event_name":"PreToolUse",
+                "tool_name":"request_user_input_async","tool_input":{"questions":[{"title":"选一项"}]}}), None);
+        }
+        let ids = hub.live_ids();
+        assert_eq!(ids.len(), 2);
+        let mut engine = crate::activity_engine::ActivityEngine::new();
+        let mut bridge = crate::activity_sources::ActivitySourcesBridge::new();
+        let downloads = crate::download_store::DownloadStore::new();
+        let sync = |bridge: &mut crate::activity_sources::ActivitySourcesBridge, engine: &mut crate::activity_engine::ActivityEngine|
+            bridge.sync_agent_and_downloads(&hub, &Default::default(), &downloads, engine, 0.2, false);
+        sync(&mut bridge, &mut engine);
+        let seat = |id| format!("agent:ask:{id}");
+        assert!(engine.get(&seat(ids[0])).is_some());
+        let start = Instant::now();
+        for ms in [0, 440] {
+            AgentHub::match_foreground(&mut hub.inner.lock().unwrap(), start + std::time::Duration::from_millis(ms),
+                3, "Codex.exe", 12, "Codex", ms == 0);
+        }
+        sync(&mut bridge, &mut engine);
+        assert!(engine.get(&seat(ids[0])).is_none());
+        assert!(engine.get(&seat(ids[1])).is_some());
+        assert_eq!(hub.popup(), Some(ids[1]));
+        assert!(hub.popup().is_none());
+    }
+
+    #[test]
+    fn foreground_visit_yields_a_direct_question_once_without_an_answer_or_approval() {
+        let hub = AgentHub::new(0);
+        hub.set_approval_visible(true);
+        let event = json!({"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion",
+            "cwd":"C:/work/Orion","tool_input":{"questions":[{"question":"选择","options":["甲","乙"]}]}});
+        let pid = std::process::id();
+        hub.ingest_hook("claude", &event, Some(vec![(pid, jump_native::process_started(pid).unwrap())]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = hub.add_pending_ask("claude", &event, tx, 60).unwrap();
+        assert_eq!(hub.popup(), Some(id));
+        let (approval, decision) = std::sync::mpsc::channel();
+        let approve_id = hub.add_pending_ask("claude",
+            &json!({"session_id":"s","tool_name":"Bash"}), approval, 60).unwrap();
+        let start = Instant::now();
+        let visit = |ms, window, process, changed| {
+            AgentHub::match_foreground(&mut hub.inner.lock().unwrap(), start + std::time::Duration::from_millis(ms),
+                window, "terminal.exe", process, "Orion", changed);
+        };
+        visit(0, 1, pid + 1, true);
+        visit(500, 1, pid + 1, false);
+        visit(600, 2, pid, true);
+        visit(800, 2, pid, false);
+        assert!(rx.try_recv().is_err() && hub.ask(id).is_some());
+        visit(1050, 2, pid, false);
+        visit(1700, 2, pid, false);
+        assert_eq!(rx.try_recv().unwrap(), Some(json!({})));
+        assert!(rx.try_recv().is_err() && hub.ask(id).is_none());
+        assert!(decision.try_recv().is_err() && hub.ask(approve_id).is_some());
+    }
+
     #[test]
     fn foreground_handoff_waits_for_a_stable_window_and_never_approves() {
         let hub = AgentHub::new(0);

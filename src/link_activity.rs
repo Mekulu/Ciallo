@@ -210,9 +210,9 @@ impl LinkActivityStore {
     pub fn set_preview_sample(&mut self) {
         self.banner = Some(LinkNotice {
             seq: 1,
-            url: "https://github.com/zhoupengjie/Wakuwaku".into(),
+            url: "https://github.com/Mekulu/Ciallo".into(),
             domain: "github.com".into(),
-            title: "Wakuwaku · 群岛交互与原生重构".into(),
+            title: "Ciallo · Windows 灵动岛".into(),
             client: None,
             favicon: None,
             remaining_s: 4.2,

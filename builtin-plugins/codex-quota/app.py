@@ -1,4 +1,4 @@
-"""Agent quota: a local Wakuwaku widget, using only the Python standard library."""
+"""Ciallo Agent quota reader using only the Python standard library."""
 from __future__ import annotations
 
 import argparse
@@ -14,7 +14,7 @@ from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
 from codex_client import QuotaError, read_limits
-from agent_accounts import read_accounts, read_json, request_json
+from agent_accounts import configure_network, read_accounts, read_json, request_json
 from reader_runtime import Backoff
 
 HERE = Path(__file__).resolve().parent
@@ -55,7 +55,7 @@ ERRORS = {
     "service": "额度服务暂不可用",
     "stale": "数据尚未刷新",
 }
-TRANSIENT_ERRORS = {"network", "timeout", "connection", "service"}
+TRANSIENT_ERRORS = {"network", "timeout", "connection", "service", "not_found", "unavailable"}
 
 
 def percent(value):
@@ -77,7 +77,7 @@ def reset_in(timestamp, now):
     return f"{mins}分钟后"
 
 
-def make_widget(snapshot=None, error=None, now=None, account=None):
+def make_widget(snapshot=None, error=None, now=None, account=None, identity=None):
     now = time.time() if now is None else now
     base = {"id": WIDGET_ID, "label": "Agent 额度", "color": COLOR}
     stale = snapshot is not None and now - snapshot["at"] > 300
@@ -93,6 +93,7 @@ def make_widget(snapshot=None, error=None, now=None, account=None):
             "rows": rows,
         })
         base["view"] = {"status": "cached" if keep else error or "loading", "account": account,
+                        "identity": snapshot.get("identity") if keep else identity,
                         "windows": snapshot["windows"] if keep else [],
                         "sampledAt": snapshot["at"] if keep else None}
         return base
@@ -123,11 +124,18 @@ def make_widget(snapshot=None, error=None, now=None, account=None):
     return base
 
 
-class Wakuwaku:
+class Ciallo:
     def __init__(self, port, plugin_dir=None):
         self.base = f"http://127.0.0.1:{port}"
         self.http = build_opener(ProxyHandler({}))
         self.plugin_dir = Path(plugin_dir).expanduser().resolve() if plugin_dir else default_plugin_dir()
+        # The local Codex query starts before the other account readers.
+        # Install the configured proxy before either thread can use urlopen.
+        try:
+            configure_network(self.plugin_dir.parent.parent)
+        except (ValueError, OSError):
+            # A proxy unsupported by urllib must not prevent the worker starting.
+            pass
 
     def get(self, path):
         with self.http.open(self.base + path, timeout=2) as response:
@@ -290,6 +298,7 @@ class Worker:
         self.lock = threading.Lock()
         self.snapshot = None
         self.account = None
+        self.identity = None
         self.error = None
         self.notice = None
         self.revision = 0
@@ -311,6 +320,7 @@ class Worker:
                 notice = reset_notice(previous, windows, now)
                 self.snapshot = {"at": now, **reading}
                 self.account = reading["account"]
+                self.identity = reading["identity"]
                 if notice or previous is None:
                     self.notice = notice
                 self.error = None
@@ -323,10 +333,11 @@ class Worker:
                             and self.snapshot.get("identity") == error.identity):
                         self.snapshot = None
                     self.account = error.account
+                    self.identity = error.identity
                     self.notice = None
                     self.error = error.code
                     self.revision += 1
-                    if error.code in TRANSIENT_ERRORS | {"unavailable"}:
+                    if error.code in TRANSIENT_ERRORS:
                         delay = self.read_backoff.fail()
                     else:
                         self.read_backoff.reset()
@@ -366,17 +377,18 @@ class Worker:
                         self.next_read = now + self.refresh
                     self.query = threading.Thread(target=self.read, daemon=True)
                     self.query.start()
-                if (isinstance(self.app, Wakuwaku) and now >= self.next_accounts
+                if (isinstance(self.app, Ciallo) and now >= self.next_accounts
                         and (self.accounts_query is None or not self.accounts_query.is_alive())):
                     self.next_accounts = now + ACCOUNT_REFRESH_SECONDS
                     self.accounts_query = threading.Thread(target=self.read_agent_accounts, daemon=True)
                     self.accounts_query.start()
                 with self.lock:
                     snapshot, error, revision, account, accounts = self.snapshot, self.error, self.revision, self.account, self.accounts
+                    identity = self.identity
                 if now >= next_delivery and (revision != posted_revision or now >= next_post):
                     with self.lock:
                         notice = self.notice
-                    payload = make_widget(snapshot, error, account=account)
+                    payload = make_widget(snapshot, error, account=account, identity=identity)
                     payload["view"]["agentAccounts"] = accounts
                     if notice:
                         payload["notice"] = notice
@@ -426,22 +438,22 @@ class Worker:
 def ensure_app(app, executable=None):
     if app.health():
         return
-    executables = [Path(executable).expanduser().resolve()] if executable else sorted(HERE.parent.glob("wakuwaku-v*-windows-x64.exe"))
-    if not executables or not executables[-1].is_file():
-        raise RuntimeError("没有找到 Wakuwaku 程序，请用 --app-exe 指定程序路径")
-    subprocess.Popen([str(executables[-1])], cwd=executables[-1].parent,
+    program = Path(executable).expanduser().resolve() if executable else HERE.parent.parent / "Ciallo.exe"
+    if not program.is_file():
+        raise RuntimeError("没有找到 Ciallo，请用 --app-exe 指定程序路径")
+    subprocess.Popen([str(program)], cwd=program.parent,
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         if app.health():
             return
         time.sleep(.5)
-    raise RuntimeError("Wakuwaku 尚未启动，请先打开程序")
+    raise RuntimeError("Ciallo 尚未启动，请先打开程序")
 
 
 def main():
     global STATUS_DIR
-    parser = argparse.ArgumentParser(description="Wakuwaku Agent quota widget")
+    parser = argparse.ArgumentParser(description="Ciallo Agent quota widget")
     parser.add_argument("--launch-app", action="store_true")
     parser.add_argument("--stop", action="store_true")
     parser.add_argument("--check", action="store_true")
@@ -449,7 +461,7 @@ def main():
     parser.add_argument("--port", type=int, default=int(os.environ.get("WAKUWAKU_PORT", "47213")))
     parser.add_argument("--timeout", type=int, default=20)
     parser.add_argument("--plugin-dir", type=Path, help="已安装 Agent 额度插件的目录")
-    parser.add_argument("--app-exe", type=Path, help="--launch-app 启动的 Wakuwaku 程序")
+    parser.add_argument("--app-exe", type=Path, help="--launch-app 启动的 Ciallo 程序")
     parser.add_argument("--state-dir", type=Path, help="读取器锁、控制和状态文件的目录")
     args = parser.parse_args()
     STATUS_DIR = args.state_dir.expanduser().resolve() if args.state_dir else HERE
@@ -457,7 +469,7 @@ def main():
     if args.stop:
         command("stop", STATUS_DIR)
         return 0
-    app = Wakuwaku(args.port, args.plugin_dir)
+    app = Ciallo(args.port, args.plugin_dir)
     if args.check or args.once:
         snapshot = {"at": time.time(), **read_limits(timeout=args.timeout)}
         if args.once:
@@ -468,7 +480,7 @@ def main():
     if args.launch_app:
         ensure_app(app, args.app_exe)
     if not app.health():
-        raise RuntimeError("请先启动 Wakuwaku")
+        raise RuntimeError("请先启动 Ciallo")
     try:
         with Lease(STATUS_DIR):
             Worker(app, REFRESH_SECONDS, max(5, args.timeout), STATUS_DIR).run()

@@ -44,6 +44,11 @@ impl Message {
         self.id == other.id ||
             (self.source == other.source && self.conversation.is_some() && self.conversation == other.conversation)
     }
+
+    fn group_key(&self) -> (&str, &str) {
+        (&self.source, self.conversation.as_deref().unwrap_or_else(||
+            if self.source == "wechat" { "" } else { &self.id }))
+    }
 }
 
 struct ConversationVisit {
@@ -52,8 +57,25 @@ struct ConversationVisit {
     confirmed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Foreground {
+    #[default]
+    Other,
+    Qq,
+    WeChat,
+}
+
+impl Foreground {
+    pub(crate) fn from_exe(exe: &str) -> Self {
+        if exe.eq_ignore_ascii_case("qq.exe") { Self::Qq }
+        else if exe.eq_ignore_ascii_case("wechat.exe") || exe.eq_ignore_ascii_case("weixin.exe") { Self::WeChat }
+        else { Self::Other }
+    }
+}
+
 #[derive(Default)]
 struct History {
+    foreground: Foreground,
     visit: Option<ConversationVisit>,
     items: Vec<Message>,
     // Keep the current system snapshot after clear, so unchanged notices do not reappear.
@@ -73,6 +95,29 @@ struct History {
 }
 
 impl History {
+    // The shell hook and the foreground poll may both report the same visit.
+    // A second report must not consume a different conversation or a later message.
+    fn observe_app(&mut self, app: Foreground) {
+        if self.foreground == app { return; }
+        self.foreground = app;
+        match app {
+            Foreground::Qq => {
+                self.foreground_revision = self.foreground_revision.wrapping_add(1);
+                self.observe_qq(true, false, true);
+            }
+            Foreground::WeChat => {
+                if let Some((_, opened)) = self.wechat_visit.take().filter(|(started, _)| started.elapsed().as_secs() < 5) {
+                    self.consume_opened(&opened);
+                } else {
+                    self.wechat_pending.clear();
+                    self.wechat_target = None;
+                    self.clear(Some("wechat"));
+                }
+            }
+            Foreground::Other => {}
+        }
+    }
+
     fn sync_qq(&mut self, current: Vec<Message>) -> Vec<Message> {
         let mut fresh = Vec::new();
         for message in &current {
@@ -150,6 +195,10 @@ impl History {
 
     fn consume_opened(&mut self, opened: &[Message]) {
         self.items.retain(|item| !opened.iter().any(|old| old.same_receipt(item)));
+        self.wechat_pending.retain(|_, (_, id)| !opened.iter().any(|old| old.id == *id));
+        if self.wechat_target.is_some_and(|hwnd| !self.wechat_pending.contains_key(&hwnd)) {
+            self.wechat_target = self.wechat_pending.keys().next().copied();
+        }
     }
 }
 
@@ -198,13 +247,16 @@ pub struct Conversation<'a> {
     pub count: usize,
 }
 
+impl Conversation<'_> {
+    pub fn contains(&self, message: &Message) -> bool { self.latest.group_key() == message.group_key() }
+}
+
 pub fn conversations(items: &[Message]) -> Vec<Conversation<'_>> {
     let mut groups = Vec::<Conversation>::new();
     let mut keys = HashMap::new();
     for item in items {
         // WeChat shell attention has no chat identity. Keep one row per app.
-        let key = (item.source.as_str(), item.conversation.as_deref().unwrap_or_else(||
-            if item.source == "wechat" { "" } else { &item.id }));
+        let key = item.group_key();
         let index = *keys.entry(key).or_insert_with(|| {
             groups.push(Conversation { latest: item, avatar: None, target: None, count: 0 });
             groups.len() - 1
@@ -293,26 +345,17 @@ pub fn destroyed(hwnd: isize) {
     history().lock().unwrap().wechat_pending.remove(&hwnd);
 }
 
-pub fn foreground(qq: bool) {
-    let mut h = history().lock().unwrap();
-    if qq {
-        h.foreground_revision = h.foreground_revision.wrapping_add(1);
-    } else if let Some((_, opened)) = h.wechat_visit.take().filter(|(started, _)| started.elapsed().as_secs() < 5) {
-        h.consume_opened(&opened);
-        h.wechat_pending.retain(|_, (_, id)| !opened.iter().any(|old| old.id == *id));
-        if h.wechat_target.is_some_and(|hwnd| !h.wechat_pending.contains_key(&hwnd)) {
-            h.wechat_target = h.wechat_pending.keys().next().copied();
-        }
-    } else {
-        h.wechat_pending.clear();
-        h.wechat_target = None;
-        h.clear(Some("wechat"));
-    }
+pub(crate) fn foreground(app: Foreground) {
+    history().lock().unwrap().observe_app(app);
 }
 
 pub fn clear(source: Option<&str>) {
     let mut h = history().lock().unwrap();
     h.clear(source);
+}
+
+pub(crate) fn consume_viewed(messages: &[Message]) {
+    history().lock().unwrap().consume_opened(messages);
 }
 
 pub(crate) fn open_wechat(displayed: &[Message]) {
@@ -425,6 +468,29 @@ pub fn seed_preview(items: Vec<Message>) {
 mod tests {
     use super::*;
     fn message(id: &str, at: u64) -> Message { Message{id:id.into(),source:"qq".into(),title:"sender".into(),body:"text".into(),at,conversation:None,avatar:None,chat_target:None} }
+
+    #[test]
+    fn foreground_visit_clears_the_right_messenger_without_waiting_for_windows_toasts() {
+        let mut history = History::default();
+        history.sync_qq(vec![]);
+        history.sync_qq(vec![message("qq", 1)]);
+        let wechat = |id: &str| preview_message(id, "wechat", "", "", 2, None);
+        history.items.push(wechat("wx"));
+        history.observe_app(Foreground::from_exe("Notepad.exe"));
+        assert_eq!(history.items.len(), 2);
+        history.observe_app(Foreground::from_exe("QQ.EXE"));
+        assert_eq!(history.items, [wechat("wx")]);
+        history.sync_qq(vec![message("qq", 1)]);
+        history.wechat_visit = Some((std::time::Instant::now(), vec![wechat("wx")]));
+        history.items.push(wechat("later"));
+        history.observe_app(Foreground::from_exe("Weixin.exe"));
+        history.observe_app(Foreground::WeChat);
+        assert_eq!(history.items, [wechat("later")]);
+        history.observe_app(Foreground::Other);
+        history.observe_app(Foreground::from_exe("WeChat.exe"));
+        assert!(history.items.is_empty());
+    }
+
     #[test]
     fn startup_clear_and_updates_do_not_replay_system_notifications() {
         let mut h=History::default();

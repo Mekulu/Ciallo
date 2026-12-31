@@ -140,6 +140,7 @@ pub struct TokenStatisticsView {
     rank_disclosures: HashMap<String, Disclosure>,
     heat_focus: Option<usize>,
     search_focused: bool,
+    pub(crate) caret_on: bool,
     search_rect: Option<Rect>,
     query: String,
     composition: String,
@@ -881,13 +882,11 @@ impl TokenStatisticsView {
         let search = Rect::from_xywh(rect.left, rect.top, search_w, 29.0);
         self.search_rect = intersect(search, viewport);
         theme::draw_surface(canvas, search, search.height() * 0.5, SurfaceRole::GroupCard);
-        let label = if self.query.is_empty() && self.composition.is_empty() && !self.search_focused {
-            "搜索项目或会话…".into()
-        } else {
-            format!("{}{}{}", self.query, self.composition, if self.search_focused { "|" } else { "" })
-        };
-        text(canvas, assets, &label, search.left + 10.0, search.top + 6.0, search.width() - 20.0,
-            design_ctx.text(TextScale::Caption, TextInk::Color(if self.search_focused || !self.query.is_empty() { theme::text(TextRole::Primary) } else { theme::text(TextRole::Secondary) })));
+        use crate::island_view::text_field::{Field, FieldStyle};
+        Field::at_end(self.query.clone(), &self.composition).draw(
+            canvas, &assets.fonts, search.with_inset((10.0, 1.0)),
+            FieldStyle::line(TextScale::Caption), "搜索项目或会话…", self.search_focused, self.caret_on,
+        );
         self.register_round(search, search.height() * 0.5, Target::Search, viewport);
 
         let mut ids = vec![""];

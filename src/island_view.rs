@@ -537,6 +537,7 @@ pub struct IslandView {
     mail_otp_copied: Option<(String, f32)>,
     mail_copy_toast: Option<(String, f32)>,
     time_s: f32,
+    caret_blink: text_field::CaretBlink,
     weather_time_s: f32,
     weather_picker: weather::WeatherPicker,
     window_focused: bool,
@@ -552,6 +553,7 @@ pub struct IslandView {
     drawer_home: Option<Rect>,
     drawer_detail: Option<DrawerSelection>,
     viewed_quota: Vec<(String, u64)>,
+    viewed_notice: Option<notifications::ViewedNotice>,
     drawer_scroll: f32,
     drawer_scroll_max: f32,
     compact_effects: HashMap<String, CompactMotion>,
@@ -740,6 +742,7 @@ impl IslandView {
             mail_otp_copied: None,
             mail_copy_toast: None,
             time_s: 0.0,
+            caret_blink: Default::default(),
             weather_time_s: 0.0,
             weather_picker: weather::WeatherPicker::default(),
             window_focused: false,
@@ -757,6 +760,7 @@ impl IslandView {
             drawer_home: None,
             drawer_detail: None,
             viewed_quota: Vec::new(),
+            viewed_notice: None,
             drawer_scroll: 0.0,
             drawer_scroll_max: 0.0,
             compact_effects: HashMap::new(),
@@ -1900,6 +1904,7 @@ impl IslandView {
                 self.context_menu.close();
             }
             ClickTarget::OpenActivitySource => {
+                self.notice_source_requested();
                 let Some(item) = self.activity_detail() else { return; };
                 match item.kind {
                     ActivityKind::QqNotice => crate::messenger::open("qq", None, Vec::new()),
@@ -1914,6 +1919,7 @@ impl IslandView {
                 // Native foreground tracking handles a confirmed visit.
             }
             ClickTarget::OpenQqConversation(id) => {
+                self.notice_source_requested();
                 if let Some(NoticePayload::Messages(messages)) = self.activity_detail().map(|item| &item.payload) {
                     crate::messenger::open_conversation(&id, messages);
                 }
@@ -1945,11 +1951,14 @@ impl IslandView {
                 let selected = self.activity_detail().is_some_and(|item| self.receipt_target(item, &id, epoch));
                 // jump_to_result consumes only the selected epoch. Antigravity
                 // waits for its foreground observer to confirm the handoff.
-                if !selected || !hub.jump_to_result(&id, epoch) { return; }
+                if !selected { return; }
+                self.notice_source_requested();
+                if !hub.jump_to_result(&id, epoch) { return; }
                 if self.mode == IslandMode::Drawer { self.close_drawer_detail(main_w); }
                 else { self.set_mode(IslandMode::Archipelago, main_w); }
             }
             ClickTarget::OpenNoticeMail(account, uid) => {
+                self.notice_source_requested();
                 let is_agent_notice = self.activity_detail().is_some_and(|item| item.id.starts_with("mail-agent:"));
                 if is_agent_notice {
                     if !self.finish_mail_notice(engine, sources, &account, uid) { return; }
@@ -2426,6 +2435,7 @@ impl IslandView {
         mail: &mut MailStore,
     ) {
         self.sync_control_mode(store.cfg.liquid_controls, self.reduced_motion);
+        self.caret_blink.input(&event);
         let main_w = store.main_island_width_dip();
         // An entire card or row can still be under the cursor after a drag.
         // Cancelling the click must not stop text selection or native file drags.
@@ -2580,8 +2590,8 @@ impl IslandView {
             InputEvent::WeChatAttention(hwnd) => {
                 crate::messenger::wechat_attention(hwnd, store.cfg.wechat_notifications);
             }
-            InputEvent::MessengerForeground(is_qq) => {
-                crate::messenger::foreground(is_qq);
+            InputEvent::MessengerForeground(app) => {
+                crate::messenger::foreground(app);
             }
             InputEvent::FileDragHover(at) => {
                 self.file_hover = at;
@@ -3495,7 +3505,7 @@ impl IslandView {
             if self.mode == IslandMode::Translation { self.set_mode(IslandMode::Archipelago, store.main_island_width_dip()); }
             false
         };
-        let caret_before = (self.time_s * 2.0) as u32;
+        let caret_changed = self.caret_blink.tick(dt, self.ime_anchor().is_some());
         self.reduced_motion = reduced;
         let liquid_mode_changed = self.sync_control_mode(store.cfg.liquid_controls, reduced);
         if let Some(target) = self.clear_hold.holding() {
@@ -3636,7 +3646,8 @@ impl IslandView {
         if self.mode == IslandMode::AgentAsk || (self.mode == IslandMode::Drawer && self.viewing(IslandMode::AgentAsk)) {
             if let Some(ask) = self.active_ask(hub) {
                 self.shown_ask = Some(ask.ask_id);
-                let height = self.form_height(&ask);
+                let height = UiCtx::from_config(&store.cfg, Region::NotificationCard)
+                    .scope(|| self.form_height(&ask));
                 let status = (ask.sending, ask.reply_error);
                 ask_changed = self.question_height != height || self.question_status != status;
                 self.question_height = height;
@@ -3649,7 +3660,8 @@ impl IslandView {
             if let Some(id) = hub.popup() {
                 self.shown_ask = Some(id);
                 self.notice_scroll = 0.0;
-                self.question_height = hub.ask(id).map_or(174.0,|ask| self.form_height(&ask));
+                self.question_height = UiCtx::from_config(&store.cfg, Region::NotificationCard)
+                    .scope(|| hub.ask(id).map_or(174., |ask| self.form_height(&ask)));
                 self.set_mode(IslandMode::AgentAsk, main_w);
                 ask_changed = true;
             }
@@ -3960,8 +3972,7 @@ impl IslandView {
             || (self.mode == IslandMode::Workspace && self.active_tab == 2 && !clipboard.status_msg.is_empty())
             || (self.mode == IslandMode::Settings && self.settings.tracking_refresh_due())
             || (devices_visible && old_battery != self.host_battery)
-            || ((self.clip_search_focused || self.todo.focused() || self.weather_picker.focused)
-                && caret_before != (self.time_s * 2.0) as u32)
+            || caret_changed
 
     }
 
@@ -3993,6 +4004,8 @@ impl IslandView {
             }
         }
         self.assets.fonts.set_motion_cache(self.shell.active || self.main_content.active());
+        self.settings.caret_on = self.caret_blink.visible();
+        self.statistics_view.caret_on = self.caret_blink.visible();
         let ctx = UiCtx::from_config(&store.cfg, region_for(self.mode));
         self.countdown_art.begin_frame(live, self.reduced_motion);
         let menu_cutout = self.context_menu.mask_underlay(canvas, self.viewport);
@@ -6367,17 +6380,14 @@ impl IslandView {
                         query_max_w,
                         &design_ctx.text(TextScale::Body, TextInk::Color(text_col)),
                     );
-                    if self.clip_search_focused && ((self.time_s * 2.0) as u32 % 2 == 0) {
+                    if self.clip_search_focused && self.caret_blink.visible() {
                         let tw = if is_placeholder {
                             0.0
                         } else {
                             fonts.measure_width(&display_q, &design_ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary)))
                         };
                         let cx = (search_r.left + 30.0 + tw).min(search_r.right - 28.0 - badge_reserve);
-                        let mut caret = Paint::default();
-                        caret.set_color(colors::with_alpha(theme::accent(AccentRole::Blue), content_alpha));
-                        caret.set_stroke_width(1.4);
-                        canvas.draw_line((cx, search_r.top + 8.0), (cx, search_r.bottom - 8.0), &caret);
+                        text_field::draw_caret(canvas, cx, search_r.center_y(), 15.0, content_alpha);
                     }
                 }
                 canvas.restore();
@@ -7486,6 +7496,10 @@ impl IslandView {
             };
             let meta = if task.unavailable {
                 format!("{src_tag} · 来源暂不可用")
+            } else if task.file_op() && task.state == "stopped" {
+                format!("{src_tag} · 资源管理器未确认结果")
+            } else if task.file_op() && !task.active() {
+                format!("资源管理器 · {src_tag}")
             } else if task.file_op() {
                 if speed_txt.is_empty() { format!("资源管理器 · {src_tag}") } else { format!("{src_tag} · {speed_txt}") }
             } else if !speed_txt.is_empty() && task.state == "running" {
@@ -7525,6 +7539,7 @@ impl IslandView {
                 &design_ctx.text(TextScale::SmallReading, TextInk::Color(accent)).align(TextAlign::Right),
             );
 
+            if !task.active() && task.state != "complete" { continue; }
             let track = Rect::from_xywh(row.left + 51.0, row.bottom - 11.0, row.width() - 65.0, 4.0);
             theme::draw_surface(canvas, track, 2.0, SurfaceRole::Track);
             if pct > 0.005 {
@@ -7567,6 +7582,7 @@ impl IslandView {
     pub fn cursor_is_hand(&self) -> bool {
         if self.context_menu.is_open() { return self.context_menu.over_action(); }
         let hovered_clickable = match &self.hovered {
+            Some(ClickTarget::Question(_, questions::Action::Open | questions::Action::Edit)) => false,
             Some(ClickTarget::MainIsland | ClickTarget::CompactTile(_)) => self.shell.accepts_compact_input(),
             Some(ClickTarget::PassiveToolbarControl | ClickTarget::ClipImageCanvas(_)) => false,
             Some(_) => true,
@@ -7580,6 +7596,13 @@ impl IslandView {
                 && matches!(self.overview_sub, OverviewSubView::MailReader { .. })
                 && self.mail_body_view.cursor_is_hand())
             || (self.mode == IslandMode::Settings && self.settings.is_hovering_clickable())
+    }
+
+    pub(crate) fn pointer_icon(&self) -> crate::window::PointerIcon {
+        if !self.context_menu.is_open() && matches!(self.hovered, Some(ClickTarget::Question(_, questions::Action::Edit))) {
+            return crate::window::PointerIcon::Text;
+        }
+        self.cursor_is_hand().into()
     }
 }
 
@@ -9336,6 +9359,27 @@ mod transition_tests {
             "last_assistant_message": "完成了 **首击测试**。"
         }), None);
         (app, surface)
+    }
+
+    #[test]
+    fn viewed_side_receipt_exits_on_collapse_without_a_source_jump() {
+        let (mut app, mut surface) = agent_receipt_host();
+        step_ms(&mut app, &mut surface, 4800);
+        let id = "agent:done:first-click";
+        let side = app.island.side_rect(id).unwrap();
+        app.on_island_input(InputEvent::MouseMove(side.center_x(), side.center_y()));
+        step_ms(&mut app, &mut surface, 350);
+        assert!(app.engine.get(id).is_some());
+        app.on_island_input(InputEvent::MouseDown(side.center_x(), side.center_y()));
+        app.on_island_input(InputEvent::MouseUp(side.center_x(), side.center_y()));
+        step_ms(&mut app, &mut surface, 650);
+        assert_eq!(app.island.mode, IslandMode::ActivityCard);
+        assert!(app.engine.get(id).is_some());
+        app.on_island_input(InputEvent::KeyEscape);
+        step_ms(&mut app, &mut surface, 900);
+        assert!(app.engine.get(id).is_none());
+        assert!(app.island.side_rect(id).is_none());
+        assert!(app.hub.summary().unseen_results.is_empty());
     }
 
     #[test]

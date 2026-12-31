@@ -1,9 +1,26 @@
 use super::*;
 use crate::agent_hub::{Answer, PendingAskView, Question};
+use super::text_field::{Field, FieldStyle};
+
+const PROMPT_TOP: f32 = 47.0;
+const PROMPT_LINES: usize = 5;
+
+#[derive(Clone, Copy)]
+struct PromptLayout {
+    spec: TextSpec,
+    width: f32,
+    full: f32,
+    visible: f32,
+}
+
+impl PromptLayout {
+    fn choices_top(self) -> f32 { PROMPT_TOP + self.visible + 8.0 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Pick(usize),
+    Edit,
     Scroll(bool),
     Back,
     Next,
@@ -17,6 +34,8 @@ pub(super) enum Action {
 pub(super) struct Draft {
     page: usize,
     offset: usize,
+    measured: Option<(String, PromptLayout)>,
+    prompt_area: Option<Rect>,
     answers: Vec<Answer>,
     editing: bool,
     composing: String,
@@ -95,7 +114,8 @@ impl IslandView {
         let q = &ask.questions[d.page];
         d.error = "";
         match action {
-            Action::Pick(i) => {
+            Action::Pick(_) | Action::Edit => {
+                let i = if let Action::Pick(i) = action { i } else { q.options.len() };
                 d.pick(q, i);
                 if d.editing {
                     self.notice_focus_request = true;
@@ -109,6 +129,10 @@ impl IslandView {
                     d.page.saturating_sub(1)
                 };
                 d.offset = 0;
+                d.prompt_area = None;
+                self.notice_scroll = 0.;
+                self.notice_scroll_max = 0.;
+                self.question_anchor = None;
                 d.editing = false;
                 d.composing.clear();
             }
@@ -152,20 +176,45 @@ impl IslandView {
         }
     }
 
-    fn question_layout(&self, q: &Question, width: f32) -> (TextSpec, f32, f32) {
-        let title = StyleContext::current().text(TextScale::Heading,
+    fn question_layout(&mut self, id: u64, q: &Question, card_width: f32) -> (PromptLayout, f32) {
+        let mut spec = StyleContext::current().text(TextScale::Heading,
             TextInk::Role(TextRole::Primary)).emphasized(true);
-        let wrap = self.assets.fonts.measure_width(&q.text, &title) > width - 40.0 || q.text.contains('\n');
+        spec.max_lines = None;
+        let width = (card_width - 40.0).max(1.0);
         let row_h = if q.options.iter().any(|(_, note)| !note.is_empty()) { 44.0 } else { 36.0 };
-        (title, if wrap { 94.0 } else { 75.0 }, row_h)
+        // The shell asks for its target height every tick. Only shape the
+        // paragraph again when the text, material typography or width changes.
+        let draft = self.question_drafts.entry(id).or_default();
+        if let Some((text, layout)) = &draft.measured {
+            if text == &q.text && layout.width == width && layout.spec == spec {
+                return (*layout, row_h);
+            }
+        }
+        let paragraph = self.assets.fonts.build_paragraph(&q.text, &spec, width);
+        let mut full = paragraph.height().ceil();
+        let lines = paragraph.line_number();
+        let visible = if lines > PROMPT_LINES {
+            let page = self.assets.fonts.text_height(&q.text, width, &spec.max_lines(PROMPT_LINES)).ceil();
+            // A blank line or a different fallback font can make the last
+            // page shorter. Align its first baseline to avoid a partial line.
+            if let (Some(first), Some(last_page)) = (paragraph.get_line_metrics_at(0),
+                paragraph.get_line_metrics_at(lines - PROMPT_LINES)) {
+                full = full.max(page + (last_page.baseline - first.baseline).ceil() as f32);
+            }
+            page
+        } else { full };
+        let layout = PromptLayout { spec, width, full, visible: visible.max(20.) };
+        draft.measured = Some((q.text.clone(), layout));
+        (layout, row_h)
     }
 
-    pub(super) fn form_height(&self, ask: &PendingAskView) -> f32 {
-        let page = self.question_drafts.get(&ask.ask_id).map_or(0, |d| d.page);
-        ask.questions.get(page).map_or_else(|| self.approval_height(ask), |q| {
-            let (_, top, row_h) = self.question_layout(q, (self.viewport.1 - self.viewport.0).min(424.0));
-            top + row_h * q.options.len().min(3) as f32 + if q.custom { 91.0 } else { 53.0 }
-        })
+    pub(super) fn form_height(&mut self, ask: &PendingAskView) -> f32 {
+        if ask.questions.is_empty() { return self.approval_height(ask); }
+        let page = self.question_drafts.get(&ask.ask_id).map_or(0, |d| d.page).min(ask.questions.len() - 1);
+        let q = &ask.questions[page];
+        let width = (self.viewport.1 - self.viewport.0).min(424.);
+        let (prompt, row_h) = self.question_layout(ask.ask_id, q, width);
+        prompt.choices_top() + row_h * q.options.len().min(3) as f32 + if q.custom { 91.0 } else { 53.0 }
     }
 
     pub(super) fn question_input(
@@ -205,11 +254,13 @@ impl IslandView {
         let a = &mut d.answers[d.page];
         match event {
             InputEvent::WindowBlur => {
+                self.question_anchor = None;
                 d.editing = false;
                 d.composing.clear();
                 return false;
             }
             InputEvent::KeyEscape => {
+                self.question_anchor = None;
                 let was_editing = d.editing;
                 d.editing = false;
                 d.composing.clear();
@@ -229,7 +280,18 @@ impl IslandView {
             InputEvent::KeyBackspace if d.editing && d.composing.is_empty() => {
                 a.other.pop();
             }
-            InputEvent::MouseWheel(delta) => d.scroll(q, *delta < 0.0),
+            InputEvent::MouseWheel(delta) => {
+                if self.scrollbars.0.captured() { return false; }
+                let over_prompt = d.prompt_area.is_some_and(|r|
+                    self.mouse_pos.is_some_and(|(x, y)| r.contains(Point::new(x, y))));
+                if self.notice_scroll_max > 0.0 && (over_prompt || q.options.len() <= 3) {
+                    self.scrollbars.0.wheel();
+                    let line = d.prompt_area.map_or(20., |r| r.height() / PROMPT_LINES as f32);
+                    self.notice_scroll = (self.notice_scroll - delta * line * 2.).clamp(0., self.notice_scroll_max);
+                } else {
+                    d.scroll(q, *delta < 0.0);
+                }
+            }
             InputEvent::KeyArrowUp | InputEvent::KeyArrowDown
                 if !d.editing && !q.multi && !q.options.is_empty() =>
             {
@@ -271,12 +333,20 @@ impl IslandView {
         }
         let page = self.question_drafts.get(&ask.ask_id).map_or(0, |d| d.page)
             .min(ask.questions.len() - 1);
-        let (title, top_offset, row_h) = self.question_layout(&ask.questions[page], rect.width());
+        let q = &ask.questions[page];
+        let (prompt, row_h) = self.question_layout(ask.ask_id, q, rect.width());
+        // Extend the track into the right margin without taking width away
+        // from the measured paragraph. The options and footer never scroll.
+        let area = Rect::from_xywh(rect.left + 20., rect.top + PROMPT_TOP,
+            prompt.width + 13., prompt.visible);
+        self.notice_list(canvas, area, prompt.full, interactive && !ask.sending, |view, visible| {
+            fonts.draw_text(canvas, &q.text, visible.left, visible.top - view.notice_scroll,
+                prompt.width, &prompt.spec);
+        });
         let d = self.question_drafts.entry(ask.ask_id).or_default();
         d.sync(&ask.questions);
-        let q = &ask.questions[d.page];
+        if interactive { d.prompt_area = Some(area); }
         let a = &d.answers[d.page];
-        let page = d.page;
         let total = ask.questions.len();
         let count = q.options.len();
         let offset = d.offset.min(count.saturating_sub(3));
@@ -315,8 +385,7 @@ impl IslandView {
         }
         crate::primitives::draw_icon_close(canvas, close.center_x(), close.center_y(), 13.0, ink);
         hits.push((close, collapse));
-        fonts.draw_text(canvas, &q.text, x + 6.0, y + 47.0, (w - 12.0).max(1.0), &title.max_lines(2));
-        let top = y + top_offset;
+        let top = y + prompt.choices_top();
         let rw = w - if count > 3 { 32.0 } else { 0.0 };
         let text_spec = ctx.text(TextScale::Label, TextInk::Role(TextRole::Primary));
         for i in offset..(offset + 3).min(count) {
@@ -396,52 +465,11 @@ impl IslandView {
                     SurfaceRole::NestedCard
                 },
             );
-            if d.editing && interactive {
-                self.question_anchor = Some((r.left + 12.0, r.bottom));
-            }
-            let placeholder = !d.editing && a.other.is_empty();
-            let mut value = if placeholder {
-                "自行填写回复".into()
-            } else if d.editing {
-                format!("{}{}│", a.other, d.composing)
-            } else {
-                a.other.clone()
-            };
-            if d.editing {
-                let start = value
-                    .char_indices()
-                    .rev()
-                    .nth(60)
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
-                value.drain(..start);
-                let max_w = (w - 24.0).max(1.0);
-                if fonts.measure_width(&value, &text_spec) > max_w {
-                    let boundaries: Vec<usize> = value.char_indices().map(|(i, _)| i).collect();
-                    let mut lo = 0usize;
-                    let mut hi = boundaries.len();
-                    while lo < hi {
-                        let mid = (lo + hi) / 2;
-                        let slice = &value[boundaries[mid]..];
-                        if fonts.measure_width(slice, &text_spec) > max_w {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    let trim = boundaries.get(lo).copied().unwrap_or(value.len());
-                    value.drain(..trim);
-                }
-            }
-            fonts.draw_text_centered_y(
-                canvas,
-                &value,
-                r.left + 12.0,
-                r.center_y(),
-                r.width() - 24.0,
-                if placeholder { &secondary } else { &text_spec },
-            );
-            hits.push((r, ClickTarget::Question(ask.key(), Action::Pick(count))));
+            let focused = d.editing && interactive && !ask.sending;
+            let field = Field::at_end(a.other.clone(), &d.composing);
+            self.question_anchor = field.draw(canvas, fonts, r.with_inset((12., 4.)),
+                FieldStyle::line(TextScale::Label), "自行填写回复", focused, self.caret_blink.visible());
+            hits.push((r, ClickTarget::Question(ask.key(), Action::Edit)));
         }
         let error = if d.error.is_empty() {
             ask.reply_error
@@ -561,6 +589,83 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn long_question_grows_then_scrolls_separately_from_choices_and_reply() {
+        use crate::{config::ShellMaterial, graphics::surface::with_material};
+        let mut island = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
+        let hub = AgentHub::new(0);
+        hub.set_approval_visible(true);
+        let prompt = "整理通知时，哪些内容需要一直留在侧岛？\n如果同一会话连续收到多条回复，\n你希望优先看到哪一条？";
+        let long = format!("{prompt}\n如果你正在编辑文档，希望保留消息正文，还是只显示发件人和未读数量？\n\n切回聊天窗口时，已经看过的提醒会自动消失。对于还没来得及读的消息，你希望侧岛如何展示？");
+        let options = ["最新的消息", "第一条未读消息", "所有未读消息", "仅显示数量"];
+        let event = json!({"session_id":"long-form","tool_use_id":"q-long",
+            "hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion",
+            "tool_input":{"questions":[{"question":long,"options":options},
+                {"question":prompt,"options":options}, {"question":"是否合并？","options":options}]}});
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = hub.add_pending_ask("claude", &event, tx, 60).unwrap();
+        island.shown_ask = Some(id);
+        island.snap_mode(IslandMode::AgentAsk, 264.0);
+        let ask = hub.ask(id).unwrap();
+        for material in [ShellMaterial::Plain, ShellMaterial::DarkGlass, ShellMaterial::LiquidGlass] {
+            with_material(material, || {
+                island.question_drafts.clear();
+                let h = island.form_height(&ask);
+                let mut surface = skia_safe::surfaces::raster_n32_premul((896, (2.0 * h) as i32 + 48)).unwrap();
+                surface.canvas().scale((2.0, 2.0)).translate((12., 12.));
+                let draw = |view: &mut IslandView, canvas: &Canvas| {
+                    view.buttons.clear();
+                    canvas.clear(Color::from_rgb(88, 103, 126));
+                    let rect = Rect::from_wh(424., h);
+                    crate::graphics::surface::draw_rounded_panel_shell(canvas, rect, 32., 0.7, 0.085, material);
+                    view.render_agent_ask_card(canvas, rect, &hub, true);
+                };
+                let preview = |s: &mut skia_safe::Surface, label: &str| {
+                    let Some(folder) = std::env::var_os("CIALLO_INPUT_PREVIEW") else { return };
+                    let png = s.image_snapshot().encode(None, skia_safe::EncodedImageFormat::PNG, 100).unwrap();
+                    std::fs::write(std::path::PathBuf::from(folder).join(format!("{material:?}-{label}.png")), png.as_bytes()).unwrap();
+                };
+                island.hovered = None;
+                island.caret_blink = Default::default();
+                draw(&mut island, surface.canvas());
+                assert!(island.notice_scroll_max > 0.0, "the entire prompt must be reachable");
+                preview(&mut surface, "prompt");
+                assert_eq!(island.hit_test_buttons(90., h - 72.), Some(ClickTarget::Question(ask.key(), Action::Edit)));
+                island.mouse_pos = Some((90., 63.));
+                assert!(island.question_input(&InputEvent::MouseWheel(-100.), &hub, 264.));
+                assert_eq!(island.notice_scroll, island.notice_scroll_max);
+                assert_eq!(island.question_drafts[&id].offset, 0);
+                island.mouse_pos = Some((90., h - 110.));
+                assert!(island.question_input(&InputEvent::MouseWheel(-1.), &hub, 264.));
+                assert_eq!(island.question_drafts[&id].offset, 1);
+                island.hovered = Some(ClickTarget::Question(ask.key(), Action::Pick(2)));
+                draw(&mut island, surface.canvas());
+                preview(&mut surface, "options");
+                island.hovered = Some(ClickTarget::Question(ask.key(), Action::Edit));
+                island.question_action(ask.key(), Action::Edit, &hub, 264.);
+                island.question_input(&InputEvent::TextInput("同一会话内合并".into()), &hub, 264.);
+                draw(&mut island, surface.canvas());
+                let anchor = island.ime_anchor().unwrap();
+                assert!(anchor.0 > 60.0, "IME follows the reply");
+                let pixel = ((anchor.0 * 2.).ceil() as i32 + 24, (h * 2.) as i32 - 120);
+                let on = surface.peek_pixels().unwrap().get_color(pixel);
+                preview(&mut surface, "on");
+                assert!(island.caret_blink.tick(0.5, island.ime_anchor().is_some()));
+                draw(&mut island, surface.canvas());
+                assert_eq!(island.ime_anchor().unwrap(), anchor);
+                assert_ne!(surface.peek_pixels().unwrap().get_color(pixel), on, "caret must blink on an idle card");
+                preview(&mut surface, "off");
+                assert_eq!(island.hit_test_buttons(90., h - 110.), Some(ClickTarget::Question(ask.key(), Action::Pick(3))));
+                island.question_action(ask.key(), Action::Next, &hub, 264.);
+                assert_eq!(island.notice_scroll, 0.);
+                let three = island.form_height(&ask);
+                island.question_action(ask.key(), Action::Next, &hub, 264.);
+                assert!(h > three && three > island.form_height(&ask));
+                assert!(rx.try_recv().is_err());
+            });
+        }
+    }
+
+    #[test]
     fn approval_card_prioritizes_local_decisions_and_scrolls_unabridged_commands() {
         use crate::{config::ShellMaterial, graphics::surface::with_material};
         let mut island = IslandView::new(crate::assets::AssetLibrary::load(), 264.0);
@@ -623,6 +728,14 @@ mod tests {
         app.island.render_agent_ask_card(empty.canvas(), Rect::from_wh(424.0, 270.0), &app.hub, true);
         assert_eq!(app.island.hit_test_buttons(10., 100.), Some(ClickTarget::Question(key, Action::Open)));
         assert_eq!(app.island.hit_test_buttons(364., 239.), Some(ClickTarget::PassiveToolbarControl));
+        // The whole card can open the source, but only an enabled local action
+        // should show the button cursor. A text field has its own cursor.
+        use crate::window::PointerIcon::{Arrow, Hand, Text};
+        for (x, y, icon) in [(10., 100., Arrow), (100., 100., Hand), (100., 196., Text), (364., 239., Arrow)] {
+            app.island.hovered = app.island.hit_test_buttons(x, y);
+            assert_eq!(app.island.pointer_icon(), icon, "{x}, {y}");
+        }
+        app.island.hovered = None;
         app.island.question_action(key, Action::Pick(1), &app.hub, 264.0);
         app.on_island_input(InputEvent::WindowBlur);
         assert_eq!(app.island.mode, IslandMode::Archipelago);
@@ -719,7 +832,7 @@ mod tests {
         // Pick option 0, then click custom input without typing: option 0 stays selected.
         let key = app.hub.ask(id).unwrap().key();
         app.island.question_action(key, Action::Pick(0), &app.hub, 264.0);
-        app.island.question_action(key, Action::Pick(2), &app.hub, 264.0);
+        app.island.question_action(key, Action::Edit, &app.hub, 264.0);
         assert!(app.island.question_drafts[&id].answers[0].selected.contains(&0));
         // Typing clears single-select option cleanly.
         assert!(app.island.question_input(&InputEvent::TextInput("自定义".into()), &app.hub, 264.0));

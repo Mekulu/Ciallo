@@ -194,7 +194,7 @@ fn dsh_config(text: &str, port: u16, disconnect: bool) -> io::Result<String> {
             kept.push_str(line);
         }
     }
-    if managed { return Err(invalid("DeepSeek Harness 配置的 Wakuwaku 区块未闭合")); }
+    if managed { return Err(invalid("DeepSeek Harness 的托管配置区块未闭合")); }
     if !found && disconnect { return Ok(text.into()); }
     let content = kept.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect::<Vec<_>>();
     if disconnect {

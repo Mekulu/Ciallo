@@ -700,10 +700,10 @@ impl SettingsPanel {
             canvas,
             &assets.fonts,
             rect.with_inset((10.0, 1.0)),
-            FieldStyle { scale: TextScale::Body, accent: AccentRole::Blue, centered: false, height: 17.0 },
+            FieldStyle::line(TextScale::Body),
             hint,
             focused,
-            true,
+            self.caret_on,
         );
         if focused && self.collect_hits {
             self.token_settings.anchor = anchor;

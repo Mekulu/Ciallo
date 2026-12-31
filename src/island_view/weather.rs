@@ -1067,9 +1067,8 @@ impl IslandView {
                 canvas.draw_rect(Rect::from_xywh(origin, area.center_y() - 7.5, width, 15.0), &ink);
             }
             fonts.draw_text_centered_y(canvas, &display, origin, area.center_y(), width.max(2.0), &spec);
-            if self.weather_picker.focused && !self.weather_picker.select_all && ((self.time_s * 2.0) as u32).is_multiple_of(2) {
-                ink.set_color(design_colors::color(ctx, ColorRole::FocusRing));
-                canvas.draw_rect(Rect::from_xywh(mark_x, area.center_y() - 6.5, 1.0, 13.0), &ink);
+            if self.weather_picker.focused && !selected && self.caret_blink.visible() {
+                text_field::draw_caret(canvas, mark_x, area.center_y(), 13.0, 1.0);
             }
         }
         canvas.restore();

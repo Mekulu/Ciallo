@@ -1,12 +1,12 @@
 use crate::design::{context::UiCtx as StyleContext, text::{TextInk, TextScale}};
 use crate::graphics::theme::{self, AccentRole, SurfaceRole, TextRole};
 use super::{SettingsAction, SettingsPanel};
-use crate::assets::{tokens::colors, AssetLibrary};
+use crate::assets::AssetLibrary;
 use crate::clipboard_store::ClipboardStore;
 use crate::config::ConfigStore;
 use crate::general_services;
 use crate::mail::proxy::{Kind, Proxy, Via};
-use crate::primitives::draw_surface;
+use crate::island_view::text_field::{Field, FieldStyle};
 use crate::shortcuts::{Action as Shortcut, Key};
 use crate::ui::draw_section_title;
 use crate::window::InputEvent;
@@ -379,7 +379,6 @@ impl SettingsPanel {
 
     fn draw_general_network(&mut self, canvas: &Canvas, assets: &AssetLibrary, x: f32, mut y: f32, w: f32,
         store: &ConfigStore) -> f32 {
-        let design_ctx = StyleContext::current();
         let quick = SettingsAction::General;
         let via = Via::of(&store.cfg.mail_settings.net_proxy).unwrap_or_default();
         let manual = self.general.draft.clone().or_else(|| match &via {
@@ -404,17 +403,10 @@ impl SettingsPanel {
             let field = Rect::from_xywh(x + 154.0, line + 5.0, w - 230.0, 28.0);
             let focused = self.general.editing_proxy;
             Self::draw_input_well(canvas, field, 8.0, focused);
-            if focused {
-                let spec = design_ctx.text(TextScale::Caption, TextInk::Role(TextRole::Primary));
-                let width = assets.fonts.measure_width(&address, &spec).min(field.width() - 20.0);
-                let (left, width) = if self.general.replace_proxy && width > 0.0 {
-                    (field.left + 9.0, width + 2.0)
-                } else { (field.left + 10.0 + width, 1.0) };
-                draw_surface(canvas, Rect::from_xywh(left, field.top + 6.0, width, 16.0), 2.0,
-                    colors::with_alpha(theme::accent(AccentRole::Blue), if width > 1.0 { 0.35 } else { 1.0 }), 0.0);
-            }
-            let show = if address.is_empty() { "主机:端口" } else { &address };
-            self.general_text(canvas, assets, field.left + 10.0, field.center_y(), field.width() - 20.0, show, theme::text(TextRole::Primary));
+            let mut input = Field::at_end(address, "");
+            input.selected = focused && self.general.replace_proxy;
+            input.draw(canvas, &assets.fonts, field.with_inset((10., 1.)),
+                FieldStyle::line(TextScale::Caption), "主机:端口", focused, self.caret_on);
             if self.collect_hits && field.intersects(self.viewport_rect) { self.general.proxy_field = Some(field); }
             self.push_viewport_btn(field, quick(Action::NetworkField));
             self.track_button(canvas, assets, Rect::from_xywh(x + w - 66.0, line + 5.0, 52.0, 28.0),

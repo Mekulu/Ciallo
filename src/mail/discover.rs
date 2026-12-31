@@ -70,7 +70,7 @@ pub fn discover(address: &str, via: &Via) -> Value {
     }
     let agent = proxy::agent(through.as_ref(), Duration::from_secs(6));
     let get = |url: &str| -> Option<String> {
-        let mut res = agent.get(url).header("user-agent", "wakuwaku").call().ok()?;
+        let mut res = agent.get(url).header("user-agent", "Ciallo").call().ok()?;
         res.body_mut().with_config().limit(256 * 1024).read_to_string().ok()
     };
     let mut oauth = false;

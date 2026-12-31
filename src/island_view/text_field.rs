@@ -1,12 +1,53 @@
 use super::*;
 use crate::assets::fonts::FontSystem;
 
+/// The same clock drives every editor in the island window. Inactive editors
+/// don't request any frames. Typing starts a fresh, visible half-cycle.
+#[derive(Default)]
+pub(crate) struct CaretBlink {
+    phase: f32,
+}
+
+impl CaretBlink {
+    pub(super) fn visible(&self) -> bool { self.phase < 0.5 }
+
+    pub(super) fn input(&mut self, event: &InputEvent) {
+        if matches!(event, InputEvent::MouseDown(..) | InputEvent::MouseUp(..)
+            | InputEvent::TextInput(_) | InputEvent::ImeComposing(_) | InputEvent::KeyBackspace
+            | InputEvent::KeyHorizontal(_) | InputEvent::KeyHome | InputEvent::KeyEnd
+            | InputEvent::KeyDelete | InputEvent::KeyEnter | InputEvent::KeyChar(_)
+            | InputEvent::WindowBlur)
+        {
+            self.phase = 0.0;
+        }
+    }
+
+    pub(super) fn tick(&mut self, dt: f32, focused: bool) -> bool {
+        let before = self.visible();
+        self.phase = if focused { (self.phase + dt) % 1.0 } else { 0.0 };
+        focused && self.visible() != before
+    }
+}
+
+pub(crate) fn draw_caret(canvas: &Canvas, x: f32, cy: f32, height: f32, alpha: f32) {
+    let ink = UiCtx::current().color(ColorRole::FocusRing);
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true).set_color(ink.with_a((ink.a() as f32 * alpha).round() as u8));
+    canvas.draw_round_rect(Rect::from_xywh(x, cy - height * 0.5, 1.35, height), 0.65, 0.65, &paint);
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct FieldStyle {
     pub(crate) scale: TextScale,
     pub(crate) accent: AccentRole,
     pub(crate) centered: bool,
     pub(crate) height: f32,
+}
+
+impl FieldStyle {
+    pub(crate) fn line(scale: TextScale) -> Self {
+        Self { scale, accent: AccentRole::Blue, centered: false, height: 17.0 }
+    }
 }
 
 #[derive(Default)]
@@ -18,6 +59,10 @@ pub(crate) struct Field {
 }
 
 impl Field {
+    pub(crate) fn at_end(text: String, preedit: &str) -> Self {
+        Self { caret: text.len(), text, preedit: preedit.to_owned(), selected: false }
+    }
+
     pub(crate) fn blur(&mut self) {
         self.selected = false;
         self.preedit.clear();
@@ -163,19 +208,18 @@ impl Field {
         let caret = fonts.measure_width(&input[..before.len() + self.preedit.len()], &spec);
         let width = fonts.measure_width(&input, &spec).ceil() + 4.0;
         let centered = if style.centered { ((area.width() - width) * 0.5).max(0.0) } else { 0.0 };
-        let x = area.left + centered - (caret - area.width() + 2.0).max(0.0);
+        let shift = if focused { (caret - area.width() + 2.0).max(0.0) } else { 0.0 };
+        let x = area.left + centered - shift;
         let cy = area.center_y();
         canvas.save();
         canvas.clip_rect(area, ClipOp::Intersect, true);
         if input.is_empty() {
-            fonts.draw_text_centered_y(
-                canvas,
-                hint,
-                x,
-                cy,
-                area.width(),
-                &ctx.text(style.scale, TextInk::Role(TextRole::Tertiary)),
-            );
+            if !focused {
+                fonts.draw_text_centered_y(
+                    canvas, hint, x, cy, area.width(),
+                    &ctx.text(style.scale, TextInk::Role(TextRole::Tertiary)),
+                );
+            }
         } else {
             if self.selected && self.preedit.is_empty() {
                 let mut paint = Paint::default();
@@ -192,12 +236,37 @@ impl Field {
                 );
             }
         }
-        if focused && !self.selected && caret_on {
-            let mut paint = Paint::default();
-            paint.set_color(theme::status_icon(theme::fill_accent(style.accent)));
-            canvas.draw_rect(Rect::from_xywh(x + caret, cy - style.height * 0.5 + 1.0, 1.0, style.height - 2.0), &paint);
+        if focused && (!self.selected || replacing || input.is_empty()) && caret_on {
+            draw_caret(canvas, x + caret, cy, style.height - 2.0, 1.0);
         }
         canvas.restore();
         focused.then_some((x + caret, area.bottom + 4.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caret_only_invalidates_on_focused_edges_and_restarts_when_typing() {
+        let mut blink = CaretBlink::default();
+        assert!(!blink.tick(0.75, false));
+        assert!(blink.visible());
+        assert!(!blink.tick(0.49, true));
+        assert!(blink.tick(0.02, true));
+        assert!(!blink.visible());
+        blink.input(&InputEvent::MouseMove(100., 20.));
+        assert!(!blink.visible());
+        for event in [InputEvent::MouseUp(10., 12.), InputEvent::TextInput("新".into()),
+            InputEvent::ImeComposing("zi".into()), InputEvent::KeyBackspace, InputEvent::KeyHorizontal(false)] {
+            blink.input(&event);
+            assert!(blink.visible());
+            assert!(blink.tick(0.5, true));
+            assert!(!blink.visible());
+        }
+        assert!(blink.tick(0.5, true));
+        assert!(blink.visible());
+        assert!(!blink.tick(0.7, false));
     }
 }

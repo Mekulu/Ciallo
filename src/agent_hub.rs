@@ -901,23 +901,28 @@ impl AgentHub {
         if !open(&chain, policy) { return false; }
         let mut st = self.inner.lock().unwrap();
         let Some(pos) = st.asks.iter().position(current) else { return false };
-        if blocking {
-            if !matches!(ask.agent.as_str(), "codex" | "claude" | "dsh" | "opencode" | "omp" | "zcode") {
-                return false;
-            }
-            // Empty output yields the decision to the host. A direct question
-            // must also release its sender, without sending skip or an answer.
-            let Some(tx) = st.asks[pos].tx.as_ref() else { return false };
-            if tx.send(Some(json!({}))).is_err() { return false; }
-            st.asks.remove(pos);
-            if let Some(s) = st.sessions.get_mut(&ask.session_id) {
-                s.step_label = format!("请在 {} 中处理", Self::agent_display_name(&ask.agent));
-                s.updated_at = Instant::now();
-            }
-        } else if ask.question {
+        if blocking { return Self::yield_to_client(&mut st, pos); }
+        if ask.question {
             st.asks[pos].opened = Some(Instant::now());
         } else {
             st.asks.remove(pos);
+        }
+        true
+    }
+
+    // The caller has identified both the window and the live request. An empty
+    // response releases the blocking hook without approving, rejecting or answering.
+    fn yield_to_client(st: &mut Inner, pos: usize) -> bool {
+        let ask = &st.asks[pos];
+        if !matches!(ask.view.agent.as_str(), "codex" | "claude" | "dsh" | "opencode" | "omp" | "zcode") {
+            return false;
+        }
+        let Some(tx) = &ask.tx else { return false };
+        if tx.send(Some(json!({}))).is_err() { return false; }
+        let ask = st.asks.remove(pos).view;
+        if let Some(s) = st.sessions.get_mut(&ask.session_id).filter(|s| s.agent == ask.agent) {
+            s.step_label = format!("请在 {} 中处理", Self::agent_display_name(&ask.agent));
+            s.updated_at = Instant::now();
         }
         true
     }
@@ -1122,7 +1127,7 @@ impl AgentHub {
             session.agent == "agy" && session.phase == SessionPhase::Running)
     }
 
-    pub fn tick(&self) {
+    pub fn tick(&self) -> Option<String> {
         let now = Instant::now();
         let mut guard = self.inner.lock().unwrap();
         let st = &mut *guard;
@@ -1204,9 +1209,17 @@ impl AgentHub {
 
         // Compare the foreground window even when there are no results so a new result
         // in an already open window can first be announced.
-        if st.last_fg_poll.is_some_and(|at| now.duration_since(at).as_millis() < 200) { return; }
+        if st.last_fg_poll.is_some_and(|at| now.duration_since(at).as_millis() < 200) { return None; }
         st.last_fg_poll = Some(now);
-        let Some((fg_hwnd, fg_pid, fg_exe, fg_title)) = jump_native::foreground_info() else { return; };
+        let Some((fg_hwnd, fg_pid, fg_exe, fg_title)) = jump_native::foreground_info()
+            .filter(|(hwnd, ..)| jump_native::foreground_is_usable(*hwnd)) else {
+            // A minimized or cloaked window interrupts a visit, even when the
+            // restored window gets the same handle again.
+            st.last_fg_snapshot = None;
+            if st.last_fg_key.is_some() { st.last_fg_key = Some((0, String::new())); }
+            for ask in &mut st.asks { ask.focus = None; }
+            return Some(String::new());
+        };
         st.last_fg_snapshot = Some((fg_hwnd, fg_pid, fg_exe.clone()));
         if fg_pid != std::process::id() {
             st.last_user_fg = Some(fg_hwnd);
@@ -1215,6 +1228,7 @@ impl AgentHub {
         Self::observe_foreground(st, now, fg_hwnd, &fg_title, |session| {
             jump_native::foreground_matches_session(fg_pid, &fg_exe, &session.chain, &session.agent)
         });
+        Some(fg_exe)
     }
 
     fn observe_foreground(st: &mut Inner, now: Instant, hwnd: isize, title: &str,
@@ -1457,7 +1471,7 @@ impl AgentHub {
             &json!({
                 "session_id": "preview-claude-1",
                 "hook_event_name": "PreToolUse",
-                "cwd": "C:\\Preview\\Wakuwaku-Native",
+                "cwd": "C:\\Preview\\Ciallo",
                 "tool_name": "Edit",
                 "tool_input": { "file_path": "src/local_server.rs" }
             }),
@@ -1475,9 +1489,9 @@ impl AgentHub {
             "claude",
             &json!({
                 "session_id": "preview-claude-1",
-                "cwd": "C:\\Preview\\Wakuwaku-Native",
+                "cwd": "C:\\Preview\\Ciallo",
                 "tool_name": "Bash",
-                "tool_input": { "command": "cargo build --release --bin Wakuwaku-Native" }
+                "tool_input": { "command": "cargo build --release --bin Ciallo" }
             }),
             tx,
             290,
@@ -1537,7 +1551,7 @@ mod tests {
     fn desktop_completion_is_announced_once_and_past_runs_are_not_replayed() {
         let hub = AgentHub::new(0);
         let result = crate::token_usage::DesktopResult {
-            session: "desktop".into(), turn: "new".into(), project: "Wakuwaku".into(), failed: false,
+            session: "desktop".into(), turn: "new".into(), project: "Ciallo".into(), failed: false,
             since: hub.started_ms, ended_at: hub.started_ms + 1,
             reply: "已完成桌面通知移植。".into(),
             context: ResultContext { files: vec!["src/main.rs".into()], steps: Vec::new() },

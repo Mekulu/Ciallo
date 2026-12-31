@@ -2277,10 +2277,10 @@ mod tests {
           <body>
             <div style="display:none">Hidden preheader &zwnj;&nbsp;</div>
             <h1>订单已确认</h1>
-            <p>感谢使用 <strong>Wakuwaku</strong>，点击查看详情：</p>
+            <p>感谢使用 <strong>Ciallo</strong>，点击查看详情：</p>
             <table><tr><td bgcolor="#0a84ff"><a href="https://example.com/order/42">查看订单</a></td></tr></table>
             <table>
-              <tr><td>订单号</td><td>#WAK-2026</td></tr>
+              <tr><td>订单号</td><td>#2026-042</td></tr>
               <tr><td>金额</td><td>¥128.00</td></tr>
             </table>
             <blockquote>

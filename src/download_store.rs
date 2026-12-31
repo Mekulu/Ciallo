@@ -532,7 +532,7 @@ impl DownloadStore {
             "tasks": [
                 {
                     "id": "dl-1",
-                    "name": "Wakuwaku-Native-0.4.0-x64.zip",
+                    "name": "Ciallo-Windows-x64.zip",
                     "state": "running",
                     "received": 42_500_000u64,
                     "total": 68_000_000u64,

@@ -304,8 +304,7 @@ impl SettingsPanel {
             let mask;
             let field=if i==KEY {mask=draft.mask();&mask}else{&draft.fields[i]};
             let anchor=field.draw(canvas,fonts,r.with_inset((10.0,1.0)),
-                FieldStyle {scale:TextScale::Body,accent:AccentRole::Blue,centered:false,height:17.0},
-                hint,focused,true);
+                FieldStyle::line(TextScale::Body), hint,focused,self.caret_on);
             if focused && self.collect_hits {self.translation.anchor=anchor;}
             self.push_viewport_btn(r,SettingsAction::Translation(Action::Focus(i)));
             if clear {

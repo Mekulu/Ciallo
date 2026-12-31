@@ -65,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassW, RegisterShellHookWindow,
     RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWL_EXSTYLE,
-    GW_HWNDPREV, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDI_APPLICATION, MA_NOACTIVATE,
+    GW_HWNDPREV, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, MA_NOACTIVATE,
     LWA_ALPHA, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SPI_GETCLIENTAREAANIMATION, WM_ACTIVATE, WM_CAPTURECHANGED,
     WM_CHAR, WM_CLIPBOARDUPDATE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_IME_COMPOSITION,
@@ -149,7 +149,7 @@ pub enum InputEvent {
     TrayLeftClick,
     TrayRightClick,
     WeChatAttention(isize),
-    MessengerForeground(bool), // true = QQ, false = WeChat
+    MessengerForeground(crate::messenger::Foreground),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +322,45 @@ unsafe fn cursor_exposed_on_taskbar(hwnd: HWND) -> Option<POINT> {
 // 多窗口共享 Direct3D 11 + DirectComposition 引擎
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PointerIcon {
+    #[default]
+    Arrow,
+    Hand,
+    Text,
+}
+
+impl From<bool> for PointerIcon {
+    fn from(hand: bool) -> Self { if hand { Self::Hand } else { Self::Arrow } }
+}
+
+impl PointerIcon {
+    fn system_id(self) -> PCWSTR {
+        match self {
+            Self::Arrow => IDC_ARROW,
+            Self::Hand => IDC_HAND,
+            Self::Text => IDC_IBEAM,
+        }
+    }
+
+    fn apply(self) -> bool {
+        unsafe {
+            let Ok(cursor) = LoadCursorW(None, self.system_id()) else { return false };
+            SetCursor(Some(cursor));
+        }
+        true
+    }
+}
+
+#[test]
+fn pointers_use_the_windows_cursor_scheme() {
+    for (icon, system) in [(PointerIcon::Arrow, IDC_ARROW), (PointerIcon::Hand, IDC_HAND),
+        (PointerIcon::Text, IDC_IBEAM)] {
+        assert_eq!(icon.system_id().0, system.0);
+        assert!(unsafe { LoadCursorW(None, icon.system_id()) }.is_ok());
+    }
+}
+
 struct PerWindowBridge {
     backdrop_hwnd: HWND,
     dpi_scale: f32,
@@ -331,7 +370,7 @@ struct PerWindowBridge {
     drop_hover: Option<DropHover>,
     drop_capture: bool,
     shelf_dragging: bool,
-    cursor_hand: bool,
+    cursor: PointerIcon,
     tracking_leave: bool,
     mouse_held: bool,
     clear_hold_active: bool,
@@ -723,7 +762,7 @@ impl DCompWindow {
                     notice_preview_hits: Vec::new(),
                     drop_targets: FileDropTargets::default(),
                     drop_hover: None, drop_capture: false, shelf_dragging: false,
-                    cursor_hand: false,
+                    cursor: PointerIcon::Arrow,
                     tracking_leave: false,
                     mouse_held: false,
                     clear_hold_active: false,
@@ -1055,16 +1094,26 @@ impl DCompWindow {
         })
     }
 
-    fn sync_input(&self, shapes: Option<&[HitShape]>, cursor_hand: bool) {
-        BRIDGES.with(|map| {
+    fn sync_input(&self, shapes: Option<&[HitShape]>, cursor: impl Into<PointerIcon>) {
+        let cursor = cursor.into();
+        let changed = BRIDGES.with(|map| {
             if let Some(b) = map.borrow_mut().get_mut(&(self.hwnd.0 as isize)) {
                 if let Some(shapes) = shapes {
                     b.hit_shapes.clear();
                     b.hit_shapes.extend_from_slice(shapes);
                 }
-                b.cursor_hand = cursor_hand;
+                return std::mem::replace(&mut b.cursor, cursor) != cursor;
             }
+            false
         });
+        // WM_SETCURSOR precedes WM_MOUSEMOVE. Apply the new hit immediately
+        // even if the pointer stops here. WindowFromPoint can re-enter the bridge.
+        if changed {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == self.hwnd } {
+                cursor.apply();
+            }
+        }
     }
 
     fn clear_backdrop(&mut self) {
@@ -1479,17 +1528,8 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             LRESULT(if hit { HTCLIENT as isize } else { HTTRANSPARENT as isize })
         }
         WM_SETCURSOR => {
-            let hand = BRIDGES.with(|map| {
-                map.borrow()
-                    .get(&key)
-                    .map(|b| b.cursor_hand)
-                    .unwrap_or(false)
-            });
-            let cursor_id = if hand { IDC_HAND } else { IDC_ARROW };
-            if let Ok(c) = LoadCursorW(None, cursor_id) {
-                SetCursor(Some(c));
-                return LRESULT(1);
-            }
+            let cursor = BRIDGES.with(|map| map.borrow().get(&key).map(|b| b.cursor).unwrap_or_default());
+            if cursor.apply() { return LRESULT(1); }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
@@ -1820,20 +1860,19 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 let target = HWND(lparam.0 as *mut _);
                 if !target.0.is_null() {
                     if let Some(exe) = query_exe_basename_lower(target) {
-                        let is_wechat = exe == "wechat.exe" || exe == "weixin.exe";
-                        let is_qq = exe == "qq.exe";
-                        if code == 0x8006 && is_wechat {
+                        let app = crate::messenger::Foreground::from_exe(&exe);
+                        if code == 0x8006 && app == crate::messenger::Foreground::WeChat {
                             // HSHELL_FLASH: 微信任务栏窗口闪烁请求关注
                             BRIDGES.with(|map| {
                                 if let Some(b) = map.borrow_mut().get_mut(&key) {
                                     b.pending_events.push(InputEvent::WeChatAttention(lparam.0));
                                 }
                             });
-                        } else if (code == 4 || code == 0x8004) && (is_wechat || is_qq) {
+                        } else if code == 4 || code == 0x8004 {
                             // HSHELL_WINDOWACTIVATED / HSHELL_RUDEAPPACTIVATED: 前台进入微信/QQ自动清除提醒
                             BRIDGES.with(|map| {
                                 if let Some(b) = map.borrow_mut().get_mut(&key) {
-                                    b.pending_events.push(InputEvent::MessengerForeground(is_qq));
+                                    b.pending_events.push(InputEvent::MessengerForeground(app));
                                 }
                             });
                         }
@@ -1886,7 +1925,7 @@ pub trait DualHost {
     fn render_tasklet(&mut self, canvas: &skia_safe::Canvas, dpi_scale: f32);
     fn tasklet_presented(&self, window_visible: bool);
     fn island_hits(&self) -> &[HitShape];
-    fn island_hand(&self) -> bool;
+    fn island_cursor(&self) -> PointerIcon;
     fn island_notice_preview_hits(&self) -> Vec<HitShape>;
     fn take_notice_focus_request(&mut self) -> bool;
     fn island_dismisses_on_outside_click(&self) -> bool;
@@ -1896,6 +1935,7 @@ pub trait DualHost {
     fn island_drop_targets(&self) -> &FileDropTargets;
     fn wants_pointer_capture(&self) -> bool;
     fn tasklet_pointer_capture(&self) -> bool;
+    fn tasklet_popup_above(&self) -> Option<f32>;
     fn liquid_control_optics(&self) -> bool { false }
     fn clear_hold_active(&self) -> bool;
     fn take_shelf_drag(&mut self) -> Option<(Vec<String>, HitShape)>;
@@ -2220,7 +2260,9 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
             tasklet_win.lift_above_taskbar_if_needed();
         }
 
-        let tsk_cursor = tasklet_win.cursor_local_if_exposed_on_taskbar();
+        let popup_cursor = host.tasklet_popup_above().filter(|_| tasklet_win.accepts_input())
+            .and_then(|top| tasklet_win.cursor_local().filter(|&(_, y)| y < top));
+        let tsk_cursor = popup_cursor.or_else(|| tasklet_win.cursor_local_if_exposed_on_taskbar());
         host.sync_tasklet_global_cursor(tsk_cursor);
 
         if host.should_quit() {
@@ -2321,7 +2363,7 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
             unsafe { sync_ime_window(island_win.hwnd, px, py, dpi); }
         }
         let isl_hits = if interactive { host.island_hits() } else { &[] };
-        if interactive { island_win.sync_input(island_drawn.then_some(isl_hits), host.island_hand()); }
+        if interactive { island_win.sync_input(island_drawn.then_some(isl_hits), host.island_cursor()); }
         let drop_targets = if interactive {
             host.island_drop_targets().clone()
         } else { FileDropTargets::default() };
@@ -2347,7 +2389,7 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
         }
         let tsk_hits = host.tasklet_hits();
         if tasklet_win.accepts_input() { tasklet_win.sync_input(tasklet_drawn.then_some(tsk_hits), host.tasklet_hand()); }
-        for ev in tasklet_win.update_click_through(tsk_hits, true, false, false) {
+        for ev in tasklet_win.update_click_through(tsk_hits, popup_cursor.is_none(), false, false) {
             host.on_tasklet_input(ev);
         }
 
@@ -2360,7 +2402,7 @@ pub fn run_dual_overlay<H: DualHost>(mut host: H) -> WinResult<()> {
                 let _ = DwmFlush();
             } else {
                 let interactive = host.wants_pointer_capture() || host.tasklet_pointer_capture()
-                    || host.island_hand() || host.tasklet_hand() || host.clear_hold_active() || popup.is_open();
+                    || host.island_cursor() != PointerIcon::Arrow || host.tasklet_hand() || host.clear_hold_active() || popup.is_open();
                 let timeout = idle_wait_ms(idle_frames, interactive);
                 idle_frames = if interactive { 0 } else { idle_frames.saturating_add(1) };
                 MsgWaitForMultipleObjectsEx(Some(frame_events), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -2436,7 +2478,7 @@ mod tests {
                         text_main: Some(HitShape::new(Rect::from_xywh(10.0, 8.0, 264.0, 38.0), 19.0)),
                     },
                     drop_hover: None, drop_capture: false, shelf_dragging: false,
-                    cursor_hand: false, tracking_leave: false, mouse_held: false, clear_hold_active: false,
+                    cursor: PointerIcon::Arrow, tracking_leave: false, mouse_held: false, clear_hold_active: false,
                     left_press: 0, sampled_left_press: 0, ime_anchor: None,
                     pending_events: Vec::new(), dpi_changed: None,
                 });
@@ -2643,7 +2685,7 @@ mod tests {
                     notice_preview_hits: Vec::new(),
                     drop_targets: FileDropTargets::default(),
                     drop_hover: None, drop_capture: false, shelf_dragging: false,
-                    cursor_hand: false,
+                    cursor: PointerIcon::Arrow,
                     tracking_leave: false,
                     mouse_held: false,
                     clear_hold_active: false,

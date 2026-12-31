@@ -480,9 +480,8 @@ impl SettingsPanel {
                 canvas.draw_rect(Rect::from_xywh(origin, area.center_y() - 9.0, width, 18.0), &ink);
             }
             fonts.draw_text_centered_y(canvas, &display, origin, area.center_y(), width.max(2.0), &spec);
-            if self.weather_search.focused && !self.weather_search.select_all {
-                ink.set_color(design_colors::color(ctx, ColorRole::FocusRing));
-                canvas.draw_rect(Rect::from_xywh(mark_x, area.center_y() - 8.0, 1.0, 16.0), &ink);
+            if self.weather_search.focused && !selected && self.caret_on {
+                crate::island_view::text_field::draw_caret(canvas, mark_x, area.center_y(), 15.0, 1.0);
             }
         }
         canvas.restore();

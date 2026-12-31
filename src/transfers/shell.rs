@@ -56,6 +56,7 @@ unsafe fn labels(uia: &IUIAutomation, hwnd: HWND) -> Option<Vec<String>> {
 struct Session {
     id: String,
     last: Reading,
+    last_visible: Instant,
     sampled: Option<Instant>,
     fields: Vec<String>,
     last_title: String,
@@ -110,6 +111,13 @@ fn read_fields(requests: mpsc::Receiver<(usize, String)>, replies: mpsc::Sender<
     }
 }
 
+// Explorer can keep a hidden OperationStatusWindow alive after the work ends.
+// Allow a brief hide during a view change. A visible or minimized transfer may
+// legitimately stay at exactly the same percentage for an arbitrary time.
+fn dialog_live(visible: bool, minimized: bool, hidden_for: Option<Duration>) -> bool {
+    visible || minimized || hidden_for.is_some_and(|age| age < Duration::from_secs(1))
+}
+
 pub(super) fn monitor(run: Arc<AtomicU8>, store: DownloadStore) {
     let (request, pending) = mpsc::sync_channel(4);
     let (reply, results) = mpsc::channel();
@@ -131,14 +139,25 @@ pub(super) fn monitor(run: Arc<AtomicU8>, store: DownloadStore) {
                     let _ = DispatchMessageW(&msg);
                 }
             }
-            let changed = CHANGES.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+            let mut changed = CHANGES.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+            let now = Instant::now();
             let mut live = HashMap::new();
             let mut after = None;
             for _ in 0..32 {
                 let Ok(hwnd) = (unsafe { FindWindowExW(None, after, w!("OperationStatusWindow"), PCWSTR::null()) }) else { break };
                 after = Some(hwnd);
-                if unsafe { IsWindowVisible(hwnd) }.as_bool() || sessions.contains_key(&(hwnd.0 as usize)) {
-                    live.insert(hwnd.0 as usize, title(hwnd));
+                let h = hwnd.0 as usize;
+                let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+                let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+                let hidden_for = sessions.get(&h).map(|s| now.duration_since(s.last_visible));
+                if dialog_live(visible, minimized, hidden_for) {
+                    let text = if visible || minimized {
+                        if let Some(session) = sessions.get_mut(&h) { session.last_visible = now; }
+                        title(hwnd)
+                    } else {
+                        changed.remove(&h).unwrap_or_else(|| title(hwnd))
+                    };
+                    live.insert(h, text);
                 }
             }
             let mut rows = Vec::new();
@@ -156,7 +175,7 @@ pub(super) fn monitor(run: Arc<AtomicU8>, store: DownloadStore) {
                     let reading = Reading::parse(&text, &[]);
                     if reading.confirmed() {
                         rows.push(Session { id:format!("{h}-{}", crate::todo::now_ms()), last:reading,
-                            sampled:None, fields:Vec::new(), last_title:text }.row(true));
+                            last_visible:now, sampled:None, fields:Vec::new(), last_title:text }.row(true));
                     }
                 }
             }
@@ -168,7 +187,7 @@ pub(super) fn monitor(run: Arc<AtomicU8>, store: DownloadStore) {
             for (h, text) in live {
                 let session = sessions.entry(h).or_insert_with(|| Session {
                     id:format!("{h}-{}", crate::todo::now_ms()), last:Reading { source:"files", ..Reading::default() },
-                    sampled:None, fields:Vec::new(), last_title:String::new(),
+                    last_visible:now, sampled:None, fields:Vec::new(), last_title:String::new(),
                 });
                 if session.sampled.is_none_or(|t| t.elapsed() >= Duration::from_millis(550))
                     && request.try_send((h, session.id.clone())).is_ok() {
@@ -203,6 +222,27 @@ mod tests {
     }
 
     #[test]
+    fn hidden_explorer_dialog_retires_without_claiming_unconfirmed_success() {
+        assert!(!dialog_live(false, false, None));
+        assert!(dialog_live(false, false, Some(Duration::from_millis(200))));
+        assert!(dialog_live(false, true, Some(Duration::from_secs(60))));
+        assert!(dialog_live(true, false, Some(Duration::from_secs(60))));
+        for (source, percent) in [("copy", 93), ("move", 97)] {
+            let session = Session {
+                id: source.into(), last: Reading { source, pct: Some(percent), ..Default::default() },
+                last_visible: Instant::now(), sampled: None, fields: Vec::new(), last_title: String::new(),
+            };
+            let store = DownloadStore::new();
+            publish(&store, vec![session.row(false)], &[source]);
+            assert!(store.snapshot().tasks[0].active());
+            let live = dialog_live(false, false, Some(Duration::from_secs(2)));
+            publish(&store, vec![session.row(!live)], &[source]);
+            assert!(!store.snapshot().tasks[0].active());
+            assert_eq!(store.take_events().pop_front().unwrap().state, "stopped");
+        }
+    }
+
+    #[test]
     fn win32_dialog_title_drives_progress_pause_and_terminal_state() {
         // Exercise the Windows API without showing a dialog or modifying any files.
         unsafe {
@@ -215,7 +255,7 @@ mod tests {
                 0,0,2,2,None,None,Some(instance),None).unwrap();
             assert!(is_operation(hwnd));
             for (src, description) in [("copy","正在复制 3 个项目"),("move","正在移动 3 个项目"),("delete","正在删除 3 个项目")] {
-                let mut s = Session {id:src.into(), last:Reading::default(), sampled:None,
+                let mut s = Session {id:src.into(), last:Reading::default(), last_visible:Instant::now(), sampled:None,
                     fields:vec![description.into(), "名称: 旅行照片".into()], last_title:String::new()};
                 for (caption, phase, value) in [(w!("已完成 17%"),"running",17),
                     (w!("已暂停 44%"),"paused",44),(w!("已完成 98%"),"running",98)] {

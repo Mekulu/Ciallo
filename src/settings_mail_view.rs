@@ -532,6 +532,14 @@ impl SettingsPanel {
         a
     }
 
+    pub(crate) fn inbox_shows(&self, account: &str, uid: u64) -> bool {
+        // visible_rows is also the keyboard order and includes off-screen rows.
+        // The clipped hit list describes the rows actually shown this frame.
+        self.active_tab == MAIL_TAB && self.buttons.iter().any(|b| b.rect.height() >= 34.0
+            && matches!(&b.action, SettingsAction::Mail(Action::Read(a, folder, id))
+                if a == account && folder.eq_ignore_ascii_case("inbox") && u64::from(*id) == uid))
+    }
+
     /// 从概览收件箱小卡片直达 设置→邮件 收件箱
     pub(crate) fn open_mail_inbox(&mut self, engine: Option<&MailEngine>, unread_only: bool) {
         self.select_tab(MAIL_TAB);
@@ -1248,7 +1256,7 @@ impl SettingsPanel {
         let l2 = json!({
             "account": "acc_gmail", "folder": "inbox", "uid": 102, "depth": 0,
             "from": "Linear", "address": "notifications@linear.app", "me": false,
-            "date": now_ms - 1_800_000, "subject": "WAK-248 邮件双栏与选字交互评审",
+            "date": now_ms - 1_800_000, "subject": "邮件双栏与选字交互评审",
             "seen": false, "flagged": false, "answered": false, "attached": true,
             "snippet": "设计师已经同步了 v2 视觉稿，请确认顶部返回按钮与验证码芯片位置。",
             "messageId": "lin-102"
@@ -1338,9 +1346,9 @@ impl SettingsPanel {
                 self.mail.draft = json!({
                     "account": "acc_gmail",
                     "to": "design@linear.app",
-                    "cc": "team@wakuwaku.local",
+                    "cc": "team@example.com",
                     "bcc": "",
-                    "subject": "Fwd: WAK-248 邮件双栏与选字交互评审",
+                    "subject": "Fwd: 邮件双栏与选字交互评审",
                     "text": "已按 v2 原型完成双栏无框列表、极简返回图标和可选中正文，请验收。",
                     "forward": { "account": "acc_gmail", "folder": "inbox", "uid": 102, "keep": [0] },
                     "files": [{ "name": "mail-preview-v2.png", "size": 524_288 }]
@@ -1466,10 +1474,10 @@ impl SettingsPanel {
         };
         let focused = self.mail.focus == Some(key);
         Self::draw_input_well(canvas, field, 10.0, focused);
-        if focused && self.collect_hits { self.mail.anchor = Some((field.left + 9.0, field.top + 24.0)); }
-        let shown = if key == "password" { "•".repeat(value.chars().count()) }
-            else if focused { format!("{value}{}▏", self.mail.preedit) } else { value.to_owned() };
-        if key == "text" {
+        use crate::island_view::text_field::{self, Field, FieldStyle};
+        let preedit = if focused { self.mail.preedit.as_str() } else { "" };
+        let anchor = if key == "text" {
+            let shown = format!("{value}{preedit}");
             let mut spec = design_ctx.text(TextScale::Body, TextInk::Role(TextRole::Primary));
             spec.max_lines = None;
             let spec = spec.at_point(canvas, field.center());
@@ -1477,20 +1485,31 @@ impl SettingsPanel {
             canvas.save();
             canvas.clip_rect(field.with_inset((5.0, 5.0)), ClipOp::Intersect, true);
             let shift = if focused { (paragraph.height() - field.height() + 14.0).max(0.0) } else { 0.0 };
-            paragraph.paint(canvas, (field.left + 9.0, field.top + 8.0 - shift));
+            let (left, top) = (field.left + 9.0, field.top + 8.0 - shift);
+            paragraph.paint(canvas, (left, top));
+            let anchor = focused.then(|| {
+                let (x, cy) = paragraph.line_number().checked_sub(1)
+                    .and_then(|i| paragraph.get_line_metrics_at(i))
+                    .map(|line| (left + (line.left + line.width) as f32,
+                        top + (line.baseline + (line.descent - line.ascent) * 0.5) as f32))
+                    .unwrap_or((left, top + 8.0));
+                let x = x.min(field.right - 8.0);
+                if self.caret_on { text_field::draw_caret(canvas, x, cy, 15.0, 1.0); }
+                (x, cy + 11.0)
+            });
             canvas.restore();
+            anchor
         } else {
-            let placeholder = if shown.is_empty() && key == "ask" { "向 Agent 继续提问…" } else { "" };
-            let (display, role) = if !shown.is_empty() { (shown.as_str(), TextRole::Primary) } else { (placeholder, TextRole::Placeholder) };
-            assets.fonts.draw_text_centered_y(
-                canvas,
-                display,
-                field.left + 10.0,
-                field.center_y(),
-                (field.width() - 20.0).max(16.0),
-                &design_ctx.text(TextScale::Caption, TextInk::Role(role)),
-            );
-        }
+            let input = if key == "password" {
+                Field::at_end("•".repeat(value.chars().count() + preedit.chars().count()), "")
+            } else {
+                Field::at_end(value.to_owned(), preedit)
+            };
+            let hint = if key == "ask" { "向 Agent 继续提问…" } else { "" };
+            input.draw(canvas, &assets.fonts, field.with_inset((10., 1.)),
+                FieldStyle::line(TextScale::Caption), hint, focused, self.caret_on)
+        };
+        if focused && self.collect_hits { self.mail.anchor = anchor; }
         self.push_viewport_btn(field, SettingsAction::Mail(Action::Field(key)));
     }
 
@@ -2716,6 +2735,34 @@ fn attachments(taken: u64) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod mail_view_tests {
     use super::*;
+
+    #[test]
+    fn mail_caret_blinks_without_moving_text_or_exposing_passwords() {
+        let assets = AssetLibrary::load();
+        let mut panel = SettingsPanel::new();
+        panel.viewport_rect = Rect::from_wh(260., 100.);
+        let mut s = skia_safe::surfaces::raster_n32_premul((260, 100)).unwrap();
+        for (key, value) in [("address", ""), ("ask", "如何整理通知？"), ("password", "sample"),
+            ("text", ""), ("text", "第一行\n"), ("text", "换行\n第二行\n第三行\n第四行\n第五行\n末尾")] {
+            let field = Rect::from_xywh(8., 8., 240., if key == "text" { 76. } else { 32. });
+            panel.mail.focus = Some(key);
+            let mut draw = |visible: bool, text: &str| {
+                panel.caret_on = visible;
+                s.canvas().clear(Color::BLACK);
+                panel.mail_input(s.canvas(), &assets, field, "", key, text);
+                let (x, y) = panel.mail_ime_anchor().unwrap();
+                assert!(x >= field.left && x < field.right && y > field.top && y <= field.bottom + 5.,
+                    "caret outside {key} at {x}, {y}");
+                ((x, y), s.peek_pixels().unwrap().bytes().unwrap().to_vec())
+            };
+            let (on, lit) = draw(true, value);
+            let (off, dim) = draw(false, value);
+            assert_eq!(on, off);
+            assert!(lit != dim, "{key} must show a blinking caret");
+            if key == "password" { assert!(lit == draw(true, "123456").1); }
+            if value.ends_with('\n') { assert!(on.0 < 20. && on.1 > 44.); }
+        }
+    }
 
     #[test]
     fn mail_setup_fills_qq_and_drops_credentials_on_address_change() {
